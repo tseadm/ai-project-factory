@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Данные фабрики (чекпоинты, гейты, проекты, секреты окружения)
+data/
+.env
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
