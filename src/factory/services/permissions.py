@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from collections.abc import Iterable
 from pathlib import Path
+from uuid import uuid4
 
 from factory.config import Settings
 from factory.domain.gate import Gate, GateStatus, GateType, PermissionDenied
@@ -21,7 +24,10 @@ from factory.logging_setup import audit_json
 
 logger = logging.getLogger("factory.permissions")
 
-# Действия, которые считаются "денежными" — требуют гейта SPEND_APPROVAL
+# ---------------------------------------------------------------- реестр действий
+# Действия, которые считаются "денежными" — требуют гейта SPEND_APPROVAL.
+# База явная; расширение без правки кода — через env:
+#   FACTORY_SPEND_ACTIONS_EXTRA="deploy_paid_postgres,pay_sms_gateway"
 SPEND_ACTIONS = {
     "deploy_paid_hosting",
     "create_payment_entity",
@@ -29,6 +35,51 @@ SPEND_ACTIONS = {
     "enable_paid_provider",
     "pay_invoice",
 }
+
+# Эвристика по имени действия (fail-closed): новая платная интеграция, которую
+# забыли внести в реестр, всё равно будет заблокирована.
+SPEND_ACTION_PATTERNS = (
+    r"(^|_)(paid|pay|purchase|payment|billing|invoice|charge|subscribe|subscription"
+    r"|spend|top_?up|buy)(_|$)",
+)
+
+# Действия, которые лишь читают/готовят черновик денежной операции. Тратами не
+# являются — иначе эвристика заблокировала бы безобидное чтение счетов.
+READONLY_ACTION_PREFIXES = (
+    "read_", "list_", "get_", "show_", "display_", "draft_", "preview_",
+    "quote_", "estimate_", "calculate_", "dry_run_",
+)
+
+# Публичные коммуникации (раздел 0в) — требуют гейта PUBLIC_COMMUNICATION.
+PUBLIC_ACTION_PREFIXES = (
+    "publish:", "publish_", "post_public_", "send_to_customer", "reply_customer", "dm_customer",
+)
+
+# Гейты, которые АВТО-ОДОБРЕНИЕ не имеет права пробивать: два обязательных гейта
+# раздела 0 (деньги, публичные коммуникации) и HOSTING_UPGRADE, ведущий к платному
+# хостингу. IDEA_APPROVAL авто-одобрять допустимо (демо/тесты).
+HUMAN_ONLY_GATES = frozenset({
+    GateType.SPEND_APPROVAL,
+    GateType.PUBLIC_COMMUNICATION,
+    GateType.HOSTING_UPGRADE,
+})
+
+
+def is_spend_action(action: str, extra: Iterable[str] = ()) -> bool:
+    """Является ли действие тратой денег (явный реестр + эвристика по имени)."""
+    if action in SPEND_ACTIONS:
+        return True
+    if action in set(extra):
+        return True
+    low = action.lower()
+    if low.startswith(READONLY_ACTION_PREFIXES):
+        return False
+    return any(re.search(p, low) for p in SPEND_ACTION_PATTERNS)
+
+
+def is_public_action(action: str) -> bool:
+    """Публичная коммуникация с реальными клиентами (раздел 0в)."""
+    return action.lower().startswith(PUBLIC_ACTION_PREFIXES)
 
 
 class GateRegistry:
@@ -39,6 +90,13 @@ class GateRegistry:
         self._dir.mkdir(parents=True, exist_ok=True)
         self.auto_approve = settings.auto_approve_gates
         self.default_timeout_hours = settings.default_gate_timeout_hours
+        self._spend_extra = set(settings.extra_spend_actions())
+        # Страховка на случай, если объект настроек мутировали после валидации.
+        if self.auto_approve and settings.env == "prod" and not settings.allow_auto_approve_in_prod:
+            raise RuntimeError(
+                "GateRegistry: auto_approve_gates=true при env=prod отключает human-in-the-loop "
+                "(раздел 0). Уберите флаг или выставьте FACTORY_ALLOW_AUTO_APPROVE_IN_PROD=true."
+            )
 
     # ------------------------------------------------------------------ CRUD
 
@@ -77,8 +135,14 @@ class GateRegistry:
         context: dict | None = None,
         unlocks: list[str] | None = None,
         timeout_hours: int | None = None,
+        gate_id: str | None = None,
     ) -> Gate:
-        """Создать новый гейт. При auto_approve (ТОЛЬКО dev/demo) — сразу APPROVED."""
+        """Создать новый гейт.
+
+        При auto_approve (ТОЛЬКО dev/demo) гейт помечается APPROVED, НО не для
+        HUMAN_ONLY_GATES: обязательные гейты раздела 0 (деньги, публичные
+        коммуникации) и HOSTING_UPGRADE требуют реального решения владельца.
+        """
         gate = Gate.create(
             gate_type=gate_type,
             project_id=project_id,
@@ -86,9 +150,23 @@ class GateRegistry:
             context=context,
             unlocks=unlocks,
             timeout_hours=timeout_hours or self.default_timeout_hours,
+            gate_id=gate_id,
         )
-        if self.auto_approve:
+        # Страховка от коллизии ID: молчаливая перезапись чужого гейта уничтожила бы
+        # аудит-трейл решения владельца.
+        if self._path(gate.gate_id).exists():
+            gate.gate_id = f"{gate.gate_id}-{uuid4().hex[:4]}"
+        if self.auto_approve and gate.gate_type not in HUMAN_ONLY_GATES:
             gate.approve(decided_by="auto_approve (dev/demo)")
+        elif self.auto_approve:
+            logger.warning(
+                "Авто-одобрение НЕ применено к гейту %s (%s): обязательный human-гейт раздела 0",
+                gate.gate_id, gate.gate_type.value,
+            )
+            logger.info("AUDIT %s", audit_json(
+                "gate.auto_approve_skipped",
+                gate_id=gate.gate_id, type=gate.gate_type.value, reason="human_only_gate",
+            ))
         self.save(gate)
         logger.info("Гейт создан: %s (%s) project=%s status=%s",
                     gate.gate_id, gate.gate_type.value, project_id, gate.status.value)
@@ -117,17 +195,58 @@ class GateRegistry:
     def require(self, gate: Gate, action: str) -> None:
         """ЕДИНСТВЕННАЯ точка входа для protected-действий.
 
-        Агент вызывает require(gate, action) перед действием. Если гейт не
-        одобрен (или истёк) — PermissionDenied. Гарантия на уровне кода:
-        ни один агент не может "обойти" проверку, т.к. все protected-действия
-        проходят через здесь.
+        Агент вызывает require(gate, action) перед действием. Проверяется
+        трёхчастная гарантия:
+          1) класс действия соответствует типу гейта (нельзя разблокировать
+             трату одобренным гейтом идеи);
+          2) гейт APPROVED и не истёк;
+          3) действие входит в gate.unlocks.
+        Нарушение любого пункта — PermissionDenied (не молчаливый пропуск).
         """
-        gate.ensure_approved(action)  # включает проверку unlocks
+        self._ensure_gate_type_matches(gate, action)
+        gate.ensure_approved(action)  # статус/срок + проверка unlocks
+        logger.info("AUDIT %s", audit_json("gate.allowed", gate_id=gate.gate_id,
+                                           action=action, type=gate.gate_type.value))
+
+    def _ensure_gate_type_matches(self, gate: Gate, action: str) -> None:
+        """Класс действия обязан соответствовать типу гейта (раздел 0).
+
+        Закрывает обход «взяли любой одобренный гейт и добавили действие в unlocks»:
+        денежное действие требует SPEND_APPROVAL, публикация — PUBLIC_COMMUNICATION.
+        Проверка по эвристике имени + явному реестру, поэтому новые платные
+        интеграции блокируются даже без регистрации в SPEND_ACTIONS.
+        """
+        if is_spend_action(action, self._spend_extra) and gate.gate_type != GateType.SPEND_APPROVAL:
+            self._deny(gate, action, (
+                f"Действие '{action}' распознано как денежное: требуется гейт SPEND_APPROVAL, "
+                f"а передан гейт {gate.gate_type.value} ({gate.gate_id})"
+            ))
+        if is_public_action(action) and gate.gate_type != GateType.PUBLIC_COMMUNICATION:
+            self._deny(gate, action, (
+                f"Действие '{action}' — публичная коммуникация: требуется гейт PUBLIC_COMMUNICATION, "
+                f"а передан гейт {gate.gate_type.value} ({gate.gate_id})"
+            ))
+
+    @staticmethod
+    def _deny(gate: Gate, action: str, reason: str) -> None:
+        logger.error("PermissionDenied: %s", reason)
+        logger.info("AUDIT %s", audit_json("gate.denied", gate_id=gate.gate_id,
+                                           action=action, reason=reason))
+        raise PermissionDenied(reason)
 
     def require_spend(self, action: str, gate: Gate | None = None) -> None:
-        """Короткая форма для денежных действий."""
-        if action not in SPEND_ACTIONS:
-            raise PermissionDenied(f"Действие '{action}' не является известным spend-действием")
+        """Короткая форма для денежных действий (fail-closed).
+
+        Неизвестное действие не считается безопасным: если это новая платная
+        интеграция, её регистрируют в FACTORY_SPEND_ACTIONS_EXTRA, иначе вызов
+        отклоняется — «забыли зарегистрировать» не превращается в разрешение.
+        """
+        if not is_spend_action(action, self._spend_extra):
+            raise PermissionDenied(
+                f"Действие '{action}' не распознано как денежное. Если это новая платная "
+                'интеграция — зарегистрируйте её: FACTORY_SPEND_ACTIONS_EXTRA="action_a,action_b" '
+                "(CSV) или добавьте в SPEND_ACTIONS (services/permissions.py)."
+            )
         if gate is None:
             raise PermissionDenied(f"Действие '{action}' требует гейта SPEND_APPROVAL")
         self.require(gate, action)

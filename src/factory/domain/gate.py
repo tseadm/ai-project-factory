@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from enum import Enum
+from uuid import uuid4
 
 from pydantic import Field, field_validator
 
@@ -104,9 +105,20 @@ class Gate(FactoryModel):
     def ensure_approved(self, action: str) -> None:
         """Вызывается перед protected-действием. Гарантия на уровне кода.
 
-        Проверяет и статус гейта, и то, что действие входит в unlocks.
-        Это единая точка enforcement — агент не может «обойти» её.
+        Проверяет:
+          1) публичные действия требуют гейта PUBLIC_COMMUNICATION (раздел 0в);
+          2) статус гейта (APPROVED и не истёк);
+          3) действие входит в unlocks.
+
+        Внимание: денежные действия ДОПОЛНИТЕЛЬНО проверяются в
+        GateRegistry.require() — вызывать protected-действия следует через
+        реестр, а не напрямую (иначе теряется сверка типа гейта для трат).
         """
+        if action.startswith("publish:") and self.gate_type != GateType.PUBLIC_COMMUNICATION:
+            raise PermissionDenied(
+                f"Действие '{action}' — публичная коммуникация: требуется гейт "
+                f"PUBLIC_COMMUNICATION, а передан гейт {self.gate_type.value} ({self.gate_id})"
+            )
         if self.is_expired():
             self.status = GateStatus.EXPIRED
         if self.status != GateStatus.APPROVED:
@@ -138,8 +150,11 @@ class Gate(FactoryModel):
         gate_id: str | None = None,
     ) -> "Gate":
         now = datetime.now(UTC)
+        # ID обязан быть уникальным: формат с точностью до секунды приводил к тому,
+        # что два гейта одного проекта, созданные в одну секунду, перезаписывали
+        # друг друга на диске (владелец мог решить не тот гейт).
         return cls(
-            gate_id=gate_id or f"gate-{project_id[:8]}-{now.strftime('%H%M%S')}",
+            gate_id=gate_id or f"gate-{project_id[:8]}-{now.strftime('%H%M%S')}-{uuid4().hex[:6]}",
             gate_type=gate_type,
             project_id=project_id,
             description=description,

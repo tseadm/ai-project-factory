@@ -6,7 +6,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     env: str = Field(default="dev", pattern=r"^(dev|test|prod)$")
     llm_backend: str = Field(default="mock", pattern=r"^(mock|real)$")
     auto_approve_gates: bool = False  # ТОЛЬКО для демо/тестов!
+    # Осознанный escape-hatch: разрешить авто-одобрение гейтов при env=prod.
+    # По умолчанию запрещено — иначе human-in-the-loop (раздел 0) перестаёт работать.
+    allow_auto_approve_in_prod: bool = False
+    # Регистрация НОВЫХ денежных действий без правки кода: CSV имён.
+    # Пример: FACTORY_SPEND_ACTIONS_EXTRA="deploy_paid_postgres,pay_sms_gateway"
+    spend_actions_extra: str = ""
 
     # --- Хранилище ---
     checkpoint_db_path: Path = Path("data/checkpoints.sqlite3")
@@ -76,6 +82,25 @@ class Settings(BaseSettings):
         if isinstance(v, Path):
             return v
         return os.path.expanduser(str(v)) if v else v
+
+    @model_validator(mode="after")
+    def _guard_auto_approve(self) -> "Settings":
+        """Авто-одобрение гейтов недопустимо в prod (раздел 0: human-in-the-loop).
+
+        Fail-fast на уровне конфигурации: ошибка обнаруживается при старте,
+        а не тогда, когда владелец уже «потерял» свои гейты.
+        """
+        if self.auto_approve_gates and self.env == "prod" and not self.allow_auto_approve_in_prod:
+            raise ValueError(
+                "FACTORY_AUTO_APPROVE_GATES=true запрещено при FACTORY_ENV=prod: "
+                "это отключает human-in-the-loop на обязательных гейтах. "
+                "Осознанный обход — FACTORY_ALLOW_AUTO_APPROVE_IN_PROD=true."
+            )
+        return self
+
+    def extra_spend_actions(self) -> list[str]:
+        """FACTORY_SPEND_ACTIONS_EXTRA (CSV) -> список имён денежных действий."""
+        return [a.strip() for a in self.spend_actions_extra.split(",") if a.strip()]
 
     def provider_names(self) -> list[str]:
         """Имена включённых провайдеров."""

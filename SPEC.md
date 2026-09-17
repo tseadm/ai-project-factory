@@ -123,7 +123,40 @@ README проекта — человекочитаемая проекция эт
 `expires_at`, `status`, `context` (данные для решения владельца), `decision`
 (`gate_id`, `decision`, `decided_by`, `comment`, `decided_at`), `unlocks[]`.
 `GateStatus ∈ {pending, approved, rejected, expired}`.
+`gate_id` = `gate-<project>-<HHMMSS>-<uuid6>`: суффикс обязателен, иначе два гейта
+одного проекта, созданные в одну секунду, перезаписывали бы файл друг друга и
+решение владельца относилось бы не к тому гейту. `GateRegistry.create()` дополнительно
+не перезаписывает существующий файл (при коллизии ID выдаёт новый).
 Хранилище: `data/gates/<gate_id>.json` (persisted; в multi-tenant версии — БД с изоляцией).
+
+### 4.5 Enforcement гейтов (fail-closed)
+Единственная точка проверки — [`GateRegistry.require()`](src/factory/services/permissions.py). Перед защищённым действием проверяются три условия; нарушение любого — `PermissionDenied`, а не молчаливый пропуск:
+
+1. **класс действия ↔ тип гейта.** Класс определяется явным реестром `SPEND_ACTIONS`
+   (5 базовых действий) плюс эвристикой по имени: `paid`, `pay`, `purchase`, `payment`,
+   `billing`, `invoice`, `charge`, `subscribe`/`subscription`, `spend`, `top_up`, `buy`
+   как отдельные токены имени. Денежное действие требует `SPEND_APPROVAL`, публичное
+   (`publish:*`, `publish_*`, `post_public_*`, `send_to_customer`, `reply_customer`,
+   `dm_customer`) — `PUBLIC_COMMUNICATION`. Так закрывается обход «взяли одобренный
+   гейт идеи и дописали действие в `unlocks`»: незарегистрированная платная
+   интеграция (`deploy_paid_postgres`) блокируется автоматически.
+2. **статус** — гейт `APPROVED` и не истёк.
+3. **`unlocks`** — действие входит в список, разрешённый этим гейтом.
+
+Безопасные префиксы (`read_`, `list_`, `get_`, `show_`, `display_`, `draft_`,
+`preview_`, `quote_`, `estimate_`, `calculate_`, `dry_run_`) тратами не считаются —
+чтение счёта или черновик договора не требует `SPEND_APPROVAL`.
+Неизвестное действие отклоняется fail-closed: новые платные интеграции регистрируются
+через `FACTORY_SPEND_ACTIONS_EXTRA` (CSV) либо добавлением в `SPEND_ACTIONS`.
+Отказы и разрешения пишутся в аудит (`gate.denied` / `gate.allowed`).
+
+**Авто-одобрение не пробивает обязательные гейты.** `HUMAN_ONLY_GATES` =
+{`SPEND_APPROVAL`, `PUBLIC_COMMUNICATION`, `HOSTING_UPGRADE`}: при
+`FACTORY_AUTO_APPROVE_GATES=true` они всё равно создаются `pending`
+(в аудите — `gate.auto_approve_skipped`). Авто-одобрение остаётся применимым к
+`IDEA_APPROVAL` / `KILL_CONTINUE` / `HUMAN_ESCALATION` для демо и тестов.
+При `FACTORY_ENV=prod` включение флага отвергается валидатором конфигурации
+(осознанный обход — `FACTORY_ALLOW_AUTO_APPROVE_IN_PROD=true`).
 
 ## 5. LLM-слой
 
@@ -218,7 +251,9 @@ HTML-сущностей в исходнике недопустимы — сбо�
 |---|---|---|
 | `FACTORY_ENV` | `dev` | окружение |
 | `FACTORY_LLM_BACKEND` | `mock` | `mock` \| `real` |
-| `FACTORY_AUTO_APPROVE_GATES` | `false` | ⚠ авто-одобрение гейтов — только dev/demo |
+| `FACTORY_AUTO_APPROVE_GATES` | `false` | ⚠ авто-одобрение — только dev/demo; запрещено при `env=prod`; не действует на `SPEND_APPROVAL` / `PUBLIC_COMMUNICATION` / `HOSTING_UPGRADE` |
+| `FACTORY_ALLOW_AUTO_APPROVE_IN_PROD` | `false` | осознанный обход запрета авто-одобрения при `env=prod` |
+| `FACTORY_SPEND_ACTIONS_EXTRA` | — | CSV новых денежных действий (регистрация без правки кода) |
 | `FACTORY_CHECKPOINT_DB_PATH` | `./data/checkpoints.sqlite3` | чекпоинты LangGraph |
 | `FACTORY_WORKDIR_ROOT` | `./data/projects` | рабочие каталоги проектов |
 | `FACTORY_MAX_PARALLEL_PROJECTS` | `2` | ограничитель нагрузки |
@@ -257,7 +292,7 @@ data/
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-pytest                                   # 73 теста
+pytest                                   # 106 тестов (включая tests/test_gate_enforcement.py)
 FACTORY_AUTO_APPROVE_GATES=true factory demo   # сквозной прогон на mock
 factory web                              # дашборд: http://127.0.0.1:8000
 ```

@@ -64,7 +64,9 @@ factory resume --thread my-first-project
 | Переменная | По умолчанию | Описание |
 |---|---|---|
 | `FACTORY_LLM_BACKEND` | `mock` | `mock` (заглушки, без ключей) или `real` |
-| `FACTORY_AUTO_APPROVE_GATES` | `false` | ⚠ только для dev/demo |
+| `FACTORY_AUTO_APPROVE_GATES` | `false` | ⚠ только для dev/demo; при `FACTORY_ENV=prod` — ошибка запуска |
+| `FACTORY_ALLOW_AUTO_APPROVE_IN_PROD` | `false` | осознанный обход запрета выше (только демо под наблюдением) |
+| `FACTORY_SPEND_ACTIONS_EXTRA` | — | CSV имён новых денежных действий (регистрация без правки кода) |
 | `FACTORY_CHECKPOINT_DB_PATH` | `data/checkpoints.sqlite3` | чекпоинты LangGraph |
 | `FACTORY_MAX_PARALLEL_PROJECTS` | `2` | bottleneck — квоты free-tier и внимание владельца |
 | `FACTORY_DAILY_LLM_SPEND_LIMIT_USD` | `5.0` | превышение → гейт SPEND_APPROVAL |
@@ -83,7 +85,17 @@ factory resume --thread my-first-project
 | `KILL_CONTINUE` | ежедневный отчёт (раздел 8.3) | `continue_project` |
 | `HUMAN_ESCALATION` | лимит попыток QA (раздел 5.1) | `manual_fix` |
 
-Каждый гейт пишется в `data/gates/<id>.json` (persisted). Решение — только через `factory gate decide` или API `GateRegistry.decide`; protected-действия вызывают `gate.ensure_approved(action)` и при неодобрении бросают `PermissionDenied`.
+Каждый гейт пишется в `data/gates/<id>.json` (persisted; `gate_id` содержит uuid-суффикс, поэтому гейты одного проекта, созданные в одну секунду, не затирают друг друга). Решение — только через `factory gate decide` или API `GateRegistry.decide`.
+
+Единственная точка enforcement — [`GateRegistry.require()`](src/factory/services/permissions.py:189). Проверяются **три** условия, нарушение любого → `PermissionDenied`:
+
+1. **класс действия ↔ тип гейта.** Денежные действия (реестр `SPEND_ACTIONS` + эвристика по имени: `*paid*`, `*pay*`, `*purchase*`, `*invoice*`, `*billing*`, `*charge*`, `*subscribe*`, `*top_up*`) требуют одобренного `SPEND_APPROVAL`; публикации (`publish:*`, `reply_customer*`, `dm_customer*`) — одобренного `PUBLIC_COMMUNICATION`. Одобренный гейт идеи **не** разблокирует трату, даже если действие добавлено в его `unlocks`.
+2. **статус.** Гейт `APPROVED` и не истёк.
+3. **`unlocks`.** Действие входит в список разрешённых гейтом.
+
+Чтение и черновики (`read_*`, `list_*`, `draft_*`, `preview_*`, `estimate_*`) тратами не считаются. Действие, не распознанное ни реестром, ни эвристикой, отклоняется fail-closed — новая платная интеграция регистрируется в `FACTORY_SPEND_ACTIONS_EXTRA`, а не проходит «по умолчанию». Каждый отказ пишется в аудит (`gate.denied`).
+
+**Авто-одобрение** (`FACTORY_AUTO_APPROVE_GATES=true`) не пробивает обязательные гейты раздела 0: `SPEND_APPROVAL`, `PUBLIC_COMMUNICATION` и `HOSTING_UPGRADE` всегда остаются `pending` до решения владельца (в аудите — `gate.auto_approve_skipped`). При `FACTORY_ENV=prod` флаг не проходит валидацию конфигурации.
 
 ## Веб-интерфейс
 
