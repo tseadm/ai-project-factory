@@ -114,6 +114,22 @@ class BudgetRouter:
                     needs_approval=over_limit,
                     estimated_cost_usd=0.01,  # ориентировочно
                 )
+        # Платных провайдеров нет (не настроены/выключены) — деградируем на лучший
+        # доступный free-провайдер, чтобы paid-задача не роняла весь граф.
+        # Это штатная ситуация для установок с единственным провайдером (напр. DeepSeek
+        # с tier=free): LLM-планировщик пометил задачу paid, а платной модели нет.
+        caps = self.free_capacity()
+        if caps:
+            best = max(caps, key=caps.get)  # type: ignore[arg-type]
+            return Assignment(
+                provider=best,
+                tier="free",
+                reason=(
+                    f"критичная задача, но платных провайдеров нет; "
+                    f"фолбэк на free-провайдера {best} (квота {caps[best]})"
+                ),
+                needs_approval=False,
+            )
         raise BudgetExhausted("Нет доступных платных провайдеров и free-квоты исчерпаны")
 
     def summary(self) -> dict:

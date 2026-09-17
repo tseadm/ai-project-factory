@@ -167,6 +167,30 @@ def demo() -> None:
         g.close()
 
 
+# ------------------------------------------------------------------ web
+
+@app.command()
+def web(
+    host: str = typer.Option("127.0.0.1", "--host", help="Адрес прослушивания"),
+    port: int = typer.Option(8000, "--port", "-p", help="Порт"),
+    reload: bool = typer.Option(False, "--reload", help="Автоперезагрузка при изменении кода (dev)"),
+) -> None:
+    """Запустить веб-дашборд (FastAPI + SPA)."""
+    _log()
+    import uvicorn
+
+    console.print(
+        f"[bold]Веб-дашборд: [cyan]http://{host}:{port}[/cyan][/bold]\n"
+        "[dim]Гейты решаются прямо в браузере. Остановка: Ctrl+C.[/dim]"
+    )
+    uvicorn.run(
+        "factory.web.app:app",
+        host=host,
+        port=port,
+        reload=reload,
+    )
+
+
 # ------------------------------------------------------------------ deploy
 # ------------------------------------------------------------------ signals
 

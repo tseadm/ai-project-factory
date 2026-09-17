@@ -77,10 +77,19 @@ class TaskExecutor(Agent):
             return ExecutorResult(task, ok=False, run_state=run, message=str(exc))
 
     def _build_prompt(self, task: Task) -> str:
+        snapshot = ""
+        try:
+            snapshot = self.git.snapshot(max_files=40, per_file=80)
+        except Exception as exc:  # noqa: BLE001 — снапшот вторичен, не должен ронять задачу
+            logger.warning("Не удалось построить снапшот репозитория: %s", exc)
+            snapshot = "<снапшот недоступен>"
         return (
             f"Задача {task.task_id}: {task.title}\n{task.description}\n"
             f"Критерии приёмки: {'; '.join(task.acceptance_criteria)}\n"
             f"Тест-спека: {task.test_spec}\n"
             f"Состояние проекта (state.json):\n{self.state.to_json()}\n"
-            "Верни JSON-диф (unified diff) для файлов репозитория. Только patch для git apply."
+            f"=== ТЕКУЩЕЕ СОДЕРЖИМОЕ РЕПОЗИТОРИЯ (для точного diff) ===\n{snapshot}\n"
+            "Верни JSON-диф (unified diff) для файлов репозитория. "
+            "Изменяй ТОЛЬКО существующие файлы из списка выше либо создавай новые с 'new file mode'. "
+            "Только patch для git apply."
         )

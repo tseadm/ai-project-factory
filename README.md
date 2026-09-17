@@ -3,6 +3,8 @@
 Мультиагентная система автономной генерации, разработки и вывода на рынок цифровых продуктов.
 
 Реализация [технической спецификации v1.0](SPEC.md) — фундамент (Фазы 0–2 роадмапа).
+Спецификация в репозитории является реконструкцией исходного ТЗ v1.0, синхронизированной
+с кодом (каждое утверждение проверяемо через `src/factory/` и `pytest`).
 
 ## Ключевые принципы (из спецификации)
 
@@ -21,6 +23,7 @@ src/factory/
 ├── services/        # BudgetRouter, RealityFilter, GateRegistry, Notion, Notifier, Git
 ├── agents/          # IdeaScout, PlanningCouncil, TaskExecutor, QACouncil, Growth/Report
 ├── graph/           # LangGraph: state.py, nodes.py, builder.py (checkpointing)
+├── web/             # FastAPI REST API + SPA-дашборд (factory web)
 ├── config.py        # pydantic-settings (префикс FACTORY_)
 └── cli.py           # Typer CLI
 ```
@@ -52,6 +55,7 @@ factory resume --thread my-first-project
 | `factory gate decide ID --approve/--reject` | решение владельца |
 | `factory listen --thread X` | интерактивный режим: решения гейтов в консоли |
 | `factory demo` | полный прогон (нужен `FACTORY_AUTO_APPROVE_GATES=true`) |
+| `factory web` | веб-дашборд (FastAPI + SPA) на `http://127.0.0.1:8000` |
 
 ## Конфигурация
 
@@ -81,13 +85,33 @@ factory resume --thread my-first-project
 
 Каждый гейт пишется в `data/gates/<id>.json` (persisted). Решение — только через `factory gate decide` или API `GateRegistry.decide`; protected-действия вызывают `gate.ensure_approved(action)` и при неодобрении бросают `PermissionDenied`.
 
+## Веб-интерфейс
+
+Веб-дашборд — FastAPI REST API + одностраничное приложение (тёмная тема) поверх того же `FactoryGraph`. Гейты решаются прямо в браузере (human-in-the-loop сохраняется на уровне кода — веб-слой лишь вызывает `GateRegistry.decide`).
+
+```bash
+factory web --host 127.0.0.1 --port 8000
+# → http://127.0.0.1:8000
+```
+
+Возможности:
+
+| Вкладка | Что можно делать |
+|---|---|
+| Потоки | запуск нового потока, resume, детали (задачи, файлы, идеи, отчёт, аудит-лог), деплой |
+| Гейты | список всех гейтов, approve/reject с комментарием |
+| Сигналы | свежие тренды Hacker News / GitHub / Product Hunt |
+| Конфигурация | публичная часть настроек (без секретов) |
+
+REST API: `/api/health`, `/api/config`, `/api/threads`, `/api/threads/<id>`, `/api/threads/run`, `/api/threads/resume`, `/api/gates`, `/api/gates/<id>/decide`, `/api/signals`, `/api/deploy`, `/api/marketing/<project>`. Интерактивная документация — `/docs` (Swagger UI).
+
 ## Тесты
 
 ```bash
 pytest
 ```
 
-Покрыто: модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON).
+Покрыто: модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика).
 
 ## Дорожная карта (из спецификации)
 

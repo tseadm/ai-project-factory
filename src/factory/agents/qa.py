@@ -94,12 +94,21 @@ class QACouncil:
 
     def _ask_council(self, task_id: str, state: ProjectState, last_diff: str, failed_log: str) -> str | None:
         """Совет (первые провайдеры из council_providers) предлагает патч."""
+        snapshot = ""
+        try:
+            from pathlib import Path
+            from factory.services.git_service import GitService
+            snapshot = GitService(Path(self.workdir)).snapshot(max_files=30, per_file=50)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось построить снапшот для QA-совета: %s", exc)
         prompt = (
             f"Задача {task_id} упала на тестах.\n"
             f"state.json:\n{state.to_json()}\n"
+            f"=== ТЕКУЩЕЕ СОДЕРЖИМОЕ РЕПОЗИТОРИЯ ===\n{snapshot}\n"
             f"Последний diff:\n{last_diff[:3000]}\n"
             f"Лог падения:\n{failed_log[:3000]}\n"
-            "Верни JSON {diagnosis: str, diff: unified-diff} для git apply."
+            "Верни JSON {diagnosis: str, diff: unified-diff} для git apply. "
+            "Патч должен бить в реальные файлы из снапшота."
         )
         for provider in self.council_providers:
             try:
@@ -110,15 +119,19 @@ class QACouncil:
         return None
 
     def _apply_patch(self, patch: str) -> bool:
-        import subprocess as sp
+        """Применить патч от LLM-совета через единый путь GitService.apply_patch.
 
-        patch_file = f"{self.workdir}/.qa_patch.diff"
-        with open(patch_file, "w", encoding="utf-8") as fh:
-            fh.write(patch)
-        r = sp.run(
-            ["git", "apply", patch_file],
-            cwd=self.workdir,
-            capture_output=True,
-            text=True,
-        )
-        return r.returncode == 0
+        Тот же санитайзер (backslash-переносы/CR), тот же фикс 'new file' для
+        существующего файла и ПОСЕКЦИОННОЕ применение (--recount сначала, plain
+        как фолбэк для пересобранных секций пустых файлов).
+        """
+        from pathlib import Path
+
+        from factory.services.git_service import GitError, GitService
+
+        try:
+            GitService(Path(self.workdir)).apply_patch(patch)
+            return True
+        except GitError as exc:
+            logger.warning("QA-патч не применился: %s", exc)
+            return False

@@ -71,22 +71,334 @@ class GitService:
         self._run("commit", "-m", message, check=False)
         return self._run("rev-parse", "HEAD")
 
-    def apply_patch(self, patch_text: str) -> None:
-        """Применить unified diff через git apply."""
-        patch_file = self.workdir / ".factory_patch.diff"
-        patch_file.write_text(patch_text, encoding="utf-8")
+    @staticmethod
+    def _sanitize_patch(patch_text: str) -> str:
+        """Починить типичные повреждения unified diff от LLM.
+
+        LLM-модели часто вставляют:
+          * backslash line-continuation внутри строки (напр. '--sho\\' + перенос) —
+            git apply считает такой патч битым ('corrupt patch');
+          * символы CR (\\r) в концах строк;
+          * top-level строки внутри hunk'а (напр. 'def foo():') без префикса '+' —
+            git apply падает 'unexpected line: def foo()' / 'corrupt patch'.
+        Разворачиваем "\\" + "\\n" в одну строку, убираем CR и чиним hunk-строки.
+        """
+        lines = patch_text.split("\n")
+        out: list[str] = []
+        i = 0
+        while i < len(lines):
+            line = lines[i].rstrip("\r")
+            if line.endswith("\\"):
+                # перенос строки модели: склеиваем со следующей
+                nxt = lines[i + 1].rstrip("\r") if i + 1 < len(lines) else ""
+                out.append(line[:-1] + nxt)
+                i += 2
+                continue
+            out.append(line)
+            i += 1
+        fixed = "\n".join(out)
+        fixed = GitService._fix_missing_plus_in_hunks(fixed)
+        return fixed.rstrip() + "\n"
+
+    @staticmethod
+    def _fix_missing_plus_in_hunks(patch_text: str) -> str:
+        """Восстановить забытый префикс '+' у строк внутри hunk'а unified diff.
+
+        LLM иногда пишет содержимое нового/изменённого файла БЕЗ diff-префикса,
+        начиная с top-level конструкции (например 'def foo():'). git apply тогда
+        падает 'unexpected line: def foo()' / 'corrupt patch at line N'.
+
+        Чиним только строки ВНУТРИ hunk (между '@@' и следующей строкой, которая
+        не является hunk-строкой: конец файла, 'diff --git', '--- ', '+++ ', '@@'):
+          - пустая строка ('') -> '+' (добавление; контекст ' ' в new-file патче
+            недопустим: 'error: new file X depends on old contents');
+          - всё остальное без префикса -> '+' (добавление).
+        Служебные строки ('---', '+++', '@@', 'diff --git', 'new file mode',
+        'index ') не трогаем.
+        """
+        lines = patch_text.split("\n")
+        out: list[str] = []
+        in_hunk = False
+        n = len(lines)
+        for i, line in enumerate(lines):
+            if line.startswith("@@"):
+                in_hunk = True
+                out.append(line)
+                continue
+            if in_hunk:
+                if (
+                    line.startswith("---")
+                    or line.startswith("+++")
+                    or line.startswith("diff --git")
+                    or line.startswith("new file mode")
+                    or line.startswith("index ")
+                ):
+                    in_hunk = False
+                    out.append(line)
+                    continue
+                if not line:
+                    # Пустая строка внутри hunk: это либо РАЗДЕЛИТЕЛЬ между
+                    # секциями (перед 'diff --git'), либо ЗАБЫТЫЙ '+' для пустой
+                    # строки контента (LLM пишет пустую строку файла как '').
+                    # Различаем по следующей непустой строке: если это служебная
+                    # строка или конец файла — завершаем hunk; иначе контент.
+                    nxt_idx = i + 1
+                    while nxt_idx < n and not lines[nxt_idx]:
+                        nxt_idx += 1
+                    nxt = lines[nxt_idx] if nxt_idx < n else ""
+                    if (
+                        nxt.startswith("diff --git")
+                        or nxt.startswith("---")
+                        or nxt.startswith("+++")
+                        or nxt.startswith("@@")
+                        or nxt.startswith("new file mode")
+                        or nxt.startswith("index ")
+                        or not nxt
+                    ):
+                        in_hunk = False
+                        out.append(line)
+                        continue
+                    out.append("+" + line)
+                    continue
+                if line[0] not in ("+", "-", " ", "\\"):
+                    out.append("+" + line)
+                    continue
+                out.append(line)
+                continue
+            out.append(line)
+        return "\n".join(out)
+
+    def _path_in_git(self, path: str) -> bool:
+        """Есть ли файл в HEAD (закоммичен ранее)."""
         r = subprocess.run(
-            ["git", "apply", "--check", str(patch_file)],
+            ["git", "cat-file", "-e", f"HEAD:{path}"],
+            cwd=self.workdir,
+            capture_output=True,
+            text=True,
+        )
+        return r.returncode == 0
+
+    def _read_head(self, path: str) -> str | None:
+        """Содержимое файла из HEAD (raw-строка) или None, если файла нет."""
+        r = subprocess.run(
+            ["git", "show", f"HEAD:{path}"],
             cwd=self.workdir,
             capture_output=True,
             text=True,
         )
         if r.returncode != 0:
-            raise GitError(f"patch check failed: {r.stderr[:400]}")
-        self._run("apply", str(patch_file))
+            return None
+        return r.stdout
+
+    def _fix_existing_new_files(self, patch_text: str) -> str:
+        """LLM иногда шлёт new-file hunk ('@@ -0,0 +N @@' и/или 'new file mode')
+        для файла, который УЖЕ существует в git. git apply тогда падает:
+
+          * с 'new file mode':   'error: <path>: already exists in working directory'
+          * без 'new file mode': 'error: <path>: patch does not apply'
+
+        (например, файл создан предыдущей задачей и содержит хотя бы одну строку).
+        Конвертируем такие секции в обычный modify-патч: убираем 'new file mode'
+        и 'index ...' строки, а '--- /dev/null' меняем на '--- a/<path>'.
+        """
+        if not patch_text.strip():
+            return patch_text
+        sections = patch_text.split("\ndiff --git ")
+        fixed: list[str] = []
+        for idx, sec in enumerate(sections):
+            path = None
+            for ln in sec.split("\n"):
+                if ln.startswith("+++ b/"):
+                    # ln[6:], т.к. "+++ b/" — 6 символов (иначе путь с "/" в начале)
+                    path = ln[6:].strip()
+                    break
+            new_file_hunk = "@@ -0,0 " in sec
+            if path and new_file_hunk and self._path_in_git(path):
+                head_content = self._read_head(path)
+                if head_content is not None:
+                    new_lines = self._extract_added_lines(sec)
+                    sec = self._rebuild_as_modify(path, head_content, new_lines)
+                    logger.info("new file -> modify (git diff) для существующего файла %s", path)
+            elif path and "new file mode" in sec and self._path_in_git(path):
+                new_lines: list[str] = []
+                for ln in sec.split("\n"):
+                    if ln.startswith("new file mode") or ln.startswith("index "):
+                        continue
+                    if ln.startswith("--- /dev/null"):
+                        ln = f"--- a/{path}"
+                    new_lines.append(ln)
+                sec = "\n".join(new_lines)
+                logger.info("new file -> modify (strip new file mode) для существующего файла %s", path)
+            # split('\ndiff --git ') вырезал 'diff --git ' из начала всех секций,
+            # кроме первой (idx=0). Префикс добавляем ТОЛЬКО секциям, которые
+            # после всех преобразований всё ещё не начинаются с 'diff --git'
+            # (иначе получится 'diff --git diff --git a/<path> ...' и git падает).
+            if idx == 0 or sec.lstrip().startswith("diff --git"):
+                prefix = ""
+            else:
+                prefix = "diff --git "
+            fixed.append(prefix + sec)
+        return "\n".join(fixed)
+
+    @staticmethod
+    def _extract_added_lines(section: str) -> list[str]:
+        """Извлечь '+'-строки hunk'а new-file секции (без префикса '+' и '\\')."""
+        out: list[str] = []
+        in_hunk = False
+        for ln in section.split("\n"):
+            if ln.startswith("@@"):
+                in_hunk = True
+                continue
+            if not in_hunk:
+                continue
+            if ln.startswith(("---", "+++", "diff --git", "index ", "new file mode")):
+                break
+            if ln.startswith("+"):
+                out.append(ln[1:])
+            elif ln.startswith("\\ No newline"):
+                continue
+        return out
+
+    def _rebuild_as_modify(self, path: str, old_content: str, new_lines: list[str]) -> str:
+        """Собрать корректный modify-патч для существующего файла через git diff --no-index.
+
+        difflib не справляется с файлами из одной пустой строки ('\\n'):
+        генерирует hunk '\\n@@ -1 +1,N @@\\n-\\n...', который git apply не принимает.
+        Поэтому генерируем патч САМИМ git (diff --no-index) между содержимым HEAD
+        и желаемым содержимым — git сам выставит корректный hunk-заголовок.
+        """
+        new_content = "\n".join(new_lines) + "\n" if new_lines else ""
+        # абсолютные пути: git diff --no-index резолвит относительно cwd (= workdir),
+        # относительные пути .factory_old.tmp задваивались бы относительно workdir
+        old_tmp = self.workdir.resolve() / ".factory_old.tmp"
+        new_tmp = self.workdir.resolve() / ".factory_new.tmp"
+        old_tmp.write_text(old_content, encoding="utf-8")
+        new_tmp.write_text(new_content, encoding="utf-8")
+        r = subprocess.run(
+            ["git", "diff", "--no-index", str(old_tmp), str(new_tmp)],
+            cwd=self.workdir,
+            capture_output=True,
+            text=True,
+        )
+        old_tmp.unlink(missing_ok=True)
+        new_tmp.unlink(missing_ok=True)
+        if r.returncode not in (0, 1):
+            raise GitError(f"git diff --no-index failed: {r.stderr[:400]}")
+        diff = r.stdout
+        # заменить пути временных файлов на пути репозитория (a/<path> / b/<path>)
+        diff = diff.replace(f"a{old_tmp}", f"a/{path}")
+        diff = diff.replace(f"b{new_tmp}", f"b/{path}")
+        return diff
+
+    @staticmethod
+    def _split_sections(patch_text: str) -> list[str]:
+        """Разбить патч на секции по 'diff --git ' в начале строки.
+
+        Каждая секция — это diff одного файла (может содержать несколько hunk'ов).
+        Секции применяются ПОСЛЕДОВАТЕЛЬНО, поэтому сбой одной не откатывает уже
+        применённые (в отличие от применения всего патча разом).
+        """
+        if not patch_text.strip():
+            return []
+        sections: list[str] = []
+        current: list[str] = []
+        for line in patch_text.split("\n"):
+            if line.startswith("diff --git ") and current:
+                sections.append("\n".join(current))
+                current = []
+            current.append(line)
+        if current:
+            sections.append("\n".join(current))
+        return sections
+
+    def apply_patch(self, patch_text: str) -> None:
+        """Применить unified diff через git apply.
+
+        Патч-файл пишется по АБСОЛЮТНОМУ пути: git apply запускается с cwd=workdir,
+        поэтому относительный путь был бы резолвнут относительно workdir и
+        задваивался (can't open patch 'data/projects/<pid>/data/projects/...').
+        Перед применением патч проходит _sanitize_patch (backslash-переносы LLM)
+        и _fix_existing_new_files (new file для существующего файла).
+
+        Применение ПОСЕКЦИОННОЕ: LLM-патч может содержать секции разных типов,
+        для которых нужны разные флаги git apply:
+          * --recount: чинит завышенные LLM-счётчики в @@ (иначе git молча
+            применяет меньше строк — 'corrupt patch'/'wrong number of lines');
+          * без --recount: пересобранные _rebuild_as_modify секции для пустых/
+            однострочных файлов ('@@ -0,0'/'@@ -1') НЕЛЬЗЯ прогонять через
+            --recount ('patch does not apply') — их счётчики уже верные от git.
+        Поэтому каждая секция пробует сначала --recount, а при неудаче — plain.
+        """
+        clean = self._sanitize_patch(patch_text)
+        clean = self._fix_existing_new_files(clean)
+        sections = self._split_sections(clean)
+        if not sections:
+            return
+        patch_file = self.workdir.resolve() / ".factory_patch.diff"
+        errors: list[str] = []
+        for idx, sec in enumerate(sections):
+            patch_file.write_text(sec, encoding="utf-8")
+            recount = subprocess.run(
+                ["git", "apply", "--recount", "--check", str(patch_file)],
+                cwd=self.workdir,
+                capture_output=True,
+                text=True,
+            )
+            if recount.returncode == 0:
+                self._run("apply", "--recount", str(patch_file))
+                continue
+            plain = subprocess.run(
+                ["git", "apply", "--check", str(patch_file)],
+                cwd=self.workdir,
+                capture_output=True,
+                text=True,
+            )
+            if plain.returncode == 0:
+                self._run("apply", str(patch_file))
+                continue
+            errors.append(f"секция {idx}: {plain.stderr[:150]}")
+        if errors:
+            raise GitError(f"patch check failed: {' | '.join(errors)}")
 
     def current_commit(self) -> str:
         return self._run("rev-parse", "HEAD")
 
     def log(self, n: int = 5) -> str:
         return self._run("log", f"-{n}", "--oneline")
+
+    def ls_files(self) -> list[str]:
+        """Список отслеживаемых файлов репозитория (git ls-files)."""
+        out = self._run("ls-files")
+        return [p for p in out.splitlines() if p and not p.startswith(".git/")]
+
+    def show_file(self, path: str, limit: int = 60) -> str:
+        """Содержимое файла из рабочей копии (не более limit строк)."""
+        f = self.workdir / path
+        if not f.exists() or not f.is_file():
+            return f"<нет файла: {path}>"
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            return f"<ошибка чтения {path}: {exc}>"
+        if not lines:
+            return f"<пустой файл: {path}>"
+        shown = lines[:limit]
+        tail = f"\n... ({len(lines) - limit} строк опущено)" if len(lines) > limit else ""
+        return "\n".join(shown) + tail
+
+    def snapshot(self, max_files: int = 30, per_file: int = 60) -> str:
+        """Снапшот репозитория для контекста LLM: дерево файлов + содержимое.
+
+        LLM-исполнитель иначе галлюцинирует структуру проекта (путает имена
+        файлов, пишет патчи в несуществующие пути). Снапшот даёт фактическое
+        состояние кода, по которому можно генерировать корректный diff.
+        """
+        files = self.ls_files()
+        if not files:
+            return "<репозиторий пуст>"
+        parts = [f"=== Файлы репозитория ({len(files)}) ==="]
+        parts.append("\n".join(files))
+        for path in files[:max_files]:
+            parts.append(f"\n--- {path} ---")
+            parts.append(self.show_file(path, per_file))
+        return "\n".join(parts)

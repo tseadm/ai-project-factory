@@ -76,6 +76,35 @@ class TestBudgetRouter:
         assert a.needs_approval  # превышен лимит -> гейт владельца
         llm.close()
 
+    def test_paid_task_falls_back_to_free_when_no_paid_providers(self, tmp_path):
+        # Сценарий E2E: единственный провайдер — free (напр. DeepSeek), а планировщик
+        # пометил задачу paid. Paid-провайдеров нет -> фолбэк на лучший free.
+        # В mock-режиме _load_providers игнорирует enabled=False и включает всех с
+        # url+model, поэтому "выключаем" gpt через пустой base_url.
+        s = _settings(tmp_path)
+        s.gpt.base_url = ""
+        s.gpt.model = ""
+        llm = LLMClient(s)
+        router = BudgetRouter(llm, daily_spend_limit_usd=5.0)
+        a = router.assign("paid", "T3")
+        assert a.tier == "free"
+        assert not a.needs_approval
+        # deepseek может быть включён из .env тестового окружения — любой free ок
+        assert a.provider in ("ollama", "openrouter", "deepseek")
+        llm.close()
+
+    def test_paid_task_raises_when_no_providers_at_all(self, tmp_path):
+        s = _settings(tmp_path)
+        for p in (s.ollama, s.openrouter, s.gpt, s.deepseek, s.kimi, s.gemini,
+                  s.claude, s.grok, s.openrouter):
+            p.base_url = ""
+            p.model = ""
+        llm = LLMClient(s)
+        router = BudgetRouter(llm, daily_spend_limit_usd=5.0)
+        with pytest.raises(BudgetExhausted):
+            router.assign("paid", "T3")
+        llm.close()
+
     def test_summary_reports_spend(self, tmp_path):
         s = _settings(tmp_path)
         llm = LLMClient(s)
