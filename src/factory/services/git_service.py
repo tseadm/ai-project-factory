@@ -8,11 +8,25 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 
 logger = logging.getLogger("factory.git")
 
 _CREDENTIALS_IN_URL = re.compile(r"(https?://)([^/@\s]+)@")
+
+# Служебные файлы фабрики: продукта они не описывают, а в промпте уже переданы
+# отдельными блоками (макет — design_block, статусы — компактной сводкой).
+# На real-10 их текст в снапшоте занимал ~20 тыс. символов из 60 тыс.
+SNAPSHOT_SKIP = frozenset({
+    "state.json",
+    "design.json",
+    "figma.json",
+    "design-preview.html",
+    "pitch.json",
+    "pitch.md",
+    "README.md",
+})
 
 
 def mask_credentials(text: str) -> str:
@@ -506,19 +520,48 @@ class GitService:
         tail = f"\n... ({len(lines) - limit} строк опущено)" if len(lines) > limit else ""
         return "\n".join(shown) + tail
 
-    def snapshot(self, max_files: int = 30, per_file: int = 60) -> str:
+    def snapshot(
+        self,
+        max_files: int = 30,
+        per_file: int = 60,
+        max_chars: int = 12000,
+        focus: Iterable[str] = (),
+    ) -> str:
         """Снапшот репозитория для контекста LLM: дерево файлов + содержимое.
 
         LLM-исполнитель иначе галлюцинирует структуру проекта (путает имена
         файлов, пишет патчи в несуществующие пути). Снапшот даёт фактическое
         состояние кода, по которому можно генерировать корректный diff.
+
+        Бюджет символов и фокус на файлы задачи обязательны: на real-10 промпт
+        разросся до 74 тыс. символов (22 тыс. токенов), из которых 60 тыс. —
+        снапшот, и deepseek с лимитом ответа 8192 токена отвечал обрезанным
+        JSON или пустотой. Служебные файлы фабрики (state.json, макет, питч)
+        продукта не описывают и в промпте дублируются отдельными блоками.
         """
         files = self.ls_files()
         if not files:
             return "<репозиторий пуст>"
         parts = [f"=== Файлы репозитория ({len(files)}) ==="]
         parts.append("\n".join(files))
-        for path in files[:max_files]:
-            parts.append(f"\n--- {path} ---")
-            parts.append(self.show_file(path, per_file))
+        product = [f for f in files if Path(f).name not in SNAPSHOT_SKIP]
+        wanted = [p.lower() for p in focus if p]
+        # Файлы, упомянутые в задаче (test_spec/описание), идут первыми:
+        # именно их модель обязана править, остальные — только контекст.
+        product.sort(key=lambda p: 0 if any(w in p.lower() for w in wanted) else 1)
+        budget = max_chars
+        hidden: list[str] = []
+        for path in product[:max_files]:
+            block = f"\n--- {path} ---\n{self.show_file(path, per_file)}"
+            if len(block) > budget:
+                hidden.append(path)
+                continue
+            budget -= len(block)
+            parts.append(block)
+        if hidden:
+            parts.append(
+                f"\n<без содержимого ({len(hidden)}): {', '.join(hidden[:10])}"
+                + (" …" if len(hidden) > 10 else "")
+                + " — бюджет контекста исчерпан; при необходимости проси файл целиком>"
+            )
         return "\n".join(parts)

@@ -493,6 +493,76 @@ def test_executor_falls_back_to_diff_when_files_answer_truncated(monkeypatch, tm
     assert "VALUE2 = 2" in (root / "app.py").read_text(encoding="utf-8")
 
 
+# ------------------- бюджет промпта исполнителя (real-10, L13)
+
+
+def test_snapshot_skips_factory_artifacts(tmp_path):
+    """real-10: 60 тыс. символов снапшота, из них 20 тыс. — служебные файлы фабрики."""
+    root = _project(tmp_path)
+    (root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (root / "state.json").write_text('{"tasks": []}\n', encoding="utf-8")
+    (root / "pitch.md").write_text("# Питч\n" + "текст " * 500, encoding="utf-8")
+    (root / "design.json").write_text('{"screens": []}\n', encoding="utf-8")
+    git = GitService(root)
+    git.init()
+
+    snap = git.snapshot(max_files=40, per_file=80)
+
+    assert "--- app.py ---" in snap
+    assert "--- state.json ---" not in snap
+    assert "--- pitch.md ---" not in snap
+    assert "--- design.json ---" not in snap
+    assert "state.json" in snap, "путь остаётся в дереве файлов"
+
+
+def test_snapshot_respects_char_budget(tmp_path):
+    """Промпт не должен расти линейно по репозиторию: 74 тыс. символов ломают ответ."""
+    root = _project(tmp_path)
+    for i in range(10):
+        body = f"VALUE = {i}\n" + ("# " + "x" * 200 + "\n") * 200
+        (root / f"mod{i}.py").write_text(body, encoding="utf-8")
+    git = GitService(root)
+    git.init()
+
+    snap = git.snapshot(max_files=40, per_file=80, max_chars=6000)
+
+    assert len(snap) < 9000, f"бюджет снапшота превышен: {len(snap)}"
+    assert "без содержимого" in snap
+
+
+def test_snapshot_prefers_files_mentioned_in_task(tmp_path):
+    """Файлы задачи — первыми: они обязаны попасть в промпт, остальное контекст."""
+    root = _project(tmp_path)
+    (root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (root / "zz_notifier.py").write_text("def send_alert():\n    return 1\n", encoding="utf-8")
+    git = GitService(root)
+    git.init()
+
+    snap = git.snapshot(max_files=40, per_file=80, max_chars=70, focus=["zz_notifier.py"])
+
+    assert "--- zz_notifier.py ---" in snap
+    assert "def send_alert()" in snap
+    assert "--- app.py ---" not in snap
+
+
+def test_executor_prompt_is_compact(tmp_path):
+    """Полный state.json и служебные файлы больше не раздувают промпт исполнителя."""
+    root = _project(tmp_path)
+    (root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (root / "state.json").write_text('{"tasks": {"T1": {"status": "failed"}}}\n',
+                                     encoding="utf-8")
+    GitService(root).init()
+    executor = _executor(root, tmp_path)
+    task = _task("python -m pytest -q tests/test_app.py")
+
+    prompt = executor._build_prompt(task)
+
+    assert len(prompt) < 20000, f"промпт раздут: {len(prompt)} символов"
+    assert "T1=pending" in prompt, "статусы задач остались в сводке"
+    assert '"test_result"' not in prompt, "полный JSON состояния в промпт не идёт"
+    assert "--- state.json ---" not in prompt
+
+
 # ---------------------------------------------------------------- гигиена git
 
 

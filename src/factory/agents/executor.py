@@ -424,7 +424,9 @@ class TaskExecutor(Agent):
     def _build_prompt(self, task: Task, write_mode: str = "files") -> str:
         snapshot = ""
         try:
-            snapshot = self.git.snapshot(max_files=40, per_file=80)
+            snapshot = self.git.snapshot(
+                max_files=40, per_file=80, focus=self._task_paths(task),
+            )
         except Exception as exc:  # noqa: BLE001 — снапшот вторичен, не должен ронять задачу
             logger.warning("Не удалось построить снапшот репозитория: %s", exc)
             snapshot = "<снапшот недоступен>"
@@ -463,7 +465,7 @@ class TaskExecutor(Agent):
             f"Задача {task.task_id}: {task.title}\n{task.description}\n"
             f"Критерии приёмки: {'; '.join(task.acceptance_criteria)}\n"
             f"Тест-спека: {task.test_spec}\n"
-            f"Состояние проекта (state.json):\n{self.state.to_json()}\n"
+            f"Состояние проекта: {self._state_summary()}\n"
             f"{design_block}"
             f"=== ТЕКУЩЕЕ СОДЕРЖИМОЕ РЕПОЗИТОРИЯ ===\n{snapshot}\n"
             "ПРАВИЛА КОДА:\n"
@@ -475,6 +477,28 @@ class TaskExecutor(Agent):
             " - файл дописывай до конца: незакрытая скобка/строка = задача провалена.\n"
             f"{instruction}"
         )
+
+    @staticmethod
+    def _task_paths(task: Task) -> list[str]:
+        """Пути, упомянутые в задаче: их содержимое показываем в промпте первым."""
+        text = " ".join([task.description, *task.acceptance_criteria, task.test_spec])
+        return sorted(TaskExecutor._required_paths(text))
+
+    def _state_summary(self) -> str:
+        """Компактная сводка state.json вместо 10 тыс. символов полного JSON.
+
+        Модели нужны статусы задач, а не commit/updated_at/test_result каждой
+        строки: полный state.json занимал 10 тыс. символов промпта (на real-10
+        весь промпт разросся до 74 тыс. при лимите ответа 8192 токена).
+        """
+        rows: list[str] = []
+        for tid in sorted(self.state.tasks):
+            run = self.state.tasks[tid]
+            line = f"{tid}={run.status}"
+            if run.status in ("failed", "blocked") and run.error_log:
+                line += f" ({' '.join(run.error_log.split())[:120]})"
+            rows.append(line)
+        return f"прогресс {self.state.overall_progress_pct:.0f}%; " + ", ".join(rows)
 
     @staticmethod
     def _required_paths(spec: str) -> set[str]:
