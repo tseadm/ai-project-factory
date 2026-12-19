@@ -194,23 +194,41 @@ class Deployer:
                 ok=False, platform="vercel", paid=paid,
                 log=f"нет файлов для деплоя (пропущено: {len(skipped)})",
             )
+        # Один ретрай на сетевой сбой. Инцидент real-10 (resume10): Vercel
+        # ответил «timed out», GitHub — «Empty reply from server»; деплой
+        # падал и продукт оставался без URL, хотя сеть поднималась через
+        # секунды. Повторяем только транспортные ошибки, не HTTP-статусы.
+        resp = None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                with httpx.Client(timeout=60.0) as client:
+                    resp = client.post(
+                        # Новый проект без projectSettings: Vercel требует
+                        # подтвердить авто-детект фреймворка этим query-параметром.
+                        "https://api.vercel.com/v13/deployments?skipAutoDetectionConfirmation=1",
+                        headers={"Authorization": f"Bearer {self.vercel_token}"},
+                        json={
+                            "name": project_id,
+                            "project": project_id,
+                            "files": files,
+                            "target": "production",
+                            # framework=null -> «Other/static»: без него Vercel
+                            # запускает `npm run build` и падает ENOENT.
+                            "projectSettings": {"framework": None},
+                        },
+                    )
+                break
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt == 0:
+                    logger.warning("Vercel: сетевой сбой (%s) — повторяю деплой", exc)
+        if resp is None:
+            return DeployResult(
+                ok=False, platform="vercel", paid=paid,
+                log=f"deploy error: {last_exc}",
+            )
         try:
-            with httpx.Client(timeout=60.0) as client:
-                resp = client.post(
-                    # Новый проект без projectSettings: Vercel требует
-                    # подтвердить авто-детект фреймворка этим query-параметром.
-                    "https://api.vercel.com/v13/deployments?skipAutoDetectionConfirmation=1",
-                    headers={"Authorization": f"Bearer {self.vercel_token}"},
-                    json={
-                        "name": project_id,
-                        "project": project_id,
-                        "files": files,
-                        "target": "production",
-                        # framework=null -> «Other/static»: без него Vercel
-                        # запускает `npm run build` и падает ENOENT.
-                        "projectSettings": {"framework": None},
-                    },
-                )
             if resp.status_code >= 400:
                 return DeployResult(ok=False, platform="vercel", log=resp.text[:500], paid=paid)
             data = resp.json()

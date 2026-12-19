@@ -422,3 +422,90 @@ def test_vercel_deploy_falls_back_to_deployment_url(tmp_path, monkeypatch):
 
     assert res.ok
     assert res.url == "https://alias2-xyz.vercel.app"
+
+
+def test_vercel_deploy_retries_once_after_network_timeout(tmp_path, monkeypatch):
+    """real-10 resume10: Vercel ответил «timed out» — один ретрай спасает деплой."""
+    import httpx
+
+    from factory.services.deployer import Deployer
+
+    project = tmp_path / "projects" / "retry1"
+    project.mkdir(parents=True)
+    (project / "package.json").write_text('{"name": "retry1"}', encoding="utf-8")
+
+    calls: list[int] = []
+
+    class _Resp:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"id": "dpl_r", "url": "retry1-abc.vercel.app"}
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            calls.append(1)
+            if len(calls) == 1:
+                raise httpx.ReadTimeout("timed out")
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "Client", _Client)
+
+    res = Deployer(
+        workdir_root=tmp_path / "projects",
+        vercel_token="tok",
+        deploy_dir=tmp_path / "deploy",
+    ).deploy("retry1")
+
+    assert res.ok and not res.dry_run
+    assert res.url == "https://retry1-abc.vercel.app"
+    assert len(calls) == 2
+
+
+def test_vercel_deploy_gives_up_after_two_network_failures(tmp_path, monkeypatch):
+    """Два сетевых сбоя подряд — честный ok=False, а не бесконечный ретрай."""
+    import httpx
+
+    from factory.services.deployer import Deployer
+
+    project = tmp_path / "projects" / "retry2"
+    project.mkdir(parents=True)
+    (project / "package.json").write_text('{"name": "retry2"}', encoding="utf-8")
+
+    calls: list[int] = []
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            calls.append(1)
+            raise httpx.ConnectError("Empty reply from server")
+
+    monkeypatch.setattr(httpx, "Client", _Client)
+
+    res = Deployer(
+        workdir_root=tmp_path / "projects",
+        vercel_token="tok",
+        deploy_dir=tmp_path / "deploy",
+    ).deploy("retry2")
+
+    assert not res.ok
+    assert len(calls) == 2
+    assert "deploy error" in res.log
