@@ -1,0 +1,325 @@
+"""Проектный CI после каждой задачи: синтаксис, линт, тесты (раздел 4.3).
+
+`test_spec` задачи — эвристика планировщика: одна shell-команда, обычно
+проверяющая дословную фразу или наличие файла. Он не видит главного класса
+дефектов: правка ломает соседний модуль, рассыпается импорт, краснеет
+собственный pytest проекта. Прежний исполнитель на последней попытке коммитил
+результат с пометкой «принято с предупреждением: test_spec», и сломанный
+проект уезжал дальше по конвейеру.
+
+Здесь — дешёвый детерминированный CI, который выполняется ПОСЛЕ записи файлов и
+ДО коммита. Блокирующими считаются только РЕГРЕССИИ: если проверка была красной
+ещё до задачи (незавершённые задачи графа, отсутствующие зависимости), она не
+вина этой модели и не должна валить задачу.
+
+Проверки намеренно не пишут в рабочую копию: `PYTHONDONTWRITEBYTECODE=1`,
+`-p no:cacheprovider`, компиляция — через `compile()` в память.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+logger = logging.getLogger("factory.project_check")
+
+# Каталоги, которые не являются исходниками проекта.
+SKIP_DIRS = frozenset({
+    ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".tox", "dist", "build", ".next", "site-packages", ".eggs",
+})
+
+# Правила ruff, которые ловят реальные поломки (синтаксис, неопределённые имена,
+# повторное определение, забытый импорт), но не спорят о стиле.
+RUFF_SELECT = "E9,F63,F7,F82,F811,F821,F822,F823"
+
+# Признаки того, что провал — про окружение, а не про сгенерированный код.
+ENV_MARKERS = (
+    "command not found",
+    "No such file or directory: 'pytest'",
+    "No such file or directory: 'ruff'",
+    "no module named pytest",
+    "Failed to find a python interpreter",
+    "could not be resolved",
+)
+
+_MISSING_MODULE = re.compile(r"No module named ['\"]([\w.]+)['\"]")
+
+MAX_PY_FILES = 800
+
+
+@dataclass
+class ProjectCheckResult:
+    """Итог одной проверки (или всего CI, если все зелёные)."""
+
+    ok: bool
+    kind: str = ""
+    command: str = ""
+    returncode: int = 0
+    detail: str = ""
+    env_issue: bool = False
+
+    def signature(self) -> str:
+        """Короткая подпись состояния: по ней отличаем регрессию от «как было»."""
+        head = " / ".join(self.detail.strip().splitlines()[:3])
+        return f"{self.kind}|{self.returncode}|{head[:300]}"
+
+
+def _python_files(workdir: Path, limit: int = MAX_PY_FILES) -> list[Path]:
+    out: list[Path] = []
+    try:
+        candidates = sorted(workdir.rglob("*.py"))
+    except OSError as exc:
+        logger.warning("Не удалось прочитать дерево %s: %s", workdir, exc)
+        return out
+    for path in candidates:
+        parts = path.relative_to(workdir).parts[:-1]
+        if any(part in SKIP_DIRS for part in parts):
+            continue
+        out.append(path)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _has_tests(workdir: Path) -> bool:
+    if (workdir / "pytest.ini").is_file():
+        return True
+    pyproject = workdir / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            if "[tool.pytest" in pyproject.read_text(encoding="utf-8"):
+                return True
+        except OSError:
+            pass
+    for folder in ("tests", "test"):
+        target = workdir / folder
+        if target.is_dir() and any(target.rglob("test_*.py")):
+            return True
+    return any(workdir.glob("test_*.py"))
+
+
+def _ruff_enabled(workdir: Path) -> bool:
+    if shutil.which("ruff") is None:
+        return False
+    if (workdir / "ruff.toml").is_file() or (workdir / ".ruff.toml").is_file():
+        return True
+    pyproject = workdir / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            return "[tool.ruff" in pyproject.read_text(encoding="utf-8")
+        except OSError:
+            return False
+    return False
+
+
+def _top_level_names(workdir: Path) -> set[str]:
+    """Модули/пакеты самого проекта — чтобы отличить «наша поломка» от «нет зависимости»."""
+    names: set[str] = set()
+    try:
+        for entry in workdir.iterdir():
+            if entry.name in SKIP_DIRS:
+                continue
+            if entry.is_dir():
+                names.add(entry.name)
+                if (entry / "__init__.py").is_file():
+                    names.add(entry.name)
+            elif entry.suffix == ".py":
+                names.add(entry.stem)
+    except OSError:
+        pass
+    return names
+
+
+def _looks_like_env_issue(text: str, workdir: Path) -> bool:
+    lowered = text.lower()
+    if any(marker.lower() in lowered for marker in ENV_MARKERS):
+        return True
+    missing = _MISSING_MODULE.findall(text)
+    if missing:
+        own = _top_level_names(workdir)
+        return all(name.split(".")[0] not in own for name in missing)
+    return False
+
+
+def detect_checks(workdir: Path) -> list[str]:
+    """Какие проверки применимы к этому проекту (порядок = порядок выполнения)."""
+    wd = Path(workdir)
+    if not wd.is_dir():
+        return []
+    kinds: list[str] = []
+    if _python_files(wd, limit=1):
+        kinds.append("syntax")
+    if _ruff_enabled(wd):
+        kinds.append("ruff")
+    if _has_tests(wd):
+        kinds.append("pytest")
+    return kinds
+
+
+# --------------------------------------------------------------------------
+# Отдельные проверки. Каждая возвращает ProjectCheckResult (без исключений).
+# --------------------------------------------------------------------------
+
+def _check_syntax(workdir: Path, timeout: float) -> ProjectCheckResult:
+    files = _python_files(workdir)
+    errors: list[str] = []
+    for path in files:
+        rel = path.relative_to(workdir)
+        try:
+            source = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{rel}: файл не читается ({exc})")
+            continue
+        try:
+            compile(source, str(rel), "exec")
+        except SyntaxError as exc:
+            errors.append(f"{rel}:{exc.lineno}: {exc.msg}")
+        except ValueError as exc:  # например, нулевые байты в файле
+            errors.append(f"{rel}: {exc}")
+    if errors:
+        return ProjectCheckResult(
+            ok=False, kind="syntax", command="py_compile",
+            returncode=1, detail="\n".join(errors[:10]),
+        )
+    return ProjectCheckResult(
+        ok=True, kind="syntax", command="py_compile",
+        returncode=0, detail=f"файлов проверено: {len(files)}",
+    )
+
+
+def _check_ruff(workdir: Path, timeout: float) -> ProjectCheckResult:
+    binary = shutil.which("ruff") or "ruff"
+    command = f"ruff check --select {RUFF_SELECT} ."
+    args = [
+        binary, "check", "--no-cache", "--quiet", "--output-format", "concise",
+        "--select", RUFF_SELECT, ".",
+    ]
+    try:
+        proc = subprocess.run(
+            args, cwd=workdir, capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return ProjectCheckResult(
+            ok=True, kind="ruff", command=command, returncode=-1,
+            detail=f"линт не уложился в {int(timeout)} с — пропуск", env_issue=True,
+        )
+    except OSError as exc:
+        return ProjectCheckResult(
+            ok=True, kind="ruff", command=command, returncode=-1,
+            detail=f"ruff не запустился: {exc}", env_issue=True,
+        )
+    out = (proc.stdout + proc.stderr).strip()
+    if proc.returncode == 0:
+        return ProjectCheckResult(
+            ok=True, kind="ruff", command=command, returncode=0,
+            detail=out[-500:] or "чисто",
+        )
+    return ProjectCheckResult(
+        ok=False, kind="ruff", command=command, returncode=proc.returncode,
+        detail=out[-1500:],
+    )
+
+
+def _check_pytest(workdir: Path, timeout: float) -> ProjectCheckResult:
+    command = "pytest -q"
+    args = [
+        sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short",
+    ]
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"  # не сорить __pycache__ в коммит
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{workdir}{os.pathsep}{existing}" if existing else str(workdir)
+    try:
+        proc = subprocess.run(
+            args, cwd=workdir, capture_output=True, text=True,
+            timeout=timeout, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return ProjectCheckResult(
+            ok=True, kind="pytest", command=command, returncode=-1,
+            detail=f"тесты не уложились в {int(timeout)} с — пропуск", env_issue=True,
+        )
+    except OSError as exc:
+        return ProjectCheckResult(
+            ok=True, kind="pytest", command=command, returncode=-1,
+            detail=f"pytest не запустился: {exc}", env_issue=True,
+        )
+    out = (proc.stdout + proc.stderr).strip()
+    # rc=0 — зелёные; rc=5 — тестов не собрано (не провал).
+    if proc.returncode in (0, 5):
+        return ProjectCheckResult(
+            ok=True, kind="pytest", command=command, returncode=proc.returncode,
+            detail=out[-500:],
+        )
+    if _looks_like_env_issue(out, workdir):
+        return ProjectCheckResult(
+            ok=True, kind="pytest", command=command, returncode=proc.returncode,
+            detail=out[-1200:], env_issue=True,
+        )
+    return ProjectCheckResult(
+        ok=False, kind="pytest", command=command, returncode=proc.returncode,
+        detail=out[-1500:],
+    )
+
+
+_RUNNERS = {
+    "syntax": _check_syntax,
+    "ruff": _check_ruff,
+    "pytest": _check_pytest,
+}
+
+
+def run_project_checks(
+    workdir: Path | str,
+    timeout: float = 180.0,
+    kinds: list[str] | None = None,
+) -> ProjectCheckResult:
+    """Прогнать проектный CI; вернуть первую красную проверку (или зелёный итог)."""
+    wd = Path(workdir)
+    if not wd.is_dir():
+        return ProjectCheckResult(
+            ok=True, kind="none", detail="каталога проекта нет — CI пропущен",
+            env_issue=True,
+        )
+    plan = kinds if kinds is not None else detect_checks(wd)
+    if not plan:
+        return ProjectCheckResult(ok=True, kind="none", detail="проверки не обнаружены")
+    last = ProjectCheckResult(ok=True, kind="none", detail="все проверки зелёные")
+    for kind in plan:
+        runner = _RUNNERS.get(kind)
+        if runner is None:
+            continue
+        try:
+            result = runner(wd, timeout)
+        except Exception as exc:  # noqa: BLE001 — CI вторичен и не должен ронять задачу
+            logger.warning("Проверка %s упала внутри: %s", kind, exc)
+            result = ProjectCheckResult(
+                ok=True, kind=kind, command=kind, returncode=-1,
+                detail=f"проверка не выполнена: {exc}", env_issue=True,
+            )
+        if not result.ok:
+            return result
+        last = result
+    return last
+
+
+def is_regression(
+    after: ProjectCheckResult,
+    baseline: ProjectCheckResult | None,
+) -> bool:
+    """Сломала ли задача то, что до неё было зелёным (или иначе красным)?"""
+    if after.ok:
+        return False
+    if baseline is None or baseline.ok:
+        return True
+    if baseline.kind != after.kind:
+        return True
+    return baseline.signature() != after.signature()

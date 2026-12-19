@@ -11,7 +11,16 @@ from typing import Annotated, Any
 
 from langgraph.graph import MessagesState
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, Field
+from pydantic import Field
+
+
+# Reducer для audit_log (append): аудит-трейл не должен затираться узлами.
+def append_audit(current: list[str], update: Any) -> list[str]:
+    if update is None:
+        return current
+    if isinstance(update, list):
+        return current + update
+    return current + [update]
 
 
 class FactoryState(MessagesState):
@@ -24,15 +33,30 @@ class FactoryState(MessagesState):
     # ---- идентификация ----
     project_id: str = ""
     thread_id: str = ""
+    brief: str = ""                                          # пожелание владельца для скаутов
 
     # ---- IDEATION ----
     ideas: list[dict] = Field(default_factory=list)          # сериализованные Idea
     shortlisted: list[dict] = Field(default_factory=list)    # после RealityFilter
+    market_analyses: list[dict] = Field(default_factory=list)  # MarketAnalysis (dict)
     idea_gate_id: str = ""
+
+    # ---- PITCH (презентация идеи до дизайна) ----
+    pitch: dict | None = None                                 # PitchDeck (dict)
+    pitch_path: str = ""                                      # путь к pitch.md
+
+    # ---- DESIGN ----
+    design_spec: dict | None = None                           # DesignSpec (dict)
+    design_gate_id: str = ""
+    design_approved: bool = False
+    # Приёмка макета детерминированными гейтами DCE (DceReport, dict):
+    # verdict=pass|fail|error|skipped + дефекты с JSON Pointer'ами.
+    design_contract: dict | None = None
 
     # ---- PLANNING ----
     task_graph: dict | None = None                            # TaskGraph (dict)
     plan_escalated: str = ""                                  # причина эскалации планирования
+    plan_gate_id: str = ""                                    # гейт HUMAN_ESCALATION плана
     notion_ref: str = ""
 
     # ---- EXECUTION ----
@@ -40,30 +64,61 @@ class FactoryState(MessagesState):
     current_task_id: str = ""
     exec_results: list[dict] = Field(default_factory=list)
     workdir: str = ""
+    spend_gate_id: str = ""                                   # гейт SPEND_APPROVAL (раздел 0б)
 
     # ---- QA ----
     qa_outcomes: list[dict] = Field(default_factory=list)
     qa_escalated_to_owner: bool = False
 
+    # ---- VERIFICATION (независимый второй агент) ----
+    verification_report: dict | None = None                   # VerificationReport (dict)
+    verification_attempts: int = 0
+    verification_passed: bool = False
+    verification_gate_id: str = ""
+    # Раунды авто-фикса (lever 7): провал верификации -> задачи-фиксы.
+    # Человека зовём (HUMAN_ESCALATION), только когда раунды кончились.
+    autofix_rounds: int = 0
+
     # ---- OPS / GROWTH / REPORT ----
     hosting_upgrade_gate_id: str = ""
+    git_push: dict | None = None                              # результат push в remote
+    # Без этих полей ops_node писал их «в никуда»: LangGraph отбрасывает
+    # ключи, отсутствующие в схеме состояния, и UI не видел деплой/метрики.
+    deploy_result: dict | None = None                         # DeployResult (dict)
+    metrics: dict | None = None                               # снимок метрик проекта
     growth_draft: dict | None = None
+    marketing_kit: dict | None = None
+    publish_gate_id: str = ""                                 # гейт PUBLIC_COMMUNICATION
+    published: list[dict] = Field(default_factory=list)       # факты публикации (аудит)
+    # ---- OUTREACH (раздел 7.4: лиды из карт и письма предприятиям) ----
+    leads: list[dict] = Field(default_factory=list)            # Lead (dict) из карт
+    outreach_draft: dict | None = None                         # lead_id -> OutreachMessage
+    outreach_log: list[dict] = Field(default_factory=list)     # отправлено/отказано (аудит)
     latest_report: str = ""
     kill_continue_gate_id: str = ""
+    # Оценка качества результата (services.quality_score.QualityScore.as_dict()):
+    # 0..100 + разложение по компонентам и штрафы. Считается в reporting_node.
+    quality_score: dict | None = None
+
+    # ---- FEEDBACK LOOP (Фаза 6B) ----
+    feedback_report: dict | None = None                       # FeedbackReport (dict)
+    feedback_gate_id: str = ""                                # гейт PRODUCT_CHANGE
+    feedback_applied: bool = False                            # изменения уже внесены
+    feedback_cycles: int = 0                                  # сколько циклов прошло
+    feedback_resume_execution: bool = False                   # вернуть поток в execution
+
+    # ---- STRATEGY (Фаза 6C) ----
+    strategy: dict | None = None                              # StrategyReport (dict)
+    phase_review: dict | None = None                          # PhaseReview: стадии pre_seed..C
+    strategy_cycles: int = 0                                  # номер периода стратегии
+
+    # ---- SWARM (Фаза 7) ----
+    swarm: dict = Field(default_factory=dict)                 # метаданные роя по этапам
 
     # ---- служебное ----
     errors: list[str] = Field(default_factory=list)
-    audit_log: list[str] = Field(default_factory=list)        # аудит-трейл protected-действий
+    audit_log: Annotated[list[str], append_audit] = Field(default_factory=list)
     phase: str = "ideation"                                   # текущая фаза графа
-
-
-# Reducer для audit_log (append)
-def append_audit(current: list[str], update: Any) -> list[str]:
-    if update is None:
-        return current
-    if isinstance(update, list):
-        return current + update
-    return current + [update]
 
 
 # Тип сообщений для add_messages (нужен в reduce-полях с сообщениями)

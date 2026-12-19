@@ -4,18 +4,20 @@
   factory run         — запустить новый поток (идея -> ... -> отчёт)
   factory resume      — продолжить остановленный поток (после решения гейта)
   factory status      — показать состояние потока/гейтов
+  factory leads       — проспектинг: лиды, письма и журнал отправок
   factory gate list   — список гейтов
   factory gate decide — принять решение по гейту (approve/reject)
   factory demo        — полный прогон с auto-approve (только dev/demo)
   factory listen      — интерактивная команда-гейт (ввод решения в консоли)
   factory signals     — собрать реальные сигналы трендов (HackerNews/GitHub)
   factory deploy      — деплой проекта на free-tier хостинг (dry-run без токена)
+  factory dce-check   — приёмка макета проекта гейтами DCE (ручной прогон)
+  factory mail-test   — живая проверка почтового ящика (порт + тестовое письмо)
 """
 
 from __future__ import annotations
 
-import logging
-import sys
+import json
 from pathlib import Path
 
 import typer
@@ -23,6 +25,7 @@ from rich.console import Console
 from rich.table import Table
 
 from factory.config import get_settings
+from factory.domain.design_contract import DceReport
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
 
@@ -46,18 +49,27 @@ def _graph() -> FactoryGraph:
 
 @app.command()
 def run(
-    thread_id: str = typer.Option("default", "--thread", "-t", help="ID потока (thread) для чекпоинтов"),
+    thread_id: str = typer.Option(
+        "default", "--thread", "-t", help="ID потока (thread) для чекпоинтов"
+    ),
     brief: str = typer.Option("", "--brief", "-b", help="Бриф для Idea Scout"),
 ) -> None:
     """Запустить новый поток: ideation -> ... -> reporting."""
     g = _graph()
     try:
-        console.print(f"[bold]Запуск потока [cyan]{thread_id}[/cyan] (backend={g.settings.llm_backend})[/bold]")
-        out = g.run(thread_id, initial={"project_id": thread_id, "thread_id": thread_id, "brief": brief})
+        console.print(
+            f"[bold]Запуск потока [cyan]{thread_id}[/cyan] "
+            f"(backend={g.settings.llm_backend})[/bold]"
+        )
+        out = g.run(
+            thread_id,
+            initial={"project_id": thread_id, "thread_id": thread_id, "brief": brief},
+        )
         _print_state(out)
         if out.get("idea_gate_id"):
             console.print(
-                "\n[yellow]⏳ Гейт идеи создан. Решение: `factory gate list` / `factory gate decide`[/yellow]"
+                "\n[yellow]⏳ Гейт идеи создан. Решение: `factory gate list` / "
+                "`factory gate decide`[/yellow]"
             )
     finally:
         g.close()
@@ -93,6 +105,90 @@ def status(
             return
         _print_state(st)
         _print_gates(g)
+    finally:
+        g.close()
+
+
+# ------------------------------------------------------------------ leads
+
+@app.command()
+def leads(
+    thread_id: str = typer.Option("default", "--thread", "-t", help="ID потока"),
+    json_out: bool = typer.Option(False, "--json", help="Сырой JSON вместо таблиц"),
+) -> None:
+    """Проспектинг потока: лиды, черновики писем, журнал отправок и unlocks гейта."""
+    g = _graph()
+    try:
+        st = g.get_state(thread_id)
+        if not st:
+            console.print("[red]Поток не найден (нет чекпоинтов).[/red]")
+            return
+        found = st.get("leads") or []
+        drafts = st.get("outreach_draft") or {}
+        sent = st.get("outreach_log") or []
+        if json_out:
+            console.print_json(json.dumps(
+                {
+                    "thread_id": thread_id,
+                    "leads": found,
+                    "outreach_draft": drafts,
+                    "outreach_log": sent,
+                },
+                ensure_ascii=False,
+                default=str,
+            ))
+            return
+        if not found:
+            console.print(
+                "[yellow]Лидов нет. Включите FACTORY_OUTREACH_ENABLED=true "
+                "и прогоните поток заново.[/yellow]"
+            )
+            return
+        table = Table(title=f"Лиды потока {thread_id}")
+        table.add_column("ID")
+        table.add_column("Предприятие")
+        table.add_column("Город")
+        table.add_column("Канал")
+        table.add_column("Контакт")
+        table.add_column("Письмо")
+        for lead in found:
+            lead_id = str(lead.get("lead_id", ""))
+            email = str(lead.get("email", ""))
+            channel = _channel_of(lead)
+            table.add_row(
+                lead_id,
+                str(lead.get("name", ""))[:32],
+                str(lead.get("city", ""))[:16],
+                channel,
+                (email or str(lead.get("phone") or lead.get("website") or "—"))[:30],
+                (str(drafts.get(lead_id, {}).get("subject", ""))[:32] or "—")
+                if lead_id in drafts
+                else "[dim]не готовится[/dim]",
+            )
+        console.print(table)
+        if sent:
+            log_table = Table(title="Журнал отправок")
+            log_table.add_column("Лид")
+            log_table.add_column("Статус")
+            log_table.add_column("Кому")
+            log_table.add_column("Причина")
+            for item in sent:
+                log_table.add_row(
+                    str(item.get("lead", item.get("lead_id", "")))[:24],
+                    str(item.get("status", "")),
+                    str(item.get("to", ""))[:28],
+                    str(item.get("reason", "") or item.get("external_id", ""))[:40],
+                )
+            console.print(log_table)
+        for gate in g.gates.list_gates(project_id=str(st.get("project_id") or "")):
+            allowed = [u for u in gate.unlocks if u.startswith("send_to_customer:")]
+            if gate.status.value != "pending" or not allowed:
+                continue
+            console.print(
+                f"\n[bold]Гейт {gate.gate_id}[/bold]: {gate.description}\n"
+                f"  одобрение разрешит письма {len(allowed)} адресатам → "
+                f"factory gate decide {gate.gate_id} --approve && factory resume"
+            )
     finally:
         g.close()
 
@@ -173,7 +269,9 @@ def demo() -> None:
 def web(
     host: str = typer.Option("127.0.0.1", "--host", help="Адрес прослушивания"),
     port: int = typer.Option(8000, "--port", "-p", help="Порт"),
-    reload: bool = typer.Option(False, "--reload", help="Автоперезагрузка при изменении кода (dev)"),
+    reload: bool = typer.Option(
+        False, "--reload", help="Автоперезагрузка при изменении кода (dev)"
+    ),
 ) -> None:
     """Запустить веб-дашборд (FastAPI + SPA)."""
     _log()
@@ -221,14 +319,78 @@ def deploy(project_id: str = typer.Argument(..., help="ID проекта (пап
         workdir_root=s.workdir_root,
         netlify_token=s.netlify_token,
         vercel_token=s.vercel_token,
+        platform=getattr(s, "deploy_platform", "auto"),
     )
     res = d.deploy(project_id)
-    console.print(f"[bold]{'OK' if res.ok else 'FAIL'}[/bold] platform={res.platform} dry={res.dry_run}")
+    console.print(
+        f"[bold]{'OK' if res.ok else 'FAIL'}[/bold] platform={res.platform} dry={res.dry_run}"
+    )
     console.print(f"URL: [cyan]{res.url}[/cyan]")
     if res.log:
         console.print(f"Log: {res.log[-300:]}")
     if res.manifest_path:
         console.print(f"Manifest: {res.manifest_path}")
+
+
+@app.command()
+def report(
+    thread_id: str = typer.Option("default", "--thread", "-t", help="ID потока"),
+    notify: bool = typer.Option(False, "--notify", help="Отправить отчёт в Telegram владельцу"),
+) -> None:
+    """Ежедневный отчёт по метрикам без прогона графа (для cron).
+
+    Метрики берутся из MetricsAggregator (metrics.json / Plausible / deploy_only),
+    рекомендация — от ReportAgent. Гейт KILL_CONTINUE НЕ создаётся: это
+    read-only снимок, решение принимает владелец отдельно.
+    """
+    _log()
+    from factory.agents.growth import ReportAgent
+    from factory.config import get_settings
+    from factory.services.metrics import MetricsAggregator
+    from factory.services.notifier import Notifier
+
+    s = get_settings()
+    g = _graph()
+    try:
+        st = g.get_state(thread_id)
+        if not st:
+            console.print(f"[red]Поток {thread_id} не найден[/red]")
+            raise typer.Exit(code=1)
+        pid = st.get("project_id") or thread_id
+
+        agg = MetricsAggregator(
+            workdir_root=s.workdir_root,
+            plausible_api_key=s.plausible_api_key,
+            plausible_site_id=s.plausible_site_id,
+            timeout_seconds=s.metrics_timeout_seconds,
+            stripe_api_key=s.stripe_api_key,
+        )
+        snapshot = agg.collect(pid, st.get("deploy_result"))
+        metrics = {
+            "dau": snapshot.dau,
+            "conversion": snapshot.conversion,
+            "mrr": snapshot.mrr,
+            "retention": snapshot.retention,
+        }
+        reporter = ReportAgent(g.llm)
+        rec = reporter.recommend(metrics)
+        text = reporter.daily_report(pid, metrics, rec)
+        if not snapshot.has_data:
+            text += (
+                "\n\n> Метрики не собраны (нет metrics.json, Plausible и успешного деплоя). "
+                "Рекомендация основана на отсутствии данных."
+            )
+
+        console.print(text)
+        console.print(f"[dim]source={snapshot.source}[/dim]")
+
+        if notify:
+            Notifier(
+                bot_token=s.telegram.get("bot_token", ""),
+                chat_id=s.telegram.get("chat_id", ""),
+            ).notify(text)
+    finally:
+        g.close()
 
 
 # ------------------------------------------------------------------ listen
@@ -243,16 +405,21 @@ def listen(thread_id: str = typer.Option("default", "--thread", "-t")) -> None:
         for _ in range(20):
             pending = g.gates.pending_for(thread_id)
             if not pending:
-                console.print("[green]Нет открытых гейтов. Поток завершён или ждёт новых событий.[/green]")
+                console.print(
+                    "[green]Нет открытых гейтов. Поток завершён или ждёт новых событий.[/green]"
+                )
                 break
             for gate in pending:
                 console.print(
-                    f"\n[yellow]⏳ Гейт: {gate.gate_id} ({gate.gate_type.value})\n{gate.description}[/yellow]"
+                    f"\n[yellow]⏳ Гейт: {gate.gate_id} ({gate.gate_type.value})\n"
+                    f"{gate.description}[/yellow]"
                 )
                 choice = typer.prompt("approve / reject / skip", default="approve")
                 if choice == "skip":
                     continue
-                g.gates.decide(gate.gate_id, approved=(choice == "approve"), decided_by="console-owner")
+                g.gates.decide(
+                    gate.gate_id, approved=(choice == "approve"), decided_by="console-owner"
+                )
                 console.print("[green]Гейт решён. Продолжаю граф...[/green]")
                 state = g.run(thread_id)
                 _print_state(state)
@@ -260,7 +427,234 @@ def listen(thread_id: str = typer.Option("default", "--thread", "-t")) -> None:
         g.close()
 
 
+# ------------------------------------------------------------------ dce-check
+
+@app.command("dce-check")
+def dce_check(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root с design.json)"),
+    rebaseline: bool = typer.Option(
+        False, "--rebaseline", help="Переснять эталон visual-diff (после изменения макета)"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Печатать отчёт в JSON"),
+) -> None:
+    """Приёмка макета проекта гейтами DCE (Design Contract Enforcer).
+
+    Ручной прогон без графа: берёт `design.json` из каталога проекта, собирает
+    контракт и спеки, снимает эталон (если его ещё нет) и печатает вердикт по
+    гейтам. Код возврата: 0 — `pass`, 1 — `fail`/`error`, 2 — прогон не состоялся
+    (нет макета или `dce`).
+    """
+    _log()
+    from factory.domain.design import DesignSpec
+    from factory.services.design_contract import DceRunner
+
+    s = get_settings()
+    workdir = Path(s.workdir_root) / project_id
+    design_path = workdir / "design.json"
+    if not design_path.is_file():
+        console.print(f"[red]Нет макета: {design_path}[/red]")
+        raise typer.Exit(code=2)
+
+    runner = DceRunner(
+        binary=s.dce_bin,
+        widths=s.dce_widths,
+        timeout_seconds=s.dce_timeout_seconds,
+        rebaseline=rebaseline or s.dce_rebaseline,
+        enabled=True,
+    )
+    if not runner.available():
+        console.print(
+            f"[red]dce не найден: {runner.binary!r} "
+            "(установите dce в PATH или задайте FACTORY_DCE_BIN)[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    design = DesignSpec.model_validate_json(design_path.read_text(encoding="utf-8"))
+    report = runner.run(workdir, design, project_id=project_id)
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    else:
+        _print_dce_report(report)
+    if report.verdict != "pass":
+        raise typer.Exit(code=1)
+
+
+# ------------------------------------------------------------------ mail-test
+
+@app.command("mail-test")
+def mail_test(
+    to: str = typer.Option("", "--to", "-t", help="Кому отправить тестовое письмо"),
+    probe_only: bool = typer.Option(
+        False, "--probe-only", help="Только проверить SMTP-порт, письмо не отправлять"
+    ),
+    login_only: bool = typer.Option(
+        False,
+        "--login-only",
+        help="Проверить логин в SMTP (пароль приложения) без отправки письма",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Печатать результат в JSON"),
+    all_accounts: bool = typer.Option(
+        False,
+        "--all",
+        "-a",
+        help="Проверить все ящики пула (env + data/mail_accounts.json)",
+    ),
+) -> None:
+    """Живая проверка почтового ящика: доходит ли письмо (или хотя бы порт).
+
+    Единственный шаг проспектинга, который не проверяется на моках. Сначала
+    TCP-проверка порта (хостинги часто блокируют 25/465/587 и при этом
+    переменные окружения выглядят здоровыми), затем реальное письмо через
+    `services/mail.py`. Код возврата: 0 — письмо ушло (или порт доступен при
+    `--probe-only`), 1 — нет.
+
+    `--all` проверяет весь пул отправителей: основной ящик из переменных
+    окружения и реестр `data/mail_accounts.json` — так видно, какие из
+    нескольких ящиков реально живые, до того как ротация начнёт письма.
+
+    `--login-only` — средний уровень: `AUTH` + `NOOP`, без письма. Пароль
+    приложения иначе проверяется только реальной отправкой, а её не хочется
+    тратить на «правильно ли заполнен реестр».
+    """
+    _log()
+    settings = get_settings()
+    target = (to or str(getattr(settings, "publish_email_to", "") or "")).strip()
+    if all_accounts:
+        result, code = _mail_test_all(
+            settings, target=target, probe_only=probe_only, login_only=login_only,
+        )
+    else:
+        from factory.services.mail import MailConfig
+
+        result, code = _mail_test_one(
+            MailConfig.from_settings(settings),
+            target=target, probe_only=probe_only, login_only=login_only,
+        )
+    if as_json:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    elif all_accounts:
+        console.print(f"\n[bold]Проверка пула ящиков[/bold] ({len(result['accounts'])} шт.)")
+        for row in result["accounts"]:
+            _print_mail_test(row)
+    else:
+        _print_mail_test(result)
+    if code:
+        raise typer.Exit(code=1)
+
+
+def _mail_test_one(
+    cfg, *, target: str, probe_only: bool, login_only: bool = False,
+) -> tuple[dict, int]:
+    """Проверка одного ящика: порт, логин, затем (если можно) письмо."""
+    from factory.services.mail import check_login, probe_smtp, send_message
+
+    probe = probe_smtp(cfg, timeout_seconds=min(5.0, cfg.timeout_seconds))
+    result: dict = {"from": cfg.sender, "probe": probe}
+    code = 0 if probe.get("reachable") else 1
+    if probe.get("reachable") and login_only:
+        logged = check_login(cfg)
+        result["login"] = logged
+        code = 0 if logged.get("ok") else 1
+    elif probe.get("reachable") and not probe_only:
+        if not target:
+            result["error"] = (
+                "не указан адресат: передайте --to или задайте FACTORY_PUBLISH_EMAIL_TO"
+            )
+            code = 1
+        else:
+            sent = send_message(
+                cfg,
+                to=target,
+                subject="Проверка почтового ящика фабрики",
+                body=(
+                    "Это тестовое письмо от AI Project Factory.\n"
+                    "Если вы его видите, ящик настроен верно и письма предприятиям уйдут."
+                ),
+            )
+            result["send"] = sent
+            result["to"] = target
+            code = 0 if sent.get("ok") else 1
+    return result, code
+
+
+def _mail_test_all(
+    settings, *, target: str, probe_only: bool, login_only: bool = False,
+) -> tuple[dict, int]:
+    """Проверка всех ящиков пула. Код 0 — только если живы все."""
+    from factory.services.mail import MailPool
+
+    pool = MailPool.from_settings(settings)
+    accounts = list(pool.accounts)
+    if not accounts:
+        return {
+            "accounts": [],
+            "senders": [],
+            "error": "в пуле нет ни одного настроенного ящика",
+        }, 1
+    rows: list[dict] = []
+    code = 0
+    for cfg in accounts:
+        row, row_code = _mail_test_one(
+            cfg, target=target, probe_only=probe_only, login_only=login_only,
+        )
+        rows.append(row)
+        code = max(code, row_code)
+    return {"accounts": rows, "senders": pool.senders, "to": target}, code
+
+
 # ------------------------------------------------------------------ helpers
+
+def _print_mail_test(result: dict) -> None:
+    """Вывод `factory mail-test`: что именно проверили и что из этого вышло."""
+    probe = result.get("probe") or {}
+    console.print("\n[bold]Проверка почтового ящика[/bold]")
+    if result.get("from"):
+        console.print(f"[dim]Отправитель: {result['from']}[/dim]")
+    if not probe.get("configured"):
+        console.print(f"[red]SMTP не настроен:[/red] {probe.get('detail', '')}")
+        console.print(
+            "[dim]Нужны FACTORY_PUBLISH_EMAIL_SMTP_HOST и FACTORY_PUBLISH_EMAIL_FROM "
+            "(обычно ещё USER/PASSWORD и PORT).[/dim]"
+        )
+    else:
+        mark = "[green]доступен[/green]" if probe.get("reachable") else "[red]недоступен[/red]"
+        console.print(f"Порт {probe.get('host')}:{probe.get('port')} — {mark}")
+        if not probe.get("reachable"):
+            console.print(f"[yellow]{probe.get('detail', '')}[/yellow]")
+    logged = result.get("login")
+    if logged:
+        if logged.get("ok"):
+            console.print(
+                f"[green]Логин принят[/green] (порт {logged.get('port')}, "
+                f"режим {logged.get('mode')}) — письмо не отправлялось"
+            )
+        else:
+            console.print(f"[red]Логин отклонён:[/red] {logged.get('error', '')}")
+    sent = result.get("send")
+    if sent:
+        if sent.get("ok"):
+            console.print(
+                f"[green]Письмо отправлено[/green] на {result.get('to', '')} "
+                f"(порт {sent.get('port')}, режим {sent.get('mode')}, "
+                f"попыток {sent.get('attempts')})"
+            )
+            console.print(f"[dim]Message-ID: {sent.get('message_id', '')}[/dim]")
+        else:
+            console.print(f"[red]Письмо не отправлено:[/red] {sent.get('error', '')}")
+    if result.get("error"):
+        console.print(f"[red]{result['error']}[/red]")
+
+
+def _channel_of(lead: dict) -> str:
+    """Канал связи лида — та же логика, что в `Lead.contact_channel`."""
+    if lead.get("email"):
+        return "email"
+    if lead.get("website"):
+        return "website_form"
+    if lead.get("phone"):
+        return "phone"
+    return "none"
+
 
 def _print_state(state: dict) -> None:
     phase = state.get("phase", "?")
@@ -272,7 +666,10 @@ def _print_state(state: dict) -> None:
         console.print(f"Прогресс: [green]{done}[/green]/{len(tasks)} задач done "
                       f"(pct={ps.get('overall_progress_pct')})")
         for tid, run in list(tasks.items())[:5]:
-            console.print(f"  {tid}: {run.get('status')} {run.get('test_result', '')} {run.get('notes', '')[:40]}")
+            console.print(
+                f"  {tid}: {run.get('status')} {run.get('test_result', '')} "
+                f"{run.get('notes', '')[:40]}"
+            )
     if state.get("plan_escalated"):
         console.print(f"[red]Планирование эскалировано: {state['plan_escalated']}[/red]")
     if state.get("errors"):
@@ -281,13 +678,50 @@ def _print_state(state: dict) -> None:
         console.print(f"[dim]{state['latest_report']}[/dim]")
 
 
+def _print_dce_report(report: DceReport) -> None:
+    """Отчёт приёмки макета: вердикт, гейты по экранам, состояния, дефекты."""
+    styles = {"pass": "green", "fail": "red", "error": "yellow"}
+    verdict = styles.get(report.verdict, "yellow")
+    console.print(f"[bold {verdict}]{report.verdict}[/bold {verdict}] — {report.summary_line()}")
+    if report.reason:
+        console.print(f"причина: {report.reason}")
+    if report.gates:
+        table = Table("гейт", "экран", "статус", "дефекты")
+        for gate in report.gates:
+            status = f"[{styles.get(gate.status, 'yellow')}]{gate.status}[/]"
+            if gate.blame:
+                status += f" [dim]blame={gate.blame}[/dim]"
+            table.add_row(gate.gate, gate.screen or "-", status, str(len(gate.defects)))
+        console.print(table)
+    for gate in report.first_defects(limit=10):
+        console.print(f"[red]{gate.gate}[/red] {gate.screen}")
+        for defect in gate.defects[:5]:
+            console.print(f"  [dim]{defect.pointer}[/dim] — {defect.message[:300]}")
+    if report.states:
+        console.print("[bold]Состояния[/bold]")
+        for state in report.states:
+            status = f"[{styles.get(state.status, 'yellow')}]{state.status}[/]"
+            source = f" [dim]{state.source}[/dim]" if state.source else ""
+            console.print(f"  {state.state_id}: {status}{source}")
+            for defect in state.defects[:3]:
+                console.print(f"    [dim]{defect.pointer}[/dim] — {defect.message[:300]}")
+    if report.build_issues:
+        console.print("[bold]Замечания сборки[/bold]")
+        for issue in report.build_issues[:10]:
+            console.print(f"  [yellow]![/yellow] {issue[:300]}")
+    if report.report_path:
+        console.print(f"[dim]отчёт: {report.report_path}[/dim]")
+
+
 def _print_gates(g: FactoryGraph) -> None:
     pending = g.gates.list_gates()
     if pending:
         console.print("\n[bold]Открытые гейты:[/bold]")
         for gate in pending:
             if gate.status.value == "pending":
-                console.print(f"  • {gate.gate_id} ({gate.gate_type.value}): {gate.description[:70]}")
+                console.print(
+                    f"  • {gate.gate_id} ({gate.gate_type.value}): {gate.description[:70]}"
+                )
 
 
 if __name__ == "__main__":

@@ -6,10 +6,24 @@
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 from pathlib import Path
 
 logger = logging.getLogger("factory.git")
+
+_CREDENTIALS_IN_URL = re.compile(r"(https?://)([^/@\s]+)@")
+
+
+def mask_credentials(text: str) -> str:
+    """Скрыть логин/токен в URL: `https://x-access-token:ghp_...@github.com` -> `***@`.
+
+    Токен попадает в stdout/stderr git (и оттуда в лог, аудит и чекпоинт).
+    Маскировка применяется ко всем сообщениям git-сервиса.
+    """
+    if not text:
+        return text
+    return _CREDENTIALS_IN_URL.sub(r"\1***@", text)
 
 
 class GitError(Exception):
@@ -32,8 +46,14 @@ class GitService:
         except subprocess.TimeoutExpired as exc:
             raise GitError(f"git timeout: {args}") from exc
         if check and r.returncode != 0:
-            raise GitError(f"git {' '.join(args)} failed: {r.stderr[:400]}")
-        return r.stdout.strip()
+            # Маскируем ВСЁ сообщение: URL с токеном попадает и в аргументы
+            # (remote add/set-url), и в stderr («unable to access 'https://…'»).
+            raise GitError(
+                mask_credentials(
+                    f"git {' '.join(args)} failed: {r.stderr[:400]}"
+                )
+            )
+        return mask_credentials(r.stdout).strip()
 
     def init(self) -> None:
         if not (self.workdir / ".git").exists():
@@ -66,10 +86,65 @@ class GitService:
     def is_repo(self) -> bool:
         return (self.workdir / ".git").exists()
 
-    def commit_all(self, message: str) -> str:
-        self._run("add", "-A")
-        self._run("commit", "-m", message, check=False)
+    def commit_all(self, message: str, paths: list[str] | None = None) -> str:
+        """Закоммитить изменения; `paths` ограничивает коммит конкретными файлами.
+
+        Без `paths` используется `git add -A`, который затягивает в коммит любой
+        мусор в каталоге (случайные файлы, кэши, вывод чужих команд). Вызывающий
+        код, который знает свои файлы (исполнитель, QA), обязан передать `paths`.
+        """
+        if paths:
+            existing = [p for p in dict.fromkeys(paths) if (self.workdir / p).exists()]
+            if existing:
+                self._run("add", "--", *existing)
+                self._run("commit", "-m", message, "--", *existing, check=False)
+        else:
+            self._run("add", "-A")
+            self._run("commit", "-m", message, check=False)
         return self._run("rev-parse", "HEAD")
+
+    # ------------------------------------------------------------------
+    # Публикация в удалённый репозиторий (Фаза 3)
+    # ------------------------------------------------------------------
+
+    def has_remote(self, name: str = "origin") -> bool:
+        """Есть ли настроенный remote (без сетевого вызова)."""
+        if not self.is_repo():
+            return False
+        r = subprocess.run(
+            ["git", "remote", "get-url", name],
+            cwd=self.workdir, capture_output=True, text=True,
+        )
+        return r.returncode == 0 and bool(r.stdout.strip())
+
+    def set_remote(self, url: str, name: str = "origin") -> None:
+        """Настроить remote (идемпотентно: add или set-url)."""
+        if self.has_remote(name):
+            self._run("remote", "set-url", name, url)
+        else:
+            self._run("remote", "add", name, url)
+
+    def push(self, branch: str = "main", remote: str = "origin", set_upstream: bool = True) -> str:
+        """Запушить ветку. Возвращает stdout git (для аудита).
+
+        Требует настроенного remote и прав на запись. Ошибки -> GitError.
+        """
+        if not self.is_repo():
+            raise GitError("не git-репозиторий: push невозможен")
+        if not self.has_remote(remote):
+            raise GitError(f"remote '{remote}' не настроен")
+        # Убедиться, что ветка существует (иначе push упадёт с 'src refspec does not match')
+        current = self._run("rev-parse", "--abbrev-ref", "HEAD", check=False)
+        if current != branch:
+            self._run("branch", "-M", branch, check=False)
+        args = ["push", "-u", remote, branch] if set_upstream else ["push", remote, branch]
+        return self._run(*args)
+
+    def head_sha(self) -> str:
+        """Текущий HEAD (для аудит-записи о публикации)."""
+        if not self.is_repo():
+            return ""
+        return self._run("rev-parse", "HEAD", check=False)
 
     @staticmethod
     def _sanitize_patch(patch_text: str) -> str:
@@ -228,7 +303,10 @@ class GitService:
                         ln = f"--- a/{path}"
                     new_lines.append(ln)
                 sec = "\n".join(new_lines)
-                logger.info("new file -> modify (strip new file mode) для существующего файла %s", path)
+                logger.info(
+                    "new file -> modify (strip new file mode) для существующего файла %s",
+                    path,
+                )
             # split('\ndiff --git ') вырезал 'diff --git ' из начала всех секций,
             # кроме первой (idx=0). Префикс добавляем ТОЛЬКО секциям, которые
             # после всех преобразований всё ещё не начинаются с 'diff --git'
@@ -358,7 +436,49 @@ class GitService:
                 continue
             errors.append(f"секция {idx}: {plain.stderr[:150]}")
         if errors:
+            # Каскад восстановления: 3-way против HEAD, затем patch с fuzz.
+            patch_file.write_text(clean, encoding="utf-8")
+            three = subprocess.run(
+                ["git", "apply", "--3way", str(patch_file)],
+                cwd=self.workdir, capture_output=True, text=True,
+            )
+            if three.returncode == 0:
+                return
+            try:
+                fuzz = subprocess.run(
+                    ["patch", "-p1", "-F3", "-i", str(patch_file)],
+                    cwd=self.workdir, capture_output=True, text=True,
+                )
+                if fuzz.returncode == 0:
+                    return
+                errors.append(f"3way/fuzz: {three.stderr[:120]} | {fuzz.stderr[:120]}")
+            except OSError:
+                errors.append(f"3way: {three.stderr[:200]}")
             raise GitError(f"patch check failed: {' | '.join(errors)}")
+
+    def write_files(self, files: dict[str, str]) -> list[str]:
+        """Записать файлы целиком (полный контент), безопасно по путям."""
+        written: list[str] = []
+        root = self.workdir.resolve()
+        for rel, content in files.items():
+            target = (root / rel).resolve()
+            if root not in target.parents and target != root:
+                raise GitError(f"путь вне workdir запрещён: {rel}")
+            if Path(rel).is_absolute() or ".." in Path(rel).parts:
+                raise GitError(f"недопустимый путь: {rel}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            written.append(rel)
+        return written
+
+    def rollback(self) -> None:
+        """Вернуть рабочую копию к HEAD (для турнира патчей).
+
+        Вызывается только на сгенерированном workdir проекта между
+        кандидатами; коммиты исполнителя к этому моменту уже сделаны.
+        """
+        self._run("reset", "--hard", "HEAD", check=False)
+        self._run("clean", "-fd", check=False)
 
     def current_commit(self) -> str:
         return self._run("rev-parse", "HEAD")

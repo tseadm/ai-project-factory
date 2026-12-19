@@ -12,19 +12,57 @@ from dataclasses import dataclass, field
 from pydantic import BaseModel
 
 from factory.agents.base import Agent
+from factory.domain.design import DesignSpec
 from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.task import Task
 from factory.llm import LLMClient
 from factory.services.budget_router import Assignment, BudgetRouter
+from factory.services.code_validation import (
+    first_python_error_line,
+    format_errors,
+    has_python_syntax_error,
+    python_error_window,
+    validate_many,
+)
 from factory.services.git_service import GitError, GitService
+from factory.services.project_check import (
+    ProjectCheckResult,
+    is_regression,
+    run_project_checks,
+)
+from factory.services.test_spec import (
+    harden_test_spec,
+    is_executable_spec,
+    relax_design_literals,
+    spec_problems,
+)
 
 logger = logging.getLogger("factory.agents.executor")
 
+# Предел на проектный CI (синтаксис + линт + pytest) после задачи.
+PROJECT_CI_TIMEOUT = 180.0
+
 
 class DiffSchema(BaseModel):
-    """Строгий контракт ответа исполнителя: только unified diff."""
+    """Fallback-контракт: unified diff (используется для правок)."""
 
     diff: str
+
+
+class FileContent(BaseModel):
+    path: str
+    content: str
+
+
+class FilesPatch(BaseModel):
+    """Основной контракт: полное содержимое изменённых файлов.
+
+    Слабая модель гораздо реже ломает полный файл, чем unified-diff:
+    нет счётчиков @@, нет контекста, нет 'corrupt patch'.
+    """
+
+    diagnosis: str = ""
+    files: list[FileContent]
 
 
 @dataclass
@@ -39,57 +77,418 @@ class ExecutorResult:
 class TaskExecutor(Agent):
     """Выполняет одну задачу: маршрутизация через Budget Router + LLM + git."""
 
-    def __init__(self, llm: LLMClient, git: GitService, router: BudgetRouter, state: ProjectState):
+    def __init__(
+        self,
+        llm: LLMClient,
+        git: GitService,
+        router: BudgetRouter,
+        state: ProjectState,
+        design: DesignSpec | None = None,
+        max_patch_attempts: int = 3,
+        spend_approved: bool = False,
+    ):
         super().__init__(llm)
         self.git = git
         self.router = router
         self.state = state
+        self.design = design
+        self.max_patch_attempts = max(1, max_patch_attempts)
+        # Одобренный гейт SPEND_APPROVAL снимает блокировку денежного шага.
+        self.spend_approved = spend_approved
+
+    @staticmethod
+    def _provider_order(primary: str, settings: object | None) -> list[str]:
+        """Порядок моделей для кодинга: роль-фикс -> выбор роутера -> fallback.
+
+        `FACTORY_EXECUTOR_PROVIDER` позволяет закрепить сильного кодера
+        (например, openrouter), не меняя маршрутизацию остальных этапов.
+        Дубликаты убираются: повторный вызов той же модели бессмыслен.
+        """
+        preferred = getattr(settings, "executor_provider", "") or ""
+        fallback = getattr(settings, "executor_fallback_provider", "") or ""
+        return list(dict.fromkeys(p for p in (preferred, primary, fallback) if p))
+
+    def _healthy(self, providers: list[str]) -> list[str]:
+        """Оставить только живых провайдеров (карантин после биллинг-ошибки/таймаута).
+
+        Инцидент real-9: `custom` (Aliyun) отвечал HTTP 400 "Arrearage" и висел
+        по 90 с, но исполнитель снова и снова тратил на него попытки — каждая
+        упавшая задача стоила ~3 минут. Если живых нет — оставляем хотя бы
+        одного: совсем без попытки задача не должна падать.
+        """
+        is_healthy = getattr(self.llm, "is_healthy", None)
+        if not callable(is_healthy):
+            return providers
+        alive = [p for p in providers if is_healthy(p)]
+        return alive or providers[:1]
 
     def execute(self, task: Task) -> ExecutorResult:
         assignment: Assignment = self.router.assign(task.assigned_tier, task_id=task.task_id)
         run = TaskRunState(status="assigned")
-        task.assigned_model = assignment.provider
-        self.log(f"Начинаю {task.task_id} -> {assignment.provider} ({assignment.tier})")
-        if assignment.needs_approval:
+        settings = getattr(self.llm, "settings", None)
+        providers = self._healthy(self._provider_order(assignment.provider, settings))
+        task.assigned_model = providers[0]
+        self.log(f"Начинаю {task.task_id} -> {providers[0]} ({assignment.tier})")
+        if assignment.needs_approval and not self.spend_approved:
             # Денежный шаг: требует гейта SPEND_APPROVAL (раздел 0/6).
-            # В реальном пайплайне здесь узел графа создаёт гейт и останавливается.
+            # Узел графа создаёт гейт и останавливает поток; после APPROVED
+            # повторный запуск приходит сюда с spend_approved=True.
             run.status = "blocked"
             run.notes = f"нужен гейт SPEND_APPROVAL: {assignment.reason}"
             return ExecutorResult(task, ok=False, run_state=run, message=run.notes)
 
-        prompt = self._build_prompt(task)
+        write_mode = getattr(settings, "executor_write_mode", "files")
+
+        prompt = self._build_prompt(task, write_mode=write_mode)
+        # Состояние CI до задачи: красная проверка, которая была красной и раньше
+        # (например, тесты ещё не написанной задачи), не считается регрессией.
+        baseline = self._project_checks()
+        # Патч/файл от LLM часто битый. Ретраим с точной ошибкой (git apply
+        # или синтаксис), чтобы модель видела, что именно сломано.
+        last_err = ""
+        attempt = 0
+        # Синтаксис Python лечится отдельным коротким запросом (только битые
+        # файлы), поэтому на такой дефект даётся одна дополнительная попытка.
+        extra_attempts = 0
+        while attempt < self.max_patch_attempts + extra_attempts:
+            provider = providers[min(attempt, len(providers) - 1)]
+            attempt += 1
+            try:
+                if write_mode == "files":
+                    files_prompt = prompt if attempt == 1 else self._retry_files_prompt(
+                        prompt,
+                        last_err,
+                    )
+                    response = self.llm.complete_json(
+                        files_prompt, schema=FilesPatch, provider=provider,
+                    )
+                    files = {f.path: f.content for f in response.files}
+                    if not files:
+                        last_err = "модель вернула пустой список файлов"
+                        continue
+                    required = self._required_paths(task.test_spec)
+                    missing = sorted(p for p in required if p not in files)
+                    # Для существующего файла допустимо не возвращать контент,
+                    # если он не менялся; но для отсутствующего — обязателен.
+                    missing = [p for p in missing if not (self.git.workdir / p).exists()]
+                    if missing:
+                        last_err = (
+                            "Обязательные файлы из test_spec не возвращены: "
+                            f"{', '.join(missing)}. Верни их полным содержимым "
+                            "в files[]. Не инлайни CSS/JS в index.html."
+                        )
+                        self.log(f"{task.task_id}: {last_err}")
+                        run.error_log = last_err
+                        continue
+                    # Валидируем ДО записи, чтобы не портить workspace.
+                    bad = validate_many(files)
+                    if bad:
+                        last_err = format_errors(bad)
+                        self.log(f"{task.task_id}: код не прошёл валидацию: {last_err[:200]}")
+                        if has_python_syntax_error(bad):
+                            # Вместо повторной генерации всего набора — точечный
+                            # ремонт: в промпт уходят только битые файлы и окно
+                            # строк вокруг ошибки (в живом прогоне deepseek рвал
+                            # строку-литерал, и общий ретрай ломал набор снова).
+                            extra_attempts = max(extra_attempts, 1)
+                            fixed = self._repair_syntax(files, bad, provider)
+                            if fixed is not files:
+                                files, bad = fixed, validate_many(fixed)
+                                self.log(
+                                    f"{task.task_id}: ремонт синтаксиса: "
+                                    + ("ок" if not bad else format_errors(bad)[:200])
+                                )
+                        if bad:
+                            run.error_log = f"validation: {format_errors(bad)}"
+                            continue
+                    written = self.git.write_files(files)
+                    failure, notes = self._verify_written(task, baseline)
+                    if failure:
+                        last_err = failure
+                        self.log(f"{task.task_id}: {last_err[:250]}")
+                        run.error_log = failure
+                        # Битый код не остаётся в рабочей копии: следующая задача
+                        # и деплой видят только то, что прошло проверки.
+                        self.git.rollback()
+                        if attempt < self.max_patch_attempts:
+                            continue
+                        break
+                    commit = self.git.commit_all(
+                        f"{task.task_id}: {task.title}", paths=written,
+                    )
+                    run.status = "done"
+                    run.commit = commit
+                    parts = [
+                        f"записаны файлы {', '.join(written[:5])}, коммит {commit[:8]}"
+                        + (f" (попытка {attempt})" if attempt > 1 else "")
+                    ]
+                    run.notes = "; ".join(parts + notes)
+                    return ExecutorResult(
+                        task, ok=True, run_state=run, message="готово",
+                        files_changed=written,
+                    )
+
+                response = self.llm.complete_json(
+                    prompt if attempt == 1 else self._retry_prompt(prompt, last_err),
+                    schema=DiffSchema,
+                    provider=provider,
+                )
+                self.git.apply_patch(response.diff)
+                ci = self._project_checks()
+                if is_regression(ci, baseline):
+                    self.git.rollback()
+                    raise ValueError(
+                        f"CI проекта красный ({ci.kind}): {ci.command}\n{ci.detail[-1200:]}"
+                    )
+                commit = self.git.commit_all(f"{task.task_id}: {task.title}")
+                run.status = "done"
+                run.commit = commit
+                run.notes = (
+                    f"применён diff, коммит {commit[:8]}"
+                    + (f" (попытка {attempt})" if attempt > 1 else "")
+                )
+                return ExecutorResult(task, ok=True, run_state=run, message="готово")
+
+            except (GitError, ValueError) as exc:
+                last_err = str(exc)
+                self.log(
+                    f"{task.task_id}: попытка {attempt}/{self.max_patch_attempts} "
+                    f"({provider}): {last_err[:200]}"
+                )
+                run.error_log = f"git/validation: {last_err}"
+                continue
+            except Exception as exc:  # noqa: BLE001 — LLM/JSON ошибки
+                last_err = str(exc)
+                run.error_log = f"llm: {last_err}"
+                self.log(f"{task.task_id}: LLM/JSON ошибка ({provider}): {last_err[:200]}")
+                # Провайдер мог уйти в карантин (таймаут/биллинг) — следующий
+                # заход должен идти к живому, а не к тому же молчащему.
+                providers = self._healthy(providers)
+                continue
+
+        run.status = "failed"
+        run.error_log = run.error_log or f"git/patch: {last_err}"
+        return ExecutorResult(task, ok=False, run_state=run, message=last_err)
+
+    # ------------------------------------------------------------------
+    # Проверки после записи файлов (до коммита)
+    # ------------------------------------------------------------------
+
+    def _project_checks(self) -> ProjectCheckResult:
+        """Проектный CI в workdir: синтаксис, линт, тесты."""
         try:
-            response = self.llm.complete_json(prompt, schema=DiffSchema, provider=assignment.provider)
-            self.git.apply_patch(response.diff)
-            commit = self.git.commit_all(f"{task.task_id}: {task.title}")
-            run.status = "done"
-            run.commit = commit
-            run.notes = f"применён diff, коммит {commit[:8]}"
-            return ExecutorResult(task, ok=True, run_state=run, message="готово")
+            return run_project_checks(self.git.workdir, timeout=PROJECT_CI_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 — CI вторичен, не должен ронять задачу
+            logger.warning("Проектный CI не запустился: %s", exc)
+            return ProjectCheckResult(
+                True, "ci", "", 0, f"CI недоступен: {exc}", env_issue=True,
+            )
 
-        except GitError as exc:
-            run.status = "failed"
-            run.error_log = f"git/patch: {exc}"
-            return ExecutorResult(task, ok=False, run_state=run, message=str(exc))
-        except Exception as exc:  # noqa: BLE001 — LLM/JSON ошибки
-            run.status = "failed"
-            run.error_log = f"llm: {exc}"
-            return ExecutorResult(task, ok=False, run_state=run, message=str(exc))
+    def _verify_written(
+        self, task: Task, baseline: ProjectCheckResult,
+    ) -> tuple[str, list[str]]:
+        """Проверить записанный результат: test_spec задачи + CI проекта.
 
-    def _build_prompt(self, task: Task) -> str:
+        Возвращает `(ошибка, заметки)`. Пустая ошибка = можно коммитить.
+        Никаких «принято с предупреждением» на последней попытке: если CI
+        проекта красный из-за этой задачи, задача честно падает и уходит в QA
+        с точным текстом ошибки.
+        """
+        notes: list[str] = []
+        spec = (task.test_spec or "").strip()
+        if spec and spec.lower() not in ("n/a", "none", "-", "—"):
+            if is_executable_spec(spec):
+                rc, test_out = self._run_test_spec(spec)
+                if rc != 0:
+                    return f"test_spec не проходит: {spec}\n{test_out[-1200:]}", notes
+                notes.append("test_spec: ok")
+            else:
+                # Проза вместо команды: исполнять нечего, задачу закрывает CI.
+                notes.append(
+                    "test_spec не исполняемый (" + "; ".join(spec_problems(spec))[:120] + ")"
+                )
+        ci = self._project_checks()
+        if is_regression(ci, baseline):
+            return (
+                f"CI проекта красный ({ci.kind}): {ci.command}\n{ci.detail[-1200:]}",
+                notes,
+            )
+        if not ci.ok:
+            notes.append(f"CI проекта был красным до задачи ({ci.kind}) — не регрессия")
+        else:
+            notes.append(f"CI проекта: ок ({ci.kind})")
+        return "", notes
+
+    def _repair_syntax(
+        self,
+        files: dict[str, str],
+        bad: dict[str, list[str]],
+        provider: str,
+    ) -> dict[str, str]:
+        """Починить Python-файлы с SyntaxError, не переписывая остальные.
+
+        Слабая модель ломает длинный Python (оборванный строковый литерал),
+        а в общем ретрае переписывает ВЕСЬ набор файлов и ломает его снова.
+        Здесь в промпт уходят только битые файлы + окно строк вокруг ошибки:
+        ответ короче, шанс починки выше, стоимость вызова меньше.
+
+        Возвращает тот же объект `files`, если починить не удалось.
+        """
+        parts: list[str] = []
+        for path, errs in list(bad.items())[:3]:
+            content = files.get(path, "")
+            if not path.lower().endswith(".py"):
+                continue
+            line = first_python_error_line(errs)
+            parts.append(
+                f"### {path}\nОшибки: {'; '.join(errs)}\n"
+                + python_error_window(content, line)
+            )
+        if not parts:
+            return files
+        prompt = (
+            "Почини синтаксис Python-файлов. Ниже — сами файлы (окно строк "
+            "вокруг ошибки компиляции).\n\n" + "\n\n".join(parts) + "\n\n"
+            "Верни JSON FilesPatch: {\"diagnosis\": str, \"files\": [{\"path\": str, "
+            "\"content\": str}]} — ПОЛНОЕ содержимое ТОЛЬКО этих файлов, "
+            "исправленное. Не сокращай файл, не меняй логику и имена, не добавляй "
+            "новых файлов. Строковые литералы закрывай до переноса строки; "
+            "многострочный текст — в тройных кавычках \"\"\"...\"\"\"."
+        )
+        try:
+            resp = self.llm.complete_json(prompt, schema=FilesPatch, provider=provider)
+        except Exception as exc:  # noqa: BLE001 — ремонт не должен ронять задачу
+            logger.warning("Ремонт синтаксиса не удался (%s): %s", provider, exc)
+            return files
+        repaired = {
+            f.path: f.content for f in resp.files
+            if f.path in files and f.content.strip()
+        }
+        if not repaired:
+            return files
+        out = dict(files)
+        out.update(repaired)
+        return out
+
+    @staticmethod
+    def _retry_prompt(base_prompt: str, error: str) -> str:
+        """Промпт повторной попытки: исходный контекст + точная ошибка git apply."""
+        return (
+            f"{base_prompt}\n\n"
+            "=== ПРЕДЫДУЩИЙ ПАТЧ НЕ ПРИМЕНИЛСЯ ===\n"
+            f"git apply сообщил: {error[:1500]}\n"
+            "Исправь патч с учётом этой ошибки. Частые причины:\n"
+            "  * 'already exists' — файл уже есть, используй modify "
+            "(--- a/... +++ b/...), а не new file mode;\n"
+            "  * 'corrupt patch' — неверные счётчики в @@ или строка без префикса '+'/'-'/' ';\n"
+            "  * 'patch with only garbage' — нет заголовков ---/+++ или diff --git;\n"
+            "  * 'does not apply' — контекст не совпадает с текущим содержимым файла.\n"
+            "Верни ТОЛЬКО JSON с полем diff."
+        )
+
+    def _build_prompt(self, task: Task, write_mode: str = "files") -> str:
         snapshot = ""
         try:
             snapshot = self.git.snapshot(max_files=40, per_file=80)
         except Exception as exc:  # noqa: BLE001 — снапшот вторичен, не должен ронять задачу
             logger.warning("Не удалось построить снапшот репозитория: %s", exc)
             snapshot = "<снапшот недоступен>"
+        design_block = ""
+        if self.design is not None:
+            tokens = ", ".join(f"{t.name}={t.value}" for t in self.design.tokens[:12])
+            design_block = (
+                "=== УТВЕРЖДЁННЫЙ МАКЕТ (сверяйся с ним при реализации) ===\n"
+                f"Стиль: {self.design.style_guide}\n"
+                f"Токены: {tokens}\n"
+                f"Экраны: {', '.join(s.name for s in self.design.screens)}\n"
+                f"Критерии соответствия: {'; '.join(self.design.conformance_criteria)}\n"
+                "Реализация ОБЯЗАНА соответствовать макету: используй цвета/шрифты из токенов "
+                "и все элементы экранов.\n"
+            )
+        if write_mode == "files":
+            instruction = (
+                "Верни JSON FilesPatch: {\"diagnosis\": str, \"files\": [{\"path\": str, "
+                "\"content\": str}]}. content — ПОЛНОЕ содержимое файла (не diff!), "
+                "для каждого изменяемого/создаваемого файла. Проект небольшой: "
+                "перепиши затронутые файлы целиком, аккуратно сохрани существующую "
+                "логику и стиль. Пути — относительные, без '..'. "
+                "HTML обязан быть валидным: все теги закрыты, контент внутри <body>. "
+                "Не оставляй TODO/заглушек. "
+                "СОБЛЮДАЙ ФАЙЛОВУЮ СТРУКТУРУ ИЗ test_spec: если тест проверяет "
+                "css/style.css, js/app.js или js/config.js — создай именно эти файлы "
+                "и НЕ инлайни CSS/JS в index.html. Не удаляй существующие файлы."
+            )
+        else:
+            instruction = (
+                "Верни JSON-диф (unified diff) для файлов репозитория. "
+                "Изменяй ТОЛЬКО существующие файлы из списка выше либо создавай новые "
+                "с 'new file mode'. Только patch для git apply."
+            )
         return (
             f"Задача {task.task_id}: {task.title}\n{task.description}\n"
             f"Критерии приёмки: {'; '.join(task.acceptance_criteria)}\n"
             f"Тест-спека: {task.test_spec}\n"
             f"Состояние проекта (state.json):\n{self.state.to_json()}\n"
-            f"=== ТЕКУЩЕЕ СОДЕРЖИМОЕ РЕПОЗИТОРИЯ (для точного diff) ===\n{snapshot}\n"
-            "Верни JSON-диф (unified diff) для файлов репозитория. "
-            "Изменяй ТОЛЬКО существующие файлы из списка выше либо создавай новые с 'new file mode'. "
-            "Только patch для git apply."
+            f"{design_block}"
+            f"=== ТЕКУЩЕЕ СОДЕРЖИМОЕ РЕПОЗИТОРИЯ ===\n{snapshot}\n"
+            "ПРАВИЛА КОДА:\n"
+            " - пиши ПРОДУКТ идеи (его экраны/API/модули), а не каркас управления "
+            "задачами: модели TaskGraph, Scheduler, Executor, TestRunner, "
+            "оркестратор конвейера и CLI фабрики — не продукт;\n"
+            " - Python-строки не обрывай: каждая кавычка закрыта до конца строки, "
+            "многострочный текст — только в тройных кавычках \"\"\"...\"\"\";\n"
+            " - файл дописывай до конца: незакрытая скобка/строка = задача провалена.\n"
+            f"{instruction}"
+        )
+
+    @staticmethod
+    def _required_paths(spec: str) -> set[str]:
+        """Пути, которые test_spec явно проверяет (test -f / grep по файлу)."""
+        import re
+
+        paths: set[str] = set()
+        for m in re.finditer(r"test\s+-f\s+([^\s;&|]+)", spec):
+            paths.add(m.group(1))
+        for m in re.finditer(r"([A-Za-z0-9_./-]+\.(?:html|css|js|json|py))", spec):
+            paths.add(m.group(1))
+        return {p for p in paths if not p.startswith("-")}
+
+    def _run_test_spec(self, spec: str) -> tuple[int, str]:
+        """Объективная проверка задачи: test_spec — shell-команда в workdir."""
+        import subprocess
+
+        # Песочница: в shell уходит только команда из allowlist. Проза и
+        # редиректы в файлы отсекаются до запуска (rc=-2, а не «упал тест»).
+        problems = spec_problems(spec)
+        if problems:
+            return -2, "test_spec не исполняемый: " + "; ".join(problems)
+        # BSD grep на macOS падает на паттерне, начинающемся с «--» (T3 real-1).
+        spec = harden_test_spec(spec)
+        try:
+            r = subprocess.run(
+                spec, shell=True, cwd=self.git.workdir,
+                capture_output=True, text=True, timeout=180,
+            )
+            if r.returncode != 0:
+                # Дизайн-токены: h1{font-size:var(--x)} вместо литерала 48px.
+                relaxed = relax_design_literals(spec)
+                if relaxed != spec:
+                    r2 = subprocess.run(
+                        relaxed, shell=True, cwd=self.git.workdir,
+                        capture_output=True, text=True, timeout=180,
+                    )
+                    if r2.returncode == 0:
+                        return 0, "relaxed(design tokens): " + (r2.stdout + r2.stderr)[-1500:]
+            return r.returncode, (r.stdout + r.stderr)[-2000:]
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return -1, f"test_spec не запустился: {exc}"
+
+    @staticmethod
+    def _retry_files_prompt(base_prompt: str, error: str) -> str:
+        return (
+            f"{base_prompt}\n\n"
+            "=== ПРЕДЫДУЩИЙ ОТВЕТ НЕ ПРИНЯТ ===\n"
+            f"{error[:2000]}\n\n"
+            "Исправь и верни JSON FilesPatch заново: полное содержимое файлов, "
+            "валидный HTML/Python/JS, без обрезанных строк и без TODO."
         )

@@ -6,20 +6,20 @@ Budget Router (детерминированный компонент, разде
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 
 from pydantic import Field
 
 from . import FactoryModel
 
 
-class Tier(str, Enum):
+class Tier(StrEnum):
     FREE = "free"
     PAID = "paid"
 
 
-class ProviderStatus(str, Enum):
+class ProviderStatus(StrEnum):
     OK = "ok"
     RATE_LIMITED = "rate_limited"
     OFFLINE = "offline"
@@ -39,6 +39,12 @@ class ProviderConfig(FactoryModel):
     # Лимиты free-tier, заполняются оператором
     free_daily_requests_limit: int = Field(default=0, ge=0)
     free_daily_tokens_limit: int = Field(default=0, ge=0)
+    # Ограничения конкретного эндпоинта (reasoner не поддерживает JSON-mode/temperature)
+    max_tokens: int = Field(default=8192, ge=256, le=32768)
+    supports_json_mode: bool = True
+    supports_temperature: bool = True
+    # Жёсткий таймаут одного запроса к этому провайдеру (секунды).
+    request_timeout_seconds: float = Field(default=90.0, gt=0)
 
 
 class ProviderUsage(FactoryModel):
@@ -59,4 +65,4 @@ class ProviderUsage(FactoryModel):
 
 
 def today_str() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return datetime.now(UTC).strftime("%Y-%m-%d")

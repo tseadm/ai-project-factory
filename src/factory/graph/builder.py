@@ -10,27 +10,33 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from pathlib import Path
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
 
-from factory.config import Settings, get_settings
+from factory.config import Settings, get_settings, get_tenant_settings
 from factory.domain.gate import GateType
 from factory.domain.task import TaskGraph
 from factory.graph.nodes import (
+    design_node,
     execution_node,
+    feedback_node,
     growth_node,
     ideation_node,
     ops_node,
+    pitch_node,
     planning_node,
+    publish_node,
     qa_node,
     reporting_node,
+    strategy_node,
+    verification_node,
 )
 from factory.graph.state import FactoryState
 from factory.llm import LLMClient
 from factory.services.budget_router import BudgetRouter
 from factory.services.deployer import Deployer
+from factory.services.metrics import MetricsAggregator
 from factory.services.notifier import Notifier
 from factory.services.notion import NotionClient
 from factory.services.permissions import GateRegistry
@@ -55,7 +61,18 @@ class FactoryGraph:
             daily_spend_limit_usd=self.settings.daily_llm_spend_limit_usd,
             mock_fallback=(self.settings.llm_backend == "mock"),
         )
-        self.reality = RealityFilter(dup_threshold=self.settings.dup_threshold)
+        self.reality = RealityFilter(
+            dup_threshold=self.settings.dup_threshold,
+            # В mock-режиме сеть не нужна: фильтр работает на эвристиках.
+            live_search=(
+                self.settings.reality_live_search
+                and self.settings.llm_backend != "mock"
+            ),
+            timeout_seconds=self.settings.reality_search_timeout_seconds,
+            cache_ttl_seconds=self.settings.reality_cache_ttl_seconds,
+            github_token=self.settings.github_token,
+            producthunt_token=self.settings.producthunt_token,
+        )
         self.notifier = Notifier(
             bot_token=self.settings.telegram.get("bot_token", ""),
             chat_id=self.settings.telegram.get("chat_id", ""),
@@ -77,6 +94,22 @@ class FactoryGraph:
             workdir_root=str(self.settings.workdir_root),
             netlify_token=self.settings.netlify_token,
             vercel_token=self.settings.vercel_token,
+            platform=getattr(self.settings, "deploy_platform", "auto"),
+        )
+        # --- метрики: Plausible (трафик) + Stripe (MRR/retention) при токенах ---
+        self.metrics = MetricsAggregator(
+            workdir_root=str(self.settings.workdir_root),
+            plausible_api_key=self.settings.plausible_api_key,
+            plausible_site_id=self.settings.plausible_site_id,
+            timeout_seconds=self.settings.metrics_timeout_seconds,
+            stripe_api_key=self.settings.stripe_api_key,
+            cache_ttl_seconds=self.settings.metrics_cache_ttl_seconds,
+            umami_api_key=getattr(self.settings, "umami_api_key", ""),
+            umami_website_id=getattr(self.settings, "umami_website_id", ""),
+            umami_base_url=getattr(self.settings, "umami_base_url", "https://api.umami.is/v1"),
+            goatcounter_site=getattr(self.settings, "goatcounter_site", ""),
+            goatcounter_token=getattr(self.settings, "goatcounter_token", ""),
+            goatcounter_base_url=getattr(self.settings, "goatcounter_base_url", ""),
         )
 
         # --- зависимости узлов ---
@@ -94,6 +127,30 @@ class FactoryGraph:
             hosting_threshold=self.settings.traffic_upgrade_threshold_daily_users,
             signal_sources=self.signal_sources,
             deployer=self.deployer,
+            design_enabled=self.settings.design_enabled,
+            design_gate_required=self.settings.design_gate_required,
+            figma_token=self.settings.figma_token,
+            design_contract_enabled=self.settings.design_contract_enabled,
+            dce_bin=self.settings.dce_bin,
+            dce_widths=self.settings.dce_widths,
+            dce_timeout_seconds=self.settings.dce_timeout_seconds,
+            dce_rebaseline=self.settings.dce_rebaseline,
+            verification_enabled=self.settings.verification_enabled,
+            verifier_provider=self.settings.verifier_provider,
+            metrics=self.metrics,
+            verifier_max_attempts=self.settings.verifier_max_attempts,
+            autofix_max_rounds=self.settings.autofix_max_rounds,
+            market_analysis_enabled=self.settings.market_analysis_enabled,
+            market_analysis_top_n=self.settings.market_analysis_top_n,
+            feedback_enabled=self.settings.feedback_enabled,
+            feedback_max_cycles=self.settings.feedback_max_cycles,
+            strategy_enabled=self.settings.strategy_enabled,
+            pitch_enabled=self.settings.pitch_enabled,
+            swarm_enabled=self.settings.swarm_enabled,
+            swarm_max_agents=self.settings.swarm_max_agents,
+            qa_candidates=self.settings.swarm_qa_candidates,
+            verifier_agents=self.settings.swarm_verifier_agents,
+            swarm_budget_calls=self.settings.swarm_budget_calls,
         )
 
         # --- checkpointing (SQLite) ---
@@ -116,68 +173,311 @@ class FactoryGraph:
 
         # узлы слоёв
         g.add_node("ideation", lambda s: ideation_node(s, self.deps))
+        g.add_node("pitch", lambda s: pitch_node(s, self.deps))
+        g.add_node("design", lambda s: design_node(s, self.deps))
         g.add_node("planning", lambda s: planning_node(s, self.deps))
         g.add_node("execution", lambda s: execution_node(s, self.deps))
         g.add_node("qa", lambda s: qa_node(s, self.deps))
+        g.add_node("verification", lambda s: verification_node(s, self.deps))
         g.add_node("ops", lambda s: ops_node(s, self.deps))
         g.add_node("growth", lambda s: growth_node(s, self.deps))
+        g.add_node("publish", lambda s: publish_node(s, self.deps))
         g.add_node("reporting", lambda s: reporting_node(s, self.deps))
+        g.add_node("feedback", lambda s: feedback_node(s, self.deps))
+        g.add_node("strategy", lambda s: strategy_node(s, self.deps))
 
         # потоки
         g.set_entry_point("ideation")
-        g.add_conditional_edges("ideation", self._route_after_ideation, {"planning": "planning", "end": END})
-        g.add_edge("planning", "execution")
+        # Гейт идеи -> PITCH (презентация) -> DESIGN (макет)
+        g.add_conditional_edges(
+            "ideation", self._route_after_ideation, {"design": "pitch", "end": END}
+        )
+        g.add_edge("pitch", "design")
+        # DESIGN -> PLANNING (гейт макета, если включён)
+        g.add_conditional_edges(
+            "design",
+            self._route_after_design,
+            {"planning": "planning", "end": END},
+        )
+        # PLANNING -> EXECUTION: если совет не выдал план, покрывающий продукт
+        # (plan_escalated), поток ОСТАНАВЛИВАЕТСЯ, а не идёт исполнять пустой граф.
+        g.add_conditional_edges(
+            "planning",
+            self._route_after_planning,
+            {"execution": "execution", "end": END},
+        )
         # Цикл исполнения: пока есть готовые задачи -> снова execution; иначе -> QA
         g.add_conditional_edges(
             "execution",
             self._route_after_execution,
-            {"execution": "execution", "qa": "qa"},
+            {"execution": "execution", "qa": "qa", "end": END},
         )
-        g.add_edge("qa", "ops")
+        # QA -> исполнение (если после починки освободились задачи) -> верификация.
+        # Жёсткое ребро qa -> verification оставляло такие задачи навсегда pending.
+        g.add_conditional_edges(
+            "qa",
+            self._route_after_qa,
+            {"execution": "execution", "verification": "verification"},
+        )
+        # Верификация: провал -> повторная разработка (execution), успех -> ops
+        g.add_conditional_edges(
+            "verification",
+            self._route_after_verification,
+            {"execution": "execution", "ops": "ops", "end": END},
+        )
         g.add_edge("ops", "growth")
-        g.add_edge("growth", "reporting")
-        g.add_edge("reporting", END)
+        # Публикация — только после одобрения гейта PUBLIC_COMMUNICATION.
+        g.add_conditional_edges(
+            "growth",
+            self._route_after_growth,
+            {"publish": "publish", "reporting": "reporting"},
+        )
+        g.add_edge("publish", "reporting")
+        # Пост-запусковая петля: отзывы -> изменения продукта (при APPROVED)
+        g.add_edge("reporting", "feedback")
+        g.add_conditional_edges(
+            "feedback",
+            self._route_after_feedback,
+            {"execution": "execution", "strategy": "strategy", "end": END},
+        )
+        # Стратегия пересчитывается в конце каждого цикла и завершает поток.
+        g.add_edge("strategy", END)
 
         return g.compile(checkpointer=self.checkpointer)
 
     # ------------------------------------------------------------------
 
     def _route_after_ideation(self, state: FactoryState) -> str:
-        """Гейт одобрения идеи (раздел 0): без APPROVED — стоп до решения владельца."""
+        """Гейт одобрения идеи (раздел 0): без APPROVED — стоп до решения владельца.
+
+        Если гейт из state не найден (потерян файл, сменился каталог гейтов),
+        ищем одобренный idea_approval того же проекта: иначе resume после
+        пересоздания гейта навсегда упирался бы в end.
+        """
         gate_id = state.get("idea_gate_id", "")
         if not gate_id:
             return "end"
         gate = self.gates.load(gate_id)
+        if gate is None:
+            project_id = state.get("project_id") or "pipeline"
+            approved = [
+                g for g in self.gates.list_gates(project_id=project_id)
+                if g.gate_type == GateType.IDEA_APPROVAL and g.is_approved()
+            ]
+            if approved:
+                logger.warning(
+                    "Гейт %s не найден, но у проекта %s есть одобренный %s — продолжаем",
+                    gate_id, project_id, approved[-1].gate_id,
+                )
+                return "design"
+            logger.info("Гейт %s не найден и одобренных нет — граф остановлен", gate_id)
+            return "end"
+        if gate.is_approved():
+            return "design"
+        logger.info(
+            "Гейт %s (idea_approval) не одобрен — граф остановлен до решения владельца", gate_id
+        )
+        return "end"
+
+    # ------------------------------------------------------------------
+
+    def _route_after_planning(self, state: FactoryState) -> str:
+        """Эскалация планирования останавливает поток до решения владельца."""
+        if state.get("plan_escalated"):
+            logger.info("Планирование эскалировано — граф остановлен: %.200s",
+                        state["plan_escalated"])
+            return "end"
+        return "execution"
+
+    # ------------------------------------------------------------------
+
+    def _route_after_design(self, state: FactoryState) -> str:
+        """Гейт макета (раздел 3.2): при design_gate_required без APPROVED — стоп."""
+        gate_id = state.get("design_gate_id", "")
+        if not gate_id:
+            return "planning"
+        gate = self.gates.load(gate_id)
         if gate and gate.is_approved():
             return "planning"
-        logger.info("Гейт %s (idea_approval) не одобрен — граф остановлен до решения владельца", gate_id)
+        logger.info(
+            "Гейт %s (design_approval) не одобрен — граф остановлен до решения владельца", gate_id
+        )
         return "end"
+
+    # ------------------------------------------------------------------
+
+    def _route_after_growth(self, state: FactoryState) -> str:
+        """Публикация только при одобренном гейте PUBLIC_COMMUNICATION.
+
+        Гейт создаётся в growth_node (pending). Если владелец одобрил —
+        идём в publish, иначе сразу в reporting (черновики остаются в state).
+        """
+        gate_id = state.get("publish_gate_id", "")
+        if not gate_id:
+            return "reporting"
+        gate = self.gates.load(gate_id)
+        if gate and gate.is_approved():
+            return "publish"
+        logger.info(
+            "Гейт %s (public_comm) не одобрен — публикация пропущена, идём в reporting",
+            gate_id,
+        )
+        return "reporting"
+
+    # ------------------------------------------------------------------
+
+    def _route_after_feedback(self, state: FactoryState) -> str:
+        """Изменения по фидбеку вернулись в execution только после APPROVED гейта.
+
+        `feedback_resume_execution` выставляется ровно в момент применения
+        изменений, поэтому после нового круга reporting -> feedback поток
+        не зацикливается: узел сбрасывает флаг и анализирует только новые отзывы.
+        """
+        gate_id = state.get("feedback_gate_id", "")
+        gate = self.gates.load(gate_id) if gate_id else None
+        if not state.get("feedback_resume_execution"):
+            # Ожидание решения владельца: не уходим в стратегию, пока гейт pending.
+            if gate is not None and not gate.is_approved():
+                return "end"
+            return "strategy"
+        if gate is None or not gate.is_approved():
+            return "strategy"
+        cycles = int(state.get("feedback_cycles") or 0)
+        if cycles > self.settings.feedback_max_cycles:
+            logger.info("Лимит циклов фидбека исчерпан (%d) — завершаем", cycles)
+            return "strategy"
+        logger.info("Изменения продукта одобрены — возвращаемся в execution (цикл %d)", cycles)
+        return "execution"
+
+    # ------------------------------------------------------------------
+
+    def _route_after_verification(self, state: FactoryState) -> str:
+        """Независимая верификация: провал -> повторная разработка, успех -> ops.
+
+        Предохранитель: если верификатор исчерпал попытки и создан гейт
+        HUMAN_ESCALATION — поток ОСТАНАВЛИВАЕТСЯ (end). Раньше здесь был переход
+        в ops: деплой пропускался, но growth/reporting всё равно выполнялись, и
+        непрошедший верификацию проект получал маркетинговый комплект и отчёт.
+        """
+        if state.get("verification_passed"):
+            return "ops"
+        if state.get("verification_gate_id"):
+            return "end"  # эскалация создана; человек решает судьбу проекта
+        return "execution"
 
     # ------------------------------------------------------------------
 
     def _route_after_execution(self, state: FactoryState) -> str:
         """Цикл исполнения (execution -> execution) с предохранителями.
 
-        Продолжаем исполнять, пока есть готовые задачи. Уходим в QA если:
-          - готовых задач не осталось (все done) — переходим к валидации CI;
-          - любая задача в статусе failed/blocked — QA-цикл/гейт вместо
-            бесконечного повтора (детерминированная защита, раздел 4).
+        Продолжаем исполнять, пока есть готовые НЕзапущенные задачи (pending).
+        Уходим в QA если:
+          - готовых pending-задач не осталось (все done) — валидация CI;
+          - любая задача в статусе failed/blocked, а чинить больше нечего —
+            QA-цикл вместо бесконечного повтора.
+
+        Незапущенные задачи приоритетнее упавших: после провала верификации
+        туда попадают задачи авто-фикса (lever 7), и уход в QA по старой
+        упавшей задаче оставил бы фиксы невыполненными.
+
+        Если задача заблокирована бюджетом (phase=spend_approval), граф
+        останавливается до решения владельца по гейту SPEND_APPROVAL (раздел 0б).
         """
+        if state.get("phase") == "spend_approval":
+            return "end"
         if not state.get("task_graph"):
             return "qa"
         tasks = state.get("project_state", {}).get("tasks", {})
-        if any(r.get("status") in ("failed", "blocked") for r in tasks.values()):
-            return "qa"
         graph = TaskGraph.model_validate(state["task_graph"])
         done_ids = {tid for tid, r in tasks.items() if r.get("status") == "done"}
         ready = graph.ready_tasks(done_ids)
+        if any(
+            tasks.get(t.task_id, {}).get("status", "pending") == "pending" for t in ready
+        ):
+            return "execution"
+        if any(r.get("status") in ("failed", "blocked") for r in tasks.values()):
+            return "qa"
         return "execution" if ready else "qa"
 
     # ------------------------------------------------------------------
 
+    def _route_after_qa(self, state: FactoryState) -> str:
+        """После QA: доделать освободившиеся задачи или идти на верификацию.
+
+        Инцидент real-9: QA «починил» T3, из-за чего T9/T10 (`depends_on T3`)
+        стали готовы — но жёсткое ребро `qa -> verification` уводило поток
+        мимо исполнения. T9/T10 остались `pending` навсегда, и верификация
+        выдала 6 блокирующих находок «Задача Tn не завершена».
+        """
+        if not state.get("task_graph"):
+            return "verification"
+        # Предохранитель от петли qa -> execution -> qa -> ...
+        if len(state.get("qa_outcomes") or []) >= 8:
+            return "verification"
+        tasks = state.get("project_state", {}).get("tasks", {})
+        graph = TaskGraph.model_validate(state["task_graph"])
+        done_ids = {tid for tid, r in tasks.items() if r.get("status") == "done"}
+        ready = graph.ready_tasks(done_ids)
+        if any(
+            tasks.get(t.task_id, {}).get("status", "pending") == "pending" for t in ready
+        ):
+            return "execution"
+        return "verification"
+
+    # ------------------------------------------------------------------
+
     def run(self, thread_id: str, initial: dict | None = None) -> dict:
-        """Запустить/продолжить поток. Возвращает итоговое состояние."""
+        """Запустить/продолжить поток. Возвращает итоговое состояние.
+
+        Обработчик KILL_CONTINUE: решение владельца по гейту ежедневного отчёта
+        не имеет собственного узла графа, поэтому применяется при resume:
+        approve -> phase="monitoring" (проект продолжает жить), reject ->
+        phase="killed" (поток закрыт, повторный запуск не выполняется).
+
+        Отложенная публикация: если цикл уже завершился, а владелец одобрил
+        гейт PUBLIC_COMMUNICATION позже, resume выполняет publish_node и
+        записывает результат в state — иначе одобрение «повисало» без эффекта.
+        """
         config = {"configurable": {"thread_id": thread_id}}
+        if not initial:
+            st = self.get_state(thread_id)
+            if st.get("phase") == "killed":
+                return st
+            publish_gate_id = st.get("publish_gate_id") or ""
+            if (
+                publish_gate_id
+                and st.get("phase") in ("done", "monitoring")
+                and not (st.get("published") or [])
+                and st.get("growth_draft")
+            ):
+                publish_gate = self.gates.load(publish_gate_id)
+                if publish_gate is not None and publish_gate.is_approved():
+                    update = publish_node(st, self.deps)
+                    if update.get("published"):
+                        self.graph.update_state(config, update)
+                        logger.info(
+                            "Отложенная публикация по гейту %s выполнена при resume",
+                            publish_gate_id,
+                        )
+                        return self.get_state(thread_id)
+            if st.get("phase") == "monitoring":
+                return st
+            gate_id = st.get("kill_continue_gate_id") or ""
+            gate = self.gates.load(gate_id) if gate_id else None
+            # Решение KILL_CONTINUE применяется только на терминальной фазе.
+            # Иначе одобренный continue (в т.ч. авто-одобрение в dev/тестах)
+            # перехватывал бы resume и петля обратной связи (Фаза 6B) никогда
+            # бы не запускалась.
+            if (
+                gate is not None
+                and gate.decision is not None
+                and st.get("phase") == "done"
+                and not st.get("feedback_gate_id")
+            ):
+                phase = "monitoring" if gate.is_approved() else "killed"
+                self.graph.update_state(config, {"phase": phase})
+                logger.info("KILL_CONTINUE %s -> phase=%s", gate_id, phase)
+                return self.get_state(thread_id)
         out = self.graph.invoke(initial or {}, config=config)
         return out
 
@@ -191,5 +491,8 @@ class FactoryGraph:
         self._ckpt_conn.close()
 
 
-def create_factory_graph() -> FactoryGraph:
+def create_factory_graph(tenant_id: str = "") -> FactoryGraph:
+    """Граф для тенанта. Пустой tenant_id -> глобальные настройки."""
+    if tenant_id:
+        return FactoryGraph(get_tenant_settings(tenant_id))
     return FactoryGraph(get_settings())

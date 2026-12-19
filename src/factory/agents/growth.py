@@ -10,11 +10,14 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
+import httpx
 from pydantic import BaseModel
 
 from factory.agents.base import Agent
-from factory.domain.gate import Gate, GateType
+from factory.domain.gate import Gate
 from factory.llm import LLMClient
+from factory.services.mail import MailConfig
+from factory.services.mail import send_message as send_mail
 
 logger = logging.getLogger("factory.agents.growth")
 
@@ -51,9 +54,36 @@ class MarketingKit(BaseModel):
 class GrowthAgent(Agent):
     """Генерирует черновики контента. Публикация — только через гейт PUBLIC_COMMUNICATION."""
 
-    def __init__(self, llm: LLMClient):
+    def __init__(
+        self,
+        llm: LLMClient,
+        telegram_token: str = "",
+        telegram_chat_id: str = "",
+        timeout_seconds: float = 15.0,
+        email_host: str = "",
+        email_port: int = 587,
+        email_user: str = "",
+        email_password: str = "",
+        email_from: str = "",
+        email_to: str = "",
+        mail: MailConfig | None = None,
+    ):
         super().__init__(llm)
         self.name = "growth"
+        self.telegram_token = telegram_token
+        self.telegram_chat_id = telegram_chat_id
+        self.timeout_seconds = timeout_seconds
+        self.email_to = email_to
+        # Отправка идёт через общий services/mail.py (TLS по порту, фолбэк порта,
+        # честная диагностика). Старые email_* аргументы оставлены для совместимости.
+        self.mail = mail or MailConfig(
+            host=email_host,
+            port=email_port,
+            user=email_user,
+            password=email_password,
+            sender=email_from,
+            timeout_seconds=timeout_seconds,
+        )
 
     def draft_content(self, idea_title: str, platform: str = "telegram") -> ContentDraft:
         """Безопасный шаг: только черновик, ничего не публикуется."""
@@ -64,7 +94,12 @@ class GrowthAgent(Agent):
         )
         return self.llm.complete_json(prompt, schema=ContentDraft, provider=None, temperature=0.7)
 
-    def draft_marketing_kit(self, idea_title: str, description: str = "", target_market: str = "") -> MarketingKit:
+    def draft_marketing_kit(
+        self,
+        idea_title: str,
+        description: str = "",
+        target_market: str = "",
+    ) -> MarketingKit:
         """Полный маркетинговый комплект (лендинг, Telegram, PH, email).
 
         Только черновики — ничего не публикуется. Гейт требуется на публикацию.
@@ -78,14 +113,86 @@ class GrowthAgent(Agent):
         )
         return self.llm.complete_json(prompt, schema=MarketingKit, provider=None, temperature=0.7)
 
-    def publish(self, draft: ContentDraft, gate: Gate) -> None:
+    def publish(self, draft: ContentDraft, gate: Gate) -> dict:
         """Публикация. Требует одобренного гейта PUBLIC_COMMUNICATION.
 
         Это enforced на уровне кода: без APPROVED гейта — PermissionDenied.
+        Возвращает запись аудита (что, куда, когда) — её пишем в state.
+
+        Если заданы telegram_token/chat_id — реальный вызов Bot API.
+        Иначе dry-run: только лог + аудит-запись (dev/CI).
         """
         gate.ensure_approved(f"publish:{draft.platform}")
-        logger.info("Публикация черновика '%s' на %s (AI-раскрытие: %s)",
-                    draft.title, draft.platform, draft.ai_disclosure_required)
+
+        record = {
+            "platform": draft.platform,
+            "title": draft.title,
+            "gate_id": gate.gate_id,
+            "ai_disclosure": draft.ai_disclosure_required,
+            "published_at": datetime.now(UTC).isoformat(),
+            "dry_run": True,
+            "external_id": "",
+        }
+
+        if draft.platform == "telegram" and self.telegram_token and self.telegram_chat_id:
+            record.update(self._publish_telegram(draft))
+        elif draft.platform == "email" and self.mail.configured and self.email_to:
+            record.update(self._publish_email(draft))
+
+        logger.info(
+            "Публикация черновика '%s' на %s (AI-раскрытие: %s, dry_run=%s)",
+            draft.title, draft.platform, draft.ai_disclosure_required, record["dry_run"],
+        )
+        return record
+
+    def _publish_telegram(self, draft: ContentDraft) -> dict:
+        """Реальный вызов Telegram Bot API. Ошибки не роняют граф — пишем в аудит."""
+        text = draft.body
+        if draft.ai_disclosure_required:
+            text = f"{text}\n\n🤖 Сгенерировано с помощью ИИ"
+        try:
+            with httpx.Client(timeout=self.timeout_seconds) as client:
+                resp = client.post(
+                    f"https://api.telegram.org/bot{self.telegram_token}/sendMessage",
+                    json={
+                        "chat_id": self.telegram_chat_id,
+                        "text": text[:4096],
+                        "disable_web_page_preview": True,
+                    },
+                )
+            if resp.status_code != 200:
+                logger.error("Telegram publish failed: %s %s", resp.status_code, resp.text[:200])
+                return {"dry_run": False, "error": f"HTTP {resp.status_code}"}
+            data = resp.json()
+            return {
+                "dry_run": False,
+                "external_id": str(data.get("result", {}).get("message_id", "")),
+            }
+        except httpx.HTTPError as exc:
+            logger.error("Telegram publish error: %s", exc)
+            return {"dry_run": False, "error": str(exc)[:200]}
+
+    def _publish_email(self, draft: ContentDraft) -> dict:
+        """SMTP-рассылка после APPROVED гейта. Ошибки не роняют граф."""
+        text = draft.body
+        if draft.ai_disclosure_required:
+            text = f"{text}\n\n🤖 Сгенерировано с помощью ИИ"
+
+        result = send_mail(self.mail, to=self.email_to, subject=draft.title, body=text)
+        if not result.get("ok"):
+            logger.error("Email publish error: %s", result.get("error"))
+            return {
+                "dry_run": False,
+                "error": str(result.get("error", ""))[:200],
+                "message_id": result.get("message_id", ""),
+            }
+        return {
+            "dry_run": False,
+            "external_id": f"smtp:{self.email_to}",
+            "message_id": result.get("message_id", ""),
+            "smtp_port": result.get("port", 0),
+            "smtp_mode": result.get("mode", ""),
+        }
 
 
 class ReportAgent(Agent):
@@ -106,7 +213,12 @@ class ReportAgent(Agent):
             "и обоснованием на цифрах. JSON: {recommendation, confidence, rationale}."
             f"\nМетрики: {metrics}"
         )
-        resp = self.llm.complete_json(prompt, schema=self._Recommendation, provider=None, temperature=0.2)
+        resp = self.llm.complete_json(
+            prompt,
+            schema=self._Recommendation,
+            provider=None,
+            temperature=0.2,
+        )
         return resp.model_dump()
 
     class _Recommendation(BaseModel):

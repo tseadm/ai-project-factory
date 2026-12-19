@@ -14,7 +14,7 @@ human-in-the-loop на трёх ОБЯЗАТЕЛЬНЫХ гейтах:
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from enum import Enum
+from enum import StrEnum
 from uuid import uuid4
 
 from pydantic import Field, field_validator
@@ -22,7 +22,7 @@ from pydantic import Field, field_validator
 from . import FactoryModel
 
 
-class GateType(str, Enum):
+class GateType(StrEnum):
     """Типы обязательных гейтов (раздел 0)."""
 
     IDEA_APPROVAL = "idea_approval"          # (а) одобрение идеи
@@ -32,9 +32,11 @@ class GateType(str, Enum):
     HOSTING_UPGRADE = "hosting_upgrade"      # перевод на платный хостинг (раздел 6.1)
     KILL_CONTINUE = "kill_continue"          # решение продолжить/остановить (раздел 8.3)
     HUMAN_ESCALATION = "human_escalation"    # эскалация по лимиту попыток QA (раздел 5.1)
+    DESIGN_APPROVAL = "design_approval"      # утверждение макета до разработки (раздел 3.2)
+    PRODUCT_CHANGE = "product_change"        # изменение продукта по фидбеку (Фаза 6B)
 
 
-class GateStatus(str, Enum):
+class GateStatus(StrEnum):
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"
@@ -74,7 +76,10 @@ class Gate(FactoryModel):
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     expires_at: str = ""
     status: GateStatus = GateStatus.PENDING
-    context: dict = Field(default_factory=dict, description="Данные, на основе которых владелец решает")
+    context: dict = Field(
+        default_factory=dict,
+        description="Данные, на основе которых владелец решает",
+    )
     decision: GateDecision | None = None
     # Действия, которые гейт разблокирует (имена protected-функций/нод)
     unlocks: list[str] = Field(default_factory=list)
@@ -93,14 +98,24 @@ class Gate(FactoryModel):
             self.status = GateStatus.EXPIRED
             raise PermissionDenied(f"Гейт {self.gate_id} истёк")
         self.status = GateStatus.APPROVED
-        self.decision = GateDecision(gate_id=self.gate_id, decision="approved", decided_by=decided_by, comment=comment)
+        self.decision = GateDecision(
+            gate_id=self.gate_id,
+            decision="approved",
+            decided_by=decided_by,
+            comment=comment,
+        )
 
     def reject(self, decided_by: str = "owner", comment: str = "") -> None:
         if self.is_expired():
             self.status = GateStatus.EXPIRED
             raise PermissionDenied(f"Гейт {self.gate_id} истёк")
         self.status = GateStatus.REJECTED
-        self.decision = GateDecision(gate_id=self.gate_id, decision="rejected", decided_by=decided_by, comment=comment)
+        self.decision = GateDecision(
+            gate_id=self.gate_id,
+            decision="rejected",
+            decided_by=decided_by,
+            comment=comment,
+        )
 
     def ensure_approved(self, action: str) -> None:
         """Вызывается перед protected-действием. Гарантия на уровне кода.
@@ -148,7 +163,7 @@ class Gate(FactoryModel):
         unlocks: list[str] | None = None,
         timeout_hours: int = 72,
         gate_id: str | None = None,
-    ) -> "Gate":
+    ) -> Gate:
         now = datetime.now(UTC)
         # ID обязан быть уникальным: формат с точностью до секунды приводил к тому,
         # что два гейта одного проекта, созданные в одну секунду, перезаписывали

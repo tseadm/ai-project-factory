@@ -56,12 +56,15 @@ PUBLIC_ACTION_PREFIXES = (
 )
 
 # Гейты, которые АВТО-ОДОБРЕНИЕ не имеет права пробивать: два обязательных гейта
-# раздела 0 (деньги, публичные коммуникации) и HOSTING_UPGRADE, ведущий к платному
-# хостингу. IDEA_APPROVAL авто-одобрять допустимо (демо/тесты).
+# раздела 0 (деньги, публичные коммуникации), HOSTING_UPGRADE (платный хостинг)
+# и DESIGN_APPROVAL (утверждение макета до разработки — раздел 3.2).
+# IDEA_APPROVAL авто-одобрять допустимо (демо/тесты).
 HUMAN_ONLY_GATES = frozenset({
     GateType.SPEND_APPROVAL,
     GateType.PUBLIC_COMMUNICATION,
     GateType.HOSTING_UPGRADE,
+    GateType.DESIGN_APPROVAL,
+    GateType.PRODUCT_CHANGE,
 })
 
 
@@ -114,7 +117,8 @@ class GateRegistry:
             return None
         return Gate.model_validate(json.loads(p.read_text(encoding="utf-8")))
 
-    def list_gates(self, project_id: str | None = None, status: GateStatus | None = None) -> list[Gate]:
+    def list_gates(self, project_id: str | None = None,
+        status: GateStatus | None = None) -> list[Gate]:
         out: list[Gate] = []
         for p in sorted(self._dir.glob("*.json")):
             g = Gate.model_validate(json.loads(p.read_text(encoding="utf-8")))
@@ -170,13 +174,26 @@ class GateRegistry:
         self.save(gate)
         logger.info("Гейт создан: %s (%s) project=%s status=%s",
                     gate.gate_id, gate.gate_type.value, project_id, gate.status.value)
-        logger.info("AUDIT %s", audit_json("gate.created", gate_id=gate.gate_id, type=gate.gate_type.value,
-                                           project_id=project_id))
+        logger.info(
+            "AUDIT %s",
+            audit_json(
+                "gate.created",
+                gate_id=gate.gate_id,
+                type=gate.gate_type.value,
+                project_id=project_id,
+            ),
+        )
         return gate
 
     # ------------------------------------------------------------------ decide
 
-    def decide(self, gate_id: str, approved: bool, decided_by: str = "owner", comment: str = "") -> Gate:
+    def decide(
+        self,
+        gate_id: str,
+        approved: bool,
+        decided_by: str = "owner",
+        comment: str = "",
+    ) -> Gate:
         gate = self.load(gate_id)
         if not gate:
             raise KeyError(f"Гейт {gate_id} не найден")
@@ -223,7 +240,8 @@ class GateRegistry:
             ))
         if is_public_action(action) and gate.gate_type != GateType.PUBLIC_COMMUNICATION:
             self._deny(gate, action, (
-                f"Действие '{action}' — публичная коммуникация: требуется гейт PUBLIC_COMMUNICATION, "
+                f"Действие '{action}' — публичная коммуникация: "
+                "требуется гейт PUBLIC_COMMUNICATION, "
                 f"а передан гейт {gate.gate_type.value} ({gate.gate_id})"
             ))
 

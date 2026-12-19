@@ -9,9 +9,13 @@ from __future__ import annotations
 import logging
 
 from factory.agents.base import Agent
+from factory.domain.design import DesignSpec
 from factory.domain.idea import Idea
-from factory.domain.task import Task, TaskGraph
+from factory.domain.task import TaskGraph
 from factory.llm import LLMClient
+from factory.services.plan_contracts import contract_feedback
+from factory.services.plan_coverage import coverage_feedback
+from factory.services.test_spec import ALLOWED_COMMANDS, spec_problems
 
 logger = logging.getLogger("factory.agents.planner")
 
@@ -19,14 +23,18 @@ logger = logging.getLogger("factory.agents.planner")
 class PlanningCouncil:
     """Коллегиальный планировщик: роль каждого можно закрепить за провайдером."""
 
-    def __init__(self, llm: LLMClient, max_rounds: int = 3):
+    def __init__(self, llm: LLMClient, max_rounds: int = 3, provider: str | None = None):
         self.llm = llm
         self.max_rounds = max_rounds
+        # Роль-специфичный провайдер (например, reasoning-модель для плана).
+        self.provider = provider or None
 
-    def plan(self, idea: Idea) -> tuple[TaskGraph | None, str]:
+    def plan(self, idea: Idea, design: DesignSpec | None = None) -> tuple[TaskGraph | None, str]:
         """Вернуть (TaskGraph, комментарий). Если консенсус не достигнут — escalation.
 
         Возвращает (None, причина_эскалации), если совет не сошёлся за max_rounds.
+        Если передан макет (design), план обязан ссылаться на его токены и
+        включать задачи реализации дизайна (раздел 3.2).
         """
         architecture_agent = Agent(self.llm)
         architecture_agent.name = "architect"
@@ -40,9 +48,11 @@ class PlanningCouncil:
 
         for rnd in range(1, self.max_rounds + 1):
             # 1. Архитектор пишет план (первая итерация) или правит с учётом критики
-            prompt = self._architect_prompt(idea, current, critic_feedback)
+            prompt = self._architect_prompt(idea, current, critic_feedback, design)
             try:
-                draft = self.llm.complete_json(prompt, schema=TaskGraph, provider=None, temperature=0.1)
+                draft = self.llm.complete_json(
+                    prompt, schema=TaskGraph, provider=self.provider, temperature=0.1,
+                )
                 draft.project_id = idea.idea_id  # проект наследует id идеи
                 errors = draft.validate_dependencies()
             except Exception as exc:  # noqa: BLE001
@@ -67,36 +77,189 @@ class PlanningCouncil:
         # Реальные LLM почти всегда находят замечания — "пустой" консенсус нереалистичен.
         # Если за max_rounds архитектор дал хотя бы один валидный граф (DAG корректен,
         # все задачи machine-checkable) — принимаем последнюю версию как "условный консенсус",
-        # а не блокируем пайплайн. Эскалация остаётся только при отсутствии валидного плана.
+        # НО только когда детерминированные гейты чисты: план закрывает все функции
+        # идеи и не рвёт контракты между задачами.
+        # В живом прогоне real-8 эти замечания тонули в тексте критика: план из 13
+        # задач не покрывал НИ ОДНОЙ из 6 функций идеи (архитектор расписал каркас
+        # самой фабрики — TaskGraph/Scheduler/Executor/TestRunner/CLI), и пайплайн
+        # всё равно ушёл в исполнение. Теперь такой план — эскалация.
         if current is not None:
+            blockers = self._hard_blockers(idea, current)
+            if blockers:
+                logger.warning(
+                    "Раунд %d: план не прошёл детерминированные гейты: %.300s",
+                    self.max_rounds, blockers,
+                )
+                return None, (
+                    f"совет не выдал план, покрывающий продукт, за {self.max_rounds} раунда. "
+                    "Нужно ПЕРЕПИСАТЬ план под продукт идеи: задачи про сам продукт "
+                    "(его экраны/API/модули), а не про каркас фабрики "
+                    "(TaskGraph, Scheduler, Executor, TestRunner, оркестратор, CLI — "
+                    "это инфраструктура фабрики). Замечания:\n" + blockers
+                )
             final = self._finalize(finalizer_agent, idea, current)
             return final, f"условный консенсус после {self.max_rounds} раундов критики"
 
-        return None, f"совет не достиг консенсуса за {self.max_rounds} раундов — эскалация владельцу"
+        return None, (
+            f"совет не достиг консенсуса за {self.max_rounds} раундов"
+            " — эскалация владельцу"
+        )
 
     # ------------------------------------------------------------------
 
-    def _architect_prompt(self, idea: Idea, current: TaskGraph | None, feedback: str) -> str:
+    def _architect_prompt(
+        self,
+        idea: Idea,
+        current: TaskGraph | None,
+        feedback: str,
+        design: DesignSpec | None = None,
+    ) -> str:
         base = (
-            f"Идея: {idea.title}\nОписание: {idea.description}\nЦелевой рынок: {idea.target_market}\n"
+            f"Идея: {idea.title}\nОписание: {idea.description}\n"
+            f"Целевой рынок: {idea.target_market}\n"
             f"Оценка: effort={idea.effort_estimate_days}д, competition={idea.competition_score}\n"
             "Составь граф задач (JSON TaskGraph). Жёсткие требования:\n"
+            " - ЗАДАЧИ РЕАЛИЗУЮТ ПРОДУКТ (веб-приложение/страницы/API продукта), "
+            "а НЕ инфраструктуру фабрики. Запрещены задачи про Pydantic-модели Task/"
+            "TaskGraph, оркестратор, LLM-клиент, Budget Router и HTTP API самой фабрики;\n"
+            " - ЗАПРЕЩЁН каркас управления задачами (модели TaskGraph, планировщик-"
+            "Scheduler, исполнитель-Executor, TestRunner, оркестратор конвейера, "
+            "CLI-раннер): это внутренности фабрики, а не продукт идеи. Пример: если "
+            "идея про голосового ассистента для сервисных команд — задачи про приём "
+            "звонков, распознавание речи, сценарии, интеграцию с CRM и биллинг, "
+            "а не про запуск задач по графу;\n"
+            " - если продукт — лендинг/SaaS, задачи должны создавать UI-файлы продукта "
+            "(index.html, style.css, app.js, страницы записи/напоминаний и т.п.);\n"
             " - каждая задача 15-60 минут работы; id T1..Tn;\n"
-            " - обязателен machine-checkable acceptance criteria и test_spec (команда оболочки);\n"
+            " - обязателен machine-checkable acceptance criteria и test_spec; test_spec — "
+            "РОВНО одна исполняемая shell-команда без описаний и без префикса 'pytest:'. "
+            "Примеры: `test -f index.html`, `grep -q '<form' index.html`, "
+            "`python -m pytest -q tests/test_app.py`. Если тестов нет — используй "
+            "`test -f <файл>` или `grep -q <маркер> <файл>`, но не прозу;\n"
+            " - test_spec исполняется в shell: первое слово каждой команды обязано быть "
+            f"из списка {', '.join(sorted(ALLOWED_COMMANDS))}. ЗАПРЕЩЕНЫ редиректы "
+            "(>, >>), backticks, $(...), установка пакетов (pip/npm install), "
+            "rm/mv и любые многострочные команды. Команда только читает и возвращает "
+            "код выхода: 0 — проверка прошла;\n"
+            " - для одностраничного лендинга — не более 6 задач (объединяй секции), "
+            "иначе модель теряет структуру файлов;\n"
             " - depends_on формируют DAG без циклов;\n"
             " - assigned_tier: free|paid.\n"
         )
+        features = list(getattr(idea, "core_features", None) or [])
+        if features:
+            listed = "\n".join(f"   * {item}" for item in features)
+            base += (
+                "ФУНКЦИИ ИДЕИ (обязательны к покрытию — каждая должна быть закрыта "
+                "хотя бы одной задачей и явно названа в её title/description/"
+                "acceptance_criteria):\n" + listed + "\n"
+                "Если функция не закрыта задачей — план неполный, продукт выйдет "
+                "без неё. Не заменяй функцию общими словами «и прочее».\n"
+            )
+        base += (
+            "КОНТРАКТЫ МЕЖДУ ЗАДАЧАМИ (обязательны, если задач больше одной):\n"
+            " - в TaskGraph.contracts перечисли общие вещи ОДИН раз: путь к файлу и "
+            "точное имя функции/класса/роута (`app/db.py: get_session() -> Session`, "
+            "`POST /api/plans -> 201 {plan_id}`), имена таблиц и полей;\n"
+            " - одна и та же сущность называется одинаково во ВСЕХ задачах "
+            "(не `tasks` в одной задаче и `task_items` в другой);\n"
+            " - если задача проверяет или использует файл, который создаёт другая "
+            "задача, то она обязана быть в depends_on у задачи-создателя;\n"
+            " - в test_spec путь к файлу пишется ровно так же, как в contracts.\n"
+        )
+        base += (
+            "ПРАВИЛА test_spec (иначе проверка ложно падает):\n"
+            " - проверяй то, что не зависит от CSS-фреймворка: наличие файлов, id/секций, "
+            "семантических тегов, ключевых CSS-токенов (--color-primary: #2563EB);\n"
+            " - ЗАПРЕЩЕНО требовать классы Tailwind (bg-*, text-*, rounded-*, shadow, "
+            "grid-cols-*) или имена фреймворков, если макет их не утверждает: лендинг "
+            "может быть на чистом CSS, и такая проверка ложно падает;\n"
+            " - JSON-конфиги проверяй по ключу, а не по всему файлу: "
+            "`grep -q '\"port\": 8080' config.json` (ключи в JSON всегда в кавычках);\n"
+            " - ЗАПРЕЩЕНЫ интерпретаторы с inline-кодом (`python -c`, `node -e`): "
+            "test_spec только читает файлы и возвращает код выхода;\n"
+            " - ключи JS-объектов с дефисом всегда в кавычках ('primary-hover'), "
+            "не требуй подстроку без кавычки;\n"
+            " - test_spec должен быть идемпотентным и не зависеть от node_modules/dist.\n"
+        )
+        if design is not None:
+            tokens = ", ".join(f"{t.name}={t.value}" for t in design.tokens[:12])
+            base += (
+                "\nУТВЕРЖДЁННЫЙ МАКЕТ (реализация обязана ему соответствовать):\n"
+                f" - стиль: {design.style_guide}\n"
+                f" - токены: {tokens}\n"
+                f" - экраны: {', '.join(s.name for s in design.screens)}\n"
+                f" - компоненты: {', '.join(design.components)}\n"
+                f" - критерии соответствия: {'; '.join(design.conformance_criteria)}\n"
+                "Включи задачи реализации дизайна и укажи в acceptance_criteria проверки "
+                "соответствия макету (наличие элементов, цвета токенов).\n"
+            )
         if current:
-            base += f"\nПредыдущая версия:\n{current.model_dump_json(indent=2)}\nКритика, которую нужно учесть:\n{feedback}\n"
+            base += (
+                f"\nПредыдущая версия:\n{current.model_dump_json(indent=2)}\n"
+                f"Критика, которую нужно учесть:\n{feedback}\n"
+            )
         return base
+
+    @staticmethod
+    def _spec_feedback(draft: TaskGraph) -> str:
+        """Детерминированные замечания к test_spec: проза, редиректы, чужие утилиты.
+
+        LLM-критик такие дефекты пропускает: «Проверить, что файл содержит...»
+        выглядит как годная проверка, а в shell это не запускается.
+        """
+        bad: list[str] = []
+        for task in draft.tasks:
+            problems = spec_problems(task.test_spec)
+            if problems:
+                bad.append(
+                    f" - {task.task_id}: test_spec {task.test_spec[:80]!r} — "
+                    + "; ".join(problems)
+                )
+        if not bad:
+            return ""
+        return (
+            "НЕИСПОЛНЯЕМЫЕ test_spec (нужна одна команда из allowlist):\n"
+            + "\n".join(bad)
+        )
+
+    @staticmethod
+    def _coverage_feedback(idea: Idea, draft: TaskGraph) -> str:
+        """Функции идеи, под которые в плане нет ни одной задачи (детерминированно)."""
+        return coverage_feedback(idea, draft)
+
+    @staticmethod
+    def _contract_feedback(draft: TaskGraph) -> str:
+        """Задачи используют файлы друг друга без зависимости (детерминированно)."""
+        return contract_feedback(draft)
+
+    def _hard_blockers(self, idea: Idea, draft: TaskGraph) -> str:
+        """Детерминированные блокеры плана: функции идеи и контракты задач.
+
+        Это не мнение критика, а проверяемый факт: незакрытая функция идеи
+        означает, что продукт выйдет без неё, а задача, использующая файл соседа
+        без зависимости, рвёт контракт. Такой план нельзя принять даже как
+        "условный консенсус" — его нужно переписывать.
+        """
+        return "\n".join(
+            part for part in (
+                self._coverage_feedback(idea, draft),
+                self._contract_feedback(draft),
+            ) if part
+        )
 
     def _criticize(self, critic: Agent, idea: Idea, draft: TaskGraph) -> str:
         """Критик возвращает свободный текст с дырами (пусто = замечаний нет)."""
+        spec_notes = self._spec_feedback(draft)
+        cov_notes = self._coverage_feedback(idea, draft)
+        contract_notes = self._contract_feedback(draft)
         # Mock-режим: детерминированно считаем план валидным (DAG уже проверен).
         # Пустая строка = консенсус достигнут (plan() проверяет not feedback.strip()).
         if getattr(self.llm, "settings", None) and self.llm.settings.llm_backend == "mock":
             errors = draft.validate_dependencies()
-            return "" if not errors else "; ".join(errors)
+            return "\n".join(
+                p for p in ("; ".join(errors), spec_notes, cov_notes, contract_notes) if p
+            )
 
         prompt = (
             f"Ты — критик плана. Идея: {idea.title} ({idea.description[:200]})\n"
@@ -107,11 +270,13 @@ class PlanningCouncil:
         )
         try:
             feedback = critic.llm.chat(
-                [{"role": "user", "content": prompt}], provider=None, temperature=0.2
+                [{"role": "user", "content": prompt}],
+                provider=self.provider, temperature=0.2,
             ).content.strip()
-            return "" if feedback.lower() == "ok" else feedback
+            text = "" if feedback.lower() == "ok" else feedback
         except Exception:  # noqa: BLE001
-            return ""
+            text = ""
+        return "\n".join(p for p in (text, spec_notes, cov_notes, contract_notes) if p)
 
     def _finalize(self, finalizer: Agent, idea: Idea, draft: TaskGraph) -> TaskGraph:
         prompt = (
@@ -121,7 +286,9 @@ class PlanningCouncil:
             "Не меняй структуру задач без необходимости."
         )
         try:
-            out = finalizer.llm.complete_json(prompt, schema=TaskGraph, provider=None, temperature=0.1)
+            out = finalizer.llm.complete_json(
+                prompt, schema=TaskGraph, provider=self.provider, temperature=0.1,
+            )
             out.project_id = idea.idea_id
             return out
         except Exception as exc:  # noqa: BLE001

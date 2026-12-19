@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,6 +17,16 @@ class ProviderSettings(BaseSettings):
     base_url: str = ""
     api_key: str = ""
     model: str = ""
+    # Лимит вывода: дефолт провайдера часто 4k токенов — на файл 5–10 КБ
+    # этого мало, ответ обрезается и код приходит недописанным.
+    max_tokens: int = Field(default=8192, ge=256, le=32768)
+    # Жёсткий таймаут одного запроса к провайдеру. Висящий шлюз (в живом
+    # прогоне real-8 «custom» не отвечал ~10 минут на каждый вызов) не должен
+    # съедать минуты: по таймауту вызов падает, и роутер уходит на fallback.
+    request_timeout_seconds: float = Field(default=90.0, gt=0)
+    # reasoning-модели часто не поддерживают JSON-mode и temperature
+    supports_json_mode: bool = True
+    supports_temperature: bool = True
     enabled: bool = False
     tier: str = "free"  # free | paid
     cost_per_1m_input_usd: float = 0.0
@@ -43,24 +54,234 @@ class Settings(BaseSettings):
     # Регистрация НОВЫХ денежных действий без правки кода: CSV имён.
     # Пример: FACTORY_SPEND_ACTIONS_EXTRA="deploy_paid_postgres,pay_sms_gateway"
     spend_actions_extra: str = ""
+    # Ротация ключей без рестарта (Фаза 5+): POST /api/admin/reload-settings
+    # требует X-Admin-Token == FACTORY_ADMIN_TOKEN. Пусто -> эндпоинт выключен.
+    admin_token: str = ""
 
     # --- Хранилище ---
     checkpoint_db_path: Path = Path("data/checkpoints.sqlite3")
     workdir_root: Path = Path("data/projects")
     gates_dir: Path = Field(default=Path("data/gates"))
+    # --- Изоляция тенантов (Фаза 5) ---
+    # Пусто -> все пути глобальные (single-tenant, текущее поведение).
+    # Задано -> checkpoint_db_path/workdir_root/gates_dir сдвигаются внутрь
+    # data/tenants/<slug>/, чтобы проекты разных владельцев не пересекались.
+    tenant_id: str = ""
+    # API-ключи тенантов: "slug:key,slug2:key2". Пусто -> auth выключена
+    # (single-tenant / локальная разработка). Задано -> X-Tenant-Id требует
+    # совпадающий Authorization: Bearer <key>.
+    tenant_api_keys: str = ""
+    # --- Публичный API (Фаза 8) ---
+    # CSV разрешённых Origin для сторонних разработчиков ("*" -> любой).
+    # Пусто -> CORS не добавляется (только same-origin/серверные клиенты).
+    cors_origins: str = ""
+    # true -> каждый /api/* (кроме /api/health) требует X-Tenant-Id + Bearer-ключ.
+    # Fail-closed: без настроенных FACTORY_TENANT_API_KEYS запросы отклоняются.
+    require_api_key: bool = False
+    # Rate limit на API-ключ: запросов в секунду и в сутки (0 -> без лимита).
+    api_rate_limit_rps: float = Field(default=5.0, ge=0.0)
+    api_daily_quota: int = Field(default=1000, ge=0)
 
     # --- Платформа ---
     max_parallel_projects: int = Field(default=2, ge=1)
+    # Формат выдачи кода исполнителем: files (полный контент) | diff.
+    executor_write_mode: str = Field(default="files", pattern="^(files|diff)$")
+    # Провайдер по умолчанию для ролей без явного выбора (идеи, дизайн, план).
+    # Пусто -> первый включённый по порядку; задаётся, чтобы роль-фикс кодера
+    # (openrouter) не перетягивал на себя все остальные этапы.
+    default_provider: str = ""
+    # Роль-фиксированный кодер: если задан, executor начинает с него, а не с
+    # выбора Budget Router (например, openrouter при слабой основной модели).
+    executor_provider: str = ""
+    # Запасная (обычно более сильная) модель для повторной попытки кодинга.
+    executor_fallback_provider: str = ""
+    # Роль-специфичный провайдер для планирования (например, deepseek_reasoner).
+    planner_provider: str = ""
+    # Квота тенанта: сколько проектов (потоков) он может держать одновременно.
+    # 0 -> без ограничения (single-tenant). Глобальный max_parallel_projects
+    # остаётся потолком для всего процесса.
+    max_projects_per_tenant: int = Field(default=0, ge=0)
     max_task_retries: int = Field(default=3, ge=1)
     default_gate_timeout_hours: int = Field(default=72, ge=1)
     daily_llm_spend_limit_usd: float = Field(default=5.0, ge=0.0)
+    # Таймаут одного LLM-вызова (сек): reasoning-модели и qwen3.8-max
+    # генерируют большой файл дольше 120 с, иначе ответ обрывается.
+    llm_timeout_seconds: float = Field(default=300.0, gt=0)
     traffic_upgrade_threshold_daily_users: int = Field(default=50, ge=0)
     dup_threshold: int = Field(default=20, ge=0)
+    # Живой поиск аналогов в RealityFilter (GitHub/HN/ProductHunt) вместо эвристик
+    reality_live_search: bool = True
+    reality_search_timeout_seconds: float = Field(default=8.0, gt=0)
+    reality_cache_ttl_seconds: float = Field(default=3600.0, ge=0)
+    github_token: str = ""
+    # --- Pitch-документ (презентация) после гейта идеи ---
+    pitch_enabled: bool = True
     # Токен Product Hunt для реального источника сигналов скаутов (опционально)
     producthunt_token: str = ""
+    # --- Анализ рынка до выбора идеи (Фаза A) ---
+    market_analysis_enabled: bool = True
+    market_analysis_top_n: int = Field(default=3, ge=1, le=10)
+    # --- Петля обратной связи (Фаза 6B) ---
+    # false -> узел feedback не читает отзывы и не создаёт гейт PRODUCT_CHANGE.
+    feedback_enabled: bool = True
+    # Сколько циклов «фидбек -> изменения продукта» допускается (0 -> без изменений).
+    feedback_max_cycles: int = Field(default=1, ge=0, le=5)
+    # --- Стратегия и аналитика (Фаза 6C) ---
+    strategy_enabled: bool = True
+    # --- Рой (Фаза 7, swarm-lite) ---
+    # Рой включается только там, где арбитр детерминирован (анализ рынка).
+    swarm_enabled: bool = True
+    swarm_max_agents: int = Field(default=3, ge=1, le=5)
+    # Турнир QA: сколько кандидатов-патчей проверять тестами (1 -> выкл).
+    swarm_qa_candidates: int = Field(default=3, ge=1, le=5)
+    # Кворум верификаторов: сколько независимых проверок (1 -> выкл).
+    swarm_verifier_agents: int = Field(default=2, ge=1, le=5)
+    # Отдельная квота LLM-вызовов роя за этап (0 -> рой выключен).
+    swarm_budget_calls: int = Field(default=6, ge=0, le=30)
+    # --- Дизайн (этап DESIGN) ---
+    design_enabled: bool = True
+    design_gate_required: bool = False  # True -> макет утверждает владелец (гейт)
+    figma_token: str = ""               # пусто -> макет хранится локально (Figma-совместимый JSON)
+    # --- Приёмка макета детерминированными гейтами (Design Contract Enforcer) ---
+    # true -> после макета строится контракт дизайн-системы и спека экранов, и
+    # внешний `dce` судит их десятью чистыми гейтами (contrast, a11y, spacing,
+    # overflow, states, visual-diff…). Вердикт идёт в `state.design_contract` и
+    # в отчёт верификатора. По умолчанию false: без установленного node+dce
+    # приёмка пропускается (verdict=skipped), и это не «зелёный».
+    design_contract_enabled: bool = False
+    # Бинарь dce: имя в PATH или путь к `dist/src/main.js` собранного монорепо.
+    dce_bin: str = "dce"
+    # Ширины рендера через запятую (320 проверяется всегда — минимум гейта overflow).
+    dce_widths: str = "320,768"
+    # Таймаут одного вызова dce (baseline/ screens): браузер поднимается долго.
+    dce_timeout_seconds: float = Field(default=180.0, gt=0)
+    # Эталон гейта visual-diff заморожен: снимается один раз, а следующие прогоны
+    # сравнивают с ним актуальную спеку (визуальная регрессия макета). true ->
+    # переснять эталон в этом прогоне (нужно после осознанного изменения макета).
+    dce_rebaseline: bool = False
+    # --- Независимая верификация (этап VERIFICATION) ---
+    verification_enabled: bool = True
+    # Модель-верификатор ОБЯЗАНА отличаться от исполнителя (раздел 5.3).
+    # Пусто -> выбирается первый доступный провайдер, отличный от исполнителя.
+    verifier_provider: str = ""
+    verifier_max_attempts: int = Field(default=2, ge=1)
+    # Авто-фикс: сколько раундов задач-фиксов по находкам верификатора делать
+    # до эскалации человеку. 0 -> эскалация сразу (прежнее поведение).
+    autofix_max_rounds: int = Field(default=2, ge=0)
     # Токены хостинга для реального деплоя (Фаза 3). Пусто -> dry-run деплой.
     netlify_token: str = ""
     vercel_token: str = ""
+    # auto -> выбрать по содержимому; vercel/netlify -> принудительно.
+    deploy_platform: str = Field(default="auto", pattern="^(auto|vercel|netlify)$")
+    # --- Публикация контента (Фаза 4) ---
+    # Пусто -> publish() только логирует и пишет аудит-запись (dry-run).
+    # Заполнено -> реальный вызов Telegram Bot API после одобрения гейта.
+    publish_telegram_token: str = ""
+    publish_telegram_chat_id: str = ""
+    publish_timeout_seconds: float = Field(default=15.0, gt=0)
+    # Email-рассылка (Фаза 4+): SMTP. Пусто host/from/to -> dry-run.
+    publish_email_smtp_host: str = ""
+    publish_email_smtp_port: int = Field(default=587, ge=1, le=65535)
+    publish_email_user: str = ""
+    publish_email_password: str = ""
+    publish_email_from: str = ""
+    publish_email_to: str = ""
+    # Имя отправителя (From: "Имя <addr>") — без него письмо чаще уходит в спам.
+    publish_email_from_name: str = ""
+    # Режим TLS: auto (465 -> implicit TLS, остальное -> STARTTLS), ssl/implicit,
+    # starttls, none. `auto` — правильный выбор для Gmail/Яндекс/корпоративных relay.
+    publish_email_smtp_tls: str = "auto"
+    # Пул ящиков-отправителей (JSON): ротация писем между несколькими ящиками,
+    # чтобы один адрес не упирался в суточный лимит провайдера и в спам-фильтры.
+    # В файле лежат пароли приложений, поэтому он в data/ (каталог в .gitignore).
+    publish_email_accounts_path: Path = Path("data/mail_accounts.json")
+    # Отписка в один клик (RFC 8058): секрет подписи ссылки и внешний адрес
+    # фабрики, доступный почтовым клиентам (`https://factory.example.com`).
+    # Пусто -> в письме остаётся только `mailto:` и строка «ответьте отписаться».
+    unsubscribe_secret: str = ""
+    unsubscribe_base_url: str = ""
+    # --- Product Hunt (Фаза 4+) ---
+    # true -> гейт PUBLIC_COMMUNICATION получает unlock publish:producthunt и
+    # publish_node собирает launch-пакет. У Product Hunt API v2 НЕТ mutation
+    # создания поста, поэтому последний шаг (Submit в форме) делает владелец:
+    # фабрика готовит валидированный пакет + проверяет токен.
+    producthunt_publish_enabled: bool = False
+    # Slug'и тем Product Hunt через запятую (например "artificial-intelligence,saas").
+    producthunt_topics: str = ""
+    # URL лендинга для поста. Пусто -> берётся адрес деплоя из state.
+    producthunt_launch_url: str = ""
+    producthunt_api_url: str = "https://api.producthunt.com/v2/api/graphql"
+    # --- Метрики (Фаза 3) ---
+    # Plausible Stats API. Пусто -> фолбэк на metrics.json / deploy_only / none.
+    plausible_api_key: str = ""
+    plausible_site_id: str = ""
+    # Umami Cloud (бесплатная альтернатива Plausible, без западной карты).
+    umami_api_key: str = ""
+    umami_website_id: str = ""
+    umami_base_url: str = "https://api.umami.is/v1"
+    # GoatCounter: бесплатный hosted-аналитик с бесплатным API-токеном
+    # (в Umami Cloud API keys доступны только на Pro).
+    goatcounter_site: str = ""          # код сайта: https://<site>.goatcounter.com
+    goatcounter_token: str = ""
+    goatcounter_base_url: str = ""      # пусто -> https://<site>.goatcounter.com
+    metrics_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Stripe (read-only ключ): MRR и retention. Пусто -> mrr/retention = 0.
+    stripe_api_key: str = ""
+    # TTL-кэш живых метрик (сек). 0 -> без кэша (cron/CLI), >0 -> веб-дашборд.
+    metrics_cache_ttl_seconds: float = Field(default=0.0, ge=0)
+    # --- Публикация кода в git (Фаза 3) ---
+    # Пусто -> push не выполняется (проект остаётся локальным).
+    # Пример: git@github.com:owner/repo.git или https://<token>@github.com/owner/repo.git
+    git_remote_url: str = ""
+    git_branch: str = "main"
+    # true -> каждый проект пушится в свою ветку project/<project_id>.
+    # Иначе все проекты делят одну ветку и перетирают друг друга.
+    git_branch_per_project: bool = True
+
+    # --- Проспектинг: карты -> лиды -> письма (раздел 7.4) ---
+    # true -> на этапе GROWTH ищем предприятия на картах и готовим письма.
+    # Отправка всё равно требует гейта PUBLIC_COMMUNICATION (human-in-the-loop).
+    outreach_enabled: bool = False
+    # Категория поиска в тегах OSM: "shop=florist", "office=lawyer", "amenity=cafe".
+    outreach_category: str = "shop=florist"
+    # Район поиска: точка "lat,lon" (+ радиус) или город (геокодинг Nominatim).
+    outreach_center: str = ""
+    outreach_area: str = ""
+    # Живой OSM (Overpass + Nominatim): бесплатно, без ключа. false -> mock-выборка.
+    outreach_live_search: bool = False
+    outreach_radius_m: int = Field(default=5000, ge=100, le=50000)
+    outreach_max_leads: int = Field(default=5, ge=1, le=50)
+    outreach_timeout_seconds: float = Field(default=10.0, gt=0)
+    # Общий бюджет времени на все зеркала Overpass: недоступность трёх зеркал
+    # не должна превращаться в «таймаут × 3». 0 -> бюджет = outreach_timeout_seconds.
+    outreach_total_timeout_seconds: float = Field(default=0.0, ge=0)
+    # Предохранитель от массовой рассылки: максимум отправок за один прогон.
+    outreach_max_sends: int = Field(default=20, ge=1, le=500)
+    # Список отказов: кому письма больше не отправляются (JSON). Проверяется
+    # ДО каждой отправки и переживает перезапуск; `*@домен` глушит весь домен.
+    optout_path: Path = Path("data/optout.json")
+    # Общий журнал отправок (кому уже писали) — переживает перезапуск и
+    # связывает проекты: два проекта не напишут одному предприятию дважды.
+    outreach_sent_path: Path = Path("data/outreach_sent.json")
+    # Троттлинг (первое, что нужно при реальной отправке, чтобы ящик не улетел
+    # в спам-листы): пауза между письмами и лимиты на сутки/домен.
+    # 0 -> паузы нет (dry-run и тесты); при реальной отправке ставьте 3-10 с.
+    outreach_send_delay_seconds: float = Field(default=0.0, ge=0, le=600)
+    # Повторно одному адресату не пишем столько дней (0 -> проверка выключена).
+    outreach_cooldown_days: int = Field(default=30, ge=0, le=3650)
+    # Максимум реальных писем за сутки (UTC) — общий лимит ящика.
+    outreach_daily_limit: int = Field(default=40, ge=1, le=5000)
+    # Максимум писем одному домену за сутки (*@shop.ru = один домен).
+    outreach_domain_limit: int = Field(default=3, ge=1, le=500)
+    # Обогащение контактов: если в карточке только сайт — ищем e-mail на сайте
+    # (mailto: и страница контактов). Живая сеть, поэтому по умолчанию выкл.
+    outreach_enrich: bool = False
+    outreach_enrich_timeout_seconds: float = Field(default=8.0, gt=0)
+    # Второй источник лидов — коммерческие справочники (2GIS Catalog API и
+    # Yelp Fusion): там больше сайтов, телефонов и e-mail, чем в OSM. Ключи
+    # бесплатные, но требуют регистрации приложения. Пусто -> источник выключен.
+    outreach_twogis_api_key: str = ""
+    outreach_yelp_api_key: str = ""
 
     # --- Провайдеры ---
     ollama: ProviderSettings = ProviderSettings()
@@ -70,21 +291,63 @@ class Settings(BaseSettings):
     gpt: ProviderSettings = ProviderSettings()
     grok: ProviderSettings = ProviderSettings()
     deepseek: ProviderSettings = ProviderSettings()
+    # Второй профиль того же вендора: reasoning-модель (deepseek-reasoner).
+    deepseek_reasoner: ProviderSettings = ProviderSettings()
     kimi: ProviderSettings = ProviderSettings()
+    # Универсальный OpenAI-совместимый провайдер: SiliconFlow, Moonshot,
+    # DashScope (Qwen), Zhipu, MiniMax, локальные шлюзы. Задаётся только URL/ключ/модель.
+    custom: ProviderSettings = ProviderSettings()
 
     # --- Notion / Telegram ---
     notion: dict = Field(default_factory=dict)
     telegram: dict = Field(default_factory=dict)
 
-    @field_validator("workdir_root", "gates_dir", "checkpoint_db_path", mode="before")
+    @field_validator(
+        "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
+        "outreach_sent_path", "publish_email_accounts_path", mode="before",
+    )
     @classmethod
     def _expand(cls, v: object) -> object:
         if isinstance(v, Path):
             return v
         return os.path.expanduser(str(v)) if v else v
 
+    @field_validator("tenant_id", mode="before")
+    @classmethod
+    def _validate_tenant(cls, v: object) -> str:
+        """Slug тенанта: только [a-z0-9_-], иначе путь может выйти за data/tenants."""
+        raw = str(v or "").strip().lower()
+        if not raw:
+            return ""
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", raw):
+            raise ValueError(
+                f"FACTORY_TENANT_ID={raw!r} недопустим: нужен slug [a-z0-9_-], до 64 символов"
+            )
+        return raw
+
     @model_validator(mode="after")
-    def _guard_auto_approve(self) -> "Settings":
+    def _apply_tenant_isolation(self) -> Settings:
+        """Сдвинуть хранилища внутрь data/tenants/<slug>/ при заданном tenant_id.
+
+        Идемпотентно: повторный вызов не добавляет префикс дважды.
+        """
+        if not self.tenant_id:
+            return self
+        base = Path("data/tenants") / self.tenant_id
+        if base not in self.workdir_root.parents and self.workdir_root != base / "projects":
+            self.workdir_root = base / "projects"
+        if base not in self.gates_dir.parents and self.gates_dir != base / "gates":
+            self.gates_dir = base / "gates"
+        db = base / "checkpoints.sqlite3"
+        if base not in self.checkpoint_db_path.parents and self.checkpoint_db_path != db:
+            self.checkpoint_db_path = db
+        optout = base / "optout.json"
+        if base not in self.optout_path.parents and self.optout_path != optout:
+            self.optout_path = optout
+        return self
+
+    @model_validator(mode="after")
+    def _guard_auto_approve(self) -> Settings:
         """Авто-одобрение гейтов недопустимо в prod (раздел 0: human-in-the-loop).
 
         Fail-fast на уровне конфигурации: ошибка обнаруживается при старте,
@@ -101,6 +364,27 @@ class Settings(BaseSettings):
     def extra_spend_actions(self) -> list[str]:
         """FACTORY_SPEND_ACTIONS_EXTRA (CSV) -> список имён денежных действий."""
         return [a.strip() for a in self.spend_actions_extra.split(",") if a.strip()]
+
+    def tenant_keys(self) -> dict[str, str]:
+        """FACTORY_TENANT_API_KEYS ("slug:key,slug2:key2") -> {slug: key}.
+
+        Некорректные пары (без ':', пустой slug/key) молча пропускаются:
+        одна опечатка не должна ронять весь сервис.
+        """
+        out: dict[str, str] = {}
+        for pair in self.tenant_api_keys.split(","):
+            pair = pair.strip()
+            if not pair or ":" not in pair:
+                continue
+            slug, _, key = pair.partition(":")
+            slug, key = slug.strip().lower(), key.strip()
+            if slug and key:
+                out[slug] = key
+        return out
+
+    @property
+    def tenant_auth_enabled(self) -> bool:
+        return bool(self.tenant_keys())
 
     def provider_names(self) -> list[str]:
         """Имена включённых провайдеров."""
@@ -120,6 +404,7 @@ class Settings(BaseSettings):
             "grok": self.grok,
             "deepseek": self.deepseek,
             "kimi": self.kimi,
+            "custom": self.custom,
         }
 
     def get_provider(self, name: str) -> ProviderSettings | None:
@@ -129,6 +414,7 @@ class Settings(BaseSettings):
         self.workdir_root.mkdir(parents=True, exist_ok=True)
         self.gates_dir.mkdir(parents=True, exist_ok=True)
         self.checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.optout_path.parent.mkdir(parents=True, exist_ok=True)
 
 
 @lru_cache
@@ -136,3 +422,24 @@ def get_settings() -> Settings:
     s = Settings()  # type: ignore[call-arg]
     s.ensure_dirs()
     return s
+
+
+@lru_cache(maxsize=64)
+def get_tenant_settings(tenant_id: str) -> Settings:
+    """Настройки конкретного тенанта (Фаза 5).
+
+    Кэш по slug: один процесс обслуживает несколько тенантов, но каждый
+    получает собственные workdir_root/gates_dir/checkpoint_db_path.
+    Пустой slug -> глобальные настройки (обратная совместимость).
+    """
+    if not tenant_id:
+        return get_settings()
+    s = Settings(tenant_id=tenant_id)  # type: ignore[call-arg]
+    s.ensure_dirs()
+    return s
+
+
+def clear_settings_cache() -> None:
+    """Сбросить кэш настроек (тесты, смена env на лету)."""
+    get_settings.cache_clear()
+    get_tenant_settings.cache_clear()

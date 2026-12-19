@@ -17,5 +17,11 @@ class Agent:
     def __init__(self, llm: LLMClient):
         self.llm = llm
 
-    def log(self, msg: str, **ctx: object) -> None:
-        logger.info("[%s] %s", self.name, msg, extra=ctx if ctx else None)
+    def log(self, msg: str, *args: object, **ctx: object) -> None:
+        # Форматируем текст САМИ: раньше строка лога склеивалась с "%s"-префиксом
+        # и уходила в logger как format-string. Любой '%' в сообщении (например
+        # вывод `pytest -q`: "tests/test_db.py . [100%]") приводил к
+        # "TypeError: not enough arguments for format string" и "--- Logging error ---",
+        # из-за чего настоящая ошибка провайдера в логе терялась (инцидент real-9: T11..T15).
+        text = msg % args if args else msg
+        logger.info("[%s] %s", self.name, text, extra=ctx if ctx else None)

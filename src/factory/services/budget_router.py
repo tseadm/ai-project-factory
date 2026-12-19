@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
-from factory.domain.llm import ProviderUsage, Tier, today_str
+from factory.domain.llm import ProviderUsage, today_str
 from factory.llm import LLMClient
 
 logger = logging.getLogger("factory.budget")
@@ -39,7 +39,12 @@ class BudgetRouter:
     Детерминированный: не LLM, не случайность — только счётчики и конфиг.
     """
 
-    def __init__(self, llm: LLMClient, daily_spend_limit_usd: float = 5.0, mock_fallback: bool = False):
+    def __init__(
+        self,
+        llm: LLMClient,
+        daily_spend_limit_usd: float = 5.0,
+        mock_fallback: bool = False,
+    ):
         self._llm = llm
         self.daily_spend_limit_usd = daily_spend_limit_usd
         self.mock_fallback = mock_fallback
@@ -64,11 +69,46 @@ class BudgetRouter:
         """Достаём ProviderConfig из клиента (внутреннее API)."""
         return self._llm.provider_config(name)
 
+    def _pick_free(self, caps: dict[str, int]) -> str:
+        """Выбрать free-провайдера: сначала живые, потом по остатку квоты.
+
+        `max(caps, key=caps.get)` выбирал провайдера с самой большой квотой, а
+        это часто мёртвый ключ: у него «квота» нетронута, потому что он никогда
+        не отвечает (инцидент real-7: openrouter с 1 запросом и 0 токенов
+        перебивал рабочего deepseek). Признак жизни — токены, полученные сегодня.
+        """
+        usage = self._llm.usage()
+
+        def rank(name: str) -> tuple[int, int, int, int]:
+            u = usage.get(name)
+            tokens = u.tokens_used if u else 0
+            used = u.requests_used if u else 0
+            alive = 1 if tokens > 0 else 0
+            # Запросы были, токенов нет -> ключ/эндпоинт не работает.
+            broken = 1 if (used > 0 and tokens == 0) else 0
+            order = FREE_PROVIDERS.index(name) if name in FREE_PROVIDERS else len(FREE_PROVIDERS)
+            return (alive, -broken, caps[name], -order)
+
+        return max(caps, key=rank)
+
+    def _local_available(self) -> bool:
+        """Есть ли локальная модель (ollama) — бесплатный последний рубеж."""
+        cfg = self._llm_settings("ollama")
+        return bool(cfg and cfg.enabled)
+
+    def _local_fallback(self, why: str) -> Assignment:
+        return Assignment(
+            provider="ollama",
+            tier="free",
+            reason=f"локальный fallback: {why}",
+            needs_approval=False,
+        )
+
     def assign(self, task_tier: str = "free", task_id: str = "?") -> Assignment:
         """Выбрать провайдера для задачи.
 
         Логика:
-        1. free-задача -> free-провайдер с максимальной свободной квотой.
+        1. free-задача -> живой free-провайдер с максимальной свободной квотой.
         2. paid-задача (критичная) -> платный провайдер, но если дневной лимит
            трат превышен — требуется гейт владельца (needs_approval=True).
         """
@@ -82,13 +122,16 @@ class BudgetRouter:
                 )
             caps = self.free_capacity()
             if caps:
-                best = max(caps, key=caps.get)  # type: ignore[arg-type]
+                best = self._pick_free(caps)
                 return Assignment(
                     provider=best,
                     tier="free",
                     reason=f"free-квота {caps[best]} запросов у {best}",
                     needs_approval=False,
                 )
+            if self._local_available():
+                logger.warning("Все free-квоты исчерпаны: уходим на локальную модель (%s)", task_id)
+                return self._local_fallback("free-квоты исчерпаны")
             # Бесплатных квот нет — эскалация
             logger.warning("Все free-квоты исчерпаны для задачи %s", task_id)
             return self._assign_paid(task_id=task_id, critical=False)
@@ -106,7 +149,8 @@ class BudgetRouter:
                     provider=p,
                     tier="paid",
                     reason=(
-                        f"превышен дневной лимит трат (${spend:.2f} >= ${self.daily_spend_limit_usd:.2f}); "
+                        f"превышен дневной лимит трат (${spend:.2f} >= "
+                        f"${self.daily_spend_limit_usd:.2f}); "
                         "нужно подтверждение владельца"
                         if over_limit
                         else f"критичная задача / исчерпаны free-квоты, выбрана платная модель {p}"
@@ -120,7 +164,7 @@ class BudgetRouter:
         # с tier=free): LLM-планировщик пометил задачу paid, а платной модели нет.
         caps = self.free_capacity()
         if caps:
-            best = max(caps, key=caps.get)  # type: ignore[arg-type]
+            best = self._pick_free(caps)
             return Assignment(
                 provider=best,
                 tier="free",
@@ -130,6 +174,8 @@ class BudgetRouter:
                 ),
                 needs_approval=False,
             )
+        if self._local_available():
+            return self._local_fallback("платных провайдеров нет, free-квоты исчерпаны")
         raise BudgetExhausted("Нет доступных платных провайдеров и free-квоты исчерпаны")
 
     def summary(self) -> dict:

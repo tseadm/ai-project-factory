@@ -14,22 +14,48 @@ human-in-the-loop enforcement остаётся на уровне кода, ве�
 
 from __future__ import annotations
 
+import asyncio
+import hmac
+import html
 import json
+import logging
+import re
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from factory.config import get_settings
+from factory.config import clear_settings_cache, get_settings, get_tenant_settings
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
-
+from factory.services.api_access import (
+    RateLimiter,
+    parse_api_keys,
+    required_scope,
+)
+from factory.services.api_metrics import ApiMetrics
+from factory.services.jobs import JobStore, sse_event, webhook_allowed
+from factory.services.unsubscribe import (
+    UNSUBSCRIBE_PARAM,
+    UNSUBSCRIBE_PATH,
+    apply_token,
+)
+from factory.services.unsubscribe import (
+    verify as verify_token,
+)
 
 # ---------------------------------------------------------------------------
 # Pydantic-модели запросов
@@ -40,6 +66,12 @@ class RunRequest(BaseModel):
 
     thread_id: str = Field(default="default", min_length=1, max_length=120)
     brief: str = Field(default="", max_length=2000)
+
+
+class AsyncRunRequest(RunRequest):
+    """Асинхронный запуск: 202 + job_id + опциональный webhook."""
+
+    webhook_url: str = Field(default="", max_length=500)
 
 
 class ResumeRequest(BaseModel):
@@ -60,6 +92,16 @@ class DeployRequest(BaseModel):
     """Запуск деплоя проекта."""
 
     project_id: str = Field(min_length=1, max_length=120)
+
+
+class FeedbackRequest(BaseModel):
+    """Отзыв пользователя для пост-запусковой петли (Фаза 6B)."""
+
+    project_id: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=4000)
+    source: str = Field(default="api", max_length=60)
+    rating: int | None = Field(default=None, ge=1, le=5)
+    category: str = Field(default="general", max_length=60)
 
 
 # ---------------------------------------------------------------------------
@@ -99,6 +141,72 @@ def _list_threads(settings: Any) -> list[str]:
             conn.close()
     except sqlite3.Error:
         return []
+
+
+def _count_active_threads(settings: Any) -> int:
+    """Сколько потоков сейчас «в работе» (не завершены и не убиты).
+
+    LangGraph пишет чекпоинты в msgpack, поэтому phase из blob не читается.
+    Вместо этого берём последний чекпоинт каждого потока и смотрим на
+    `next` (список узлов к выполнению): пусто -> граф дошёл до END.
+    """
+    db = settings.checkpoint_db_path
+    if not Path(db).exists():
+        return 0
+    try:
+        conn = sqlite3.connect(str(db))
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT thread_id, checkpoint_id, checkpoint FROM checkpoints "
+                "ORDER BY thread_id, checkpoint_id"
+            )
+            latest: dict[str, bytes] = {}
+            for tid, _cid, blob in cur.fetchall():
+                latest[str(tid)] = blob
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return 0
+
+    active = 0
+    for blob in latest.values():
+        if _checkpoint_is_finished(blob):
+            continue
+        active += 1
+    return active
+
+
+# Фазы, в которых поток уже не занимает ресурсы процесса.
+_TERMINAL_PHASES = {"done", "killed", "monitoring", "failed", "cancelled", "reported"}
+
+
+def _checkpoint_is_finished(blob: Any) -> bool:
+    """Поток завершён, если его `phase` терминальна.
+
+    LangGraph пишет чекпоинты в msgpack (ormsgpack), внутри `channel_values`
+    лежит `phase` — единственный надёжный признак. Маркер `branch:to:<node>`
+    для этого не годится: он есть и у потока, остановленного на гейте
+    (phase=verification), который слот как раз занимает.
+
+    Нечитаемый blob -> считаем поток активным: безопаснее не освободить
+    слот, чем переполнить процесс.
+    """
+    if not isinstance(blob, (bytes, bytearray)):
+        return False
+    try:
+        import ormsgpack
+
+        data = ormsgpack.unpackb(bytes(blob))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    channels = data.get("channel_values") or {}
+    if not isinstance(channels, dict):
+        return False
+    phase = str(channels.get("phase") or "").strip().lower()
+    return phase in _TERMINAL_PHASES
 
 
 def _state_summary(thread_id: str, state: dict) -> dict:
@@ -144,8 +252,49 @@ def _gate_dict(gate: Any) -> dict:
     return g
 
 
+def _market_dict(item: Any) -> dict:
+    """Анализ рынка + производные детерминированные поля для дашборда.
+
+    `market_score()`, `deterministic_verdict()` и `BlueOcean.score()` — методы,
+    поэтому в сыром `model_dump()` их нет, и UI показывал «—». Считаем их здесь:
+    решения о рынке принимает код, а не интерфейс.
+    """
+    from factory.domain.market import MarketAnalysis
+
+    try:
+        analysis = item if isinstance(item, MarketAnalysis) else MarketAnalysis.model_validate(item)
+    except Exception:  # noqa: BLE001 — неожиданный формат лучше показать как есть
+        return item if isinstance(item, dict) else {}
+    data = analysis.model_dump()
+    data["market_score"] = analysis.market_score()
+    data["deterministic_verdict"] = analysis.deterministic_verdict()
+    data["blue_ocean_score"] = analysis.blue_ocean_score()
+    data["is_blue_ocean"] = analysis.is_blue_ocean()
+    if isinstance(data.get("blue_ocean"), dict) and analysis.blue_ocean is not None:
+        data["blue_ocean"]["score"] = analysis.blue_ocean.score()
+        data["blue_ocean"]["is_blue_ocean"] = analysis.is_blue_ocean()
+    return data
+
+
+_SERVICE_DIRS = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+}
+
+
 def _public_workdir(workdir_root: Path, project_id: str) -> list[dict]:
-    """Список файлов проекта для веб-просмотра (без .git и тяжёлых бинарей)."""
+    """Список файлов проекта для веб-просмотра.
+
+    Служебные каталоги и скрытые файлы (кеши тестов/линтеров, .git, точки
+    монтирования) не показываем: владельцу нужны артефакты продукта, а не шум.
+    """
     root = Path(workdir_root) / project_id
     if not root.exists():
         return []
@@ -155,7 +304,9 @@ def _public_workdir(workdir_root: Path, project_id: str) -> list[dict]:
             continue
         rel = path.relative_to(root)
         parts = rel.parts
-        if parts and parts[0] in (".git", "node_modules", "__pycache__", ".venv"):
+        hidden = any(part.startswith(".") for part in parts)
+        service = any(part in _SERVICE_DIRS for part in parts)
+        if hidden or service:
             continue
         try:
             size = path.stat().st_size
@@ -175,12 +326,313 @@ async def _lifespan(app: FastAPI):
     yield
 
 
+_api_metrics = ApiMetrics()
+_rate_limiter = RateLimiter()
+_jobs = JobStore()
+
 app = FastAPI(
-    title="AI Project Factory — Web Dashboard",
-    description="REST API и веб-интерфейс мультиагентной фабрики цифровых продуктов.",
-    version="0.1.0",
+    title="AI Project Factory API",
+    description=(
+        "REST API мультиагентной фабрики цифровых продуктов.\n\n"
+        "Авторизация: `Authorization: Bearer <tenant-api-key>` + `X-Tenant-Id`.\n"
+        "Решения по гейтам (идея, деньги, публикация, изменения продукта) "
+        "остаются human-in-the-loop."
+    ),
+    version="1.0.0",
     lifespan=_lifespan,
 )
+
+
+def _custom_openapi() -> dict:
+    """Добавить Bearer-схему в OpenAPI, чтобы /docs показывал Authorize."""
+    if app.openapi_schema:
+        return app.openapi_schema
+    from fastapi.openapi.utils import get_openapi
+
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+    )
+    schema.setdefault("components", {})["securitySchemes"] = {
+        "BearerAuth": {"type": "http", "scheme": "bearer"},
+    }
+    for path, operations in schema.get("paths", {}).items():
+        if path == "/api/health":
+            continue
+        for operation in operations.values():
+            if isinstance(operation, dict):
+                operation.setdefault("security", [{"BearerAuth": []}])
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = _custom_openapi
+
+
+# ---------------------------------------------------------------------------
+# Резолв тенанта (Фаза 5)
+# ---------------------------------------------------------------------------
+
+TENANT_HEADER = "X-Tenant-Id"
+
+
+def _bearer_token(request: Request) -> str:
+    """Токен из Authorization: Bearer <token>. Пусто, если заголовка нет."""
+    raw = request.headers.get("Authorization") or ""
+    scheme, _, token = raw.partition(" ")
+    if scheme.lower() != "bearer":
+        return ""
+    return token.strip()
+
+
+def resolve_tenant(request: Request) -> str:
+    """Slug тенанта из заголовка X-Tenant-Id. Пусто -> глобальные настройки.
+
+    Валидация та же, что в Settings: невалидный slug -> 400, а не 500.
+    Если задан FACTORY_TENANT_API_KEYS, требуется совпадающий Bearer-токен:
+    без него заголовок X-Tenant-Id — просто заявление клиента о себе.
+    """
+    raw = (request.headers.get(TENANT_HEADER) or "").strip().lower()
+    if not raw:
+        return ""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", raw):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Недопустимый {TENANT_HEADER}: нужен slug [a-z0-9_-], до 64 символов",
+        )
+
+    keys = parse_api_keys(get_settings().tenant_api_keys)
+    if not keys:
+        return raw  # auth выключена (single-tenant / локальная разработка)
+
+    record = keys.get(raw)
+    if record is None:
+        raise HTTPException(status_code=403, detail=f"Тенант {raw} не зарегистрирован")
+    if not record.matches(_bearer_token(request)):
+        raise HTTPException(status_code=401, detail="Неверный или отсутствующий API-ключ тенанта")
+    return raw
+
+
+_CORS_HEADERS = {
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Tenant-Id, X-Admin-Token",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Max-Age": "600",
+}
+
+
+def _allowed_origin(request: Request) -> str:
+    origins = [o.strip() for o in get_settings().cors_origins.split(",") if o.strip()]
+    origin = request.headers.get("origin", "")
+    return origin if origin and (origin in origins or "*" in origins) else ""
+
+
+def _apply_cors(request: Request, response: Any) -> Any:
+    origin = _allowed_origin(request)
+    if origin:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+    return response
+
+
+# Публичные эндпоинты: единственный credential отписки — подписанный токен
+# в ссылке из письма, поэтому API-ключ здесь не требуется (его всё равно
+# неоткуда взять почтовому клиенту).
+_API_KEY_EXEMPT = {"/api/health", "/api/unsubscribe"}
+
+
+def _cors_error(request: Request, payload: dict, status_code: int) -> JSONResponse:
+    """Ошибка auth тоже должна быть читаема браузером (CORS на 401/503)."""
+    response = JSONResponse(payload, status_code=status_code)
+    for key, value in _CORS_HEADERS.items():
+        response.headers[key] = value
+    return _apply_cors(request, response)
+
+
+logger = logging.getLogger("factory.api")
+
+
+@app.middleware("http")
+async def _api_key_guard(request: Request, call_next):
+    """Auth + scopes + rate limit для публичного API (fail-closed)."""
+    settings = get_settings()
+    path = request.url.path
+    if not settings.require_api_key:
+        return await call_next(request)
+    if not path.startswith("/api") or path in _API_KEY_EXEMPT:
+        return await call_next(request)
+
+    raw_tenant = (request.headers.get(TENANT_HEADER) or "").strip().lower()
+    if not raw_tenant:
+        return _cors_error(
+            request,
+            {"detail": f"{TENANT_HEADER} обязателен при включённых API-ключах"},
+            401,
+        )
+    keys = parse_api_keys(settings.tenant_api_keys)
+    if not keys:
+        return _cors_error(
+            request,
+            {"detail": "FACTORY_TENANT_API_KEYS не настроены — API закрыт"},
+            503,
+        )
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", raw_tenant):
+        return _cors_error(request, {"detail": f"Недопустимый {TENANT_HEADER}"}, 400)
+
+    record = keys.get(raw_tenant)
+    if record is None:
+        return _cors_error(request, {"detail": f"Тенант {raw_tenant} не зарегистрирован"}, 403)
+    if not record.matches(_bearer_token(request)):
+        return _cors_error(
+            request, {"detail": "Неверный или отсутствующий API-ключ тенанта"}, 401,
+        )
+
+    scope = required_scope(request.method, path)
+    if not record.allows(scope):
+        return _cors_error(
+            request,
+            {"detail": f"Ключу не разрешён scope '{scope}'"},
+            403,
+        )
+
+    allowed, reason, limit_headers = _rate_limiter.check(
+        raw_tenant,
+        rps=settings.api_rate_limit_rps,
+        daily_quota=settings.api_daily_quota,
+    )
+    if not allowed:
+        response = _cors_error(request, {"detail": f"API limit: {reason}"}, 429)
+        for key, value in limit_headers.items():
+            response.headers[key] = value
+        return response
+
+    response = await call_next(request)
+    for key, value in limit_headers.items():
+        response.headers.setdefault(key, value)
+    return response
+
+
+@app.middleware("http")
+async def _request_metrics(request: Request, call_next):
+    """Латентность/коды ответов + JSON-лог запроса и X-Request-Id."""
+    request_id = request.headers.get("X-Request-Id") or uuid4().hex[:12]
+    started = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    _api_metrics.record(request.url.path, request.method, response.status_code, elapsed_ms)
+    response.headers["X-Request-Id"] = request_id
+    logger.info(
+        "api_request %s",
+        json.dumps({
+            "request_id": request_id,
+            "method": request.method,
+            "path": request.url.path,
+            "status": response.status_code,
+            "duration_ms": round(elapsed_ms, 2),
+        }, ensure_ascii=False),
+    )
+    return response
+
+
+@app.middleware("http")
+async def _version_alias(request: Request, call_next):
+    """`/api/v1/...` -> `/api/...` (переходный алиас без дублирования роутов)."""
+    path = request.scope.get("path", "")
+    if path.startswith("/api/v1/") and not path.endswith("/openapi.json"):
+        request.scope["path"] = "/api/" + path[len("/api/v1/"):]
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def _cors_guard(request: Request, call_next):
+    """CORS для сторонних разработчиков: только разрешённые Origin."""
+    origin = _allowed_origin(request)
+    if request.method == "OPTIONS" and origin:
+        response = JSONResponse({}, status_code=200)
+        for key, value in _CORS_HEADERS.items():
+            response.headers[key] = value
+        return _apply_cors(request, response)
+    return _apply_cors(request, await call_next(request))
+
+
+def settings_for(request: Request):
+    """Настройки запроса: тенант из заголовка или глобальные."""
+    tenant = resolve_tenant(request)
+    return get_tenant_settings(tenant) if tenant else get_settings()
+
+
+def graph_for(request: Request) -> FactoryGraph:
+    """Граф запроса: на настройках тенанта или глобальных."""
+    return create_factory_graph(resolve_tenant(request))
+
+
+def _enforce_global_parallelism(settings: Any, thread_id: str) -> None:
+    """Глобальный потолок процесса: сумма активных потоков всех тенантов.
+
+    `max_parallel_projects` — ресурсный лимит (CPU/память/LLM-коннекты),
+    а не квота владельца. Считается по всем чекпоинт-БД: глобальной и
+    каждой `data/tenants/*/checkpoints.sqlite3`, иначе тенант обходил бы
+    потолок, работая в своём изолированном хранилище.
+    """
+    limit = getattr(settings, "max_parallel_projects", 0)
+    if not limit:
+        return
+    if thread_id in _list_threads(settings):
+        return  # resume существующего потока слот не занимает
+    active = _count_active_threads_all_tenants(settings)
+    if active >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Достигнут потолок параллельных проектов процесса: {active}/{limit}. "
+                "Дождитесь завершения текущих или увеличьте FACTORY_MAX_PARALLEL_PROJECTS."
+            ),
+        )
+
+
+def _count_active_threads_all_tenants(settings: Any) -> int:
+    """Активные потоки по глобальной БД и по всем тенантам.
+
+    Корень тенантов — `data/tenants` относительно CWD: `ensure_tenant_paths`
+    всегда сдвигает хранилища именно туда, независимо от `FACTORY_WORKDIR_ROOT`.
+    """
+    total = _count_active_threads(get_settings())
+    tenants_root = Path("data/tenants")
+    if not tenants_root.exists():
+        return total
+    for db in tenants_root.glob("*/checkpoints.sqlite3"):
+        total += _count_active_threads(_SettingsShim(db))
+    return total
+
+
+class _SettingsShim:
+    """Минимальный носитель checkpoint_db_path для _count_active_threads."""
+
+    def __init__(self, db: Path):
+        self.checkpoint_db_path = db
+
+
+def _enforce_project_quota(settings: Any, thread_id: str) -> None:
+    """Квота тенанта: не дать запустить больше проектов, чем разрешено.
+
+    `max_projects_per_tenant=0` -> без ограничения. Повторный запуск уже
+    существующего потока квоту не расходует (это resume, а не новый проект).
+    """
+    limit = getattr(settings, "max_projects_per_tenant", 0)
+    if not limit:
+        return
+    existing = _list_threads(settings)
+    if thread_id in existing:
+        return
+    if len(existing) >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Квота проектов исчерпана: {len(existing)}/{limit}. "
+                "Завершите существующие проекты или увеличьте FACTORY_MAX_PROJECTS_PER_TENANT."
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -188,9 +640,9 @@ app = FastAPI(
 # ---------------------------------------------------------------------------
 
 @app.get("/api/health")
-def health() -> dict:
+def health(request: Request) -> dict:
     """Проверка живости сервиса."""
-    s = get_settings()
+    s = settings_for(request)
     return {
         "status": "ok",
         "env": s.env,
@@ -202,9 +654,9 @@ def health() -> dict:
 
 
 @app.get("/api/config")
-def config_view() -> dict:
+def config_view(request: Request) -> dict:
     """Публичная (безопасная) часть конфигурации — без ключей."""
-    s = get_settings()
+    s = settings_for(request)
     return {
         "env": s.env,
         "llm_backend": s.llm_backend,
@@ -220,16 +672,34 @@ def config_view() -> dict:
     }
 
 
+@app.post("/api/admin/reload-settings")
+def reload_settings(request: Request) -> dict:
+    """Ротация ключей без рестарта (Фаза 5+).
+
+    Fail-closed: без `FACTORY_ADMIN_TOKEN` эндпоинт выключен (403),
+    неверный/отсутствующий `X-Admin-Token` -> 401.
+    """
+    s = settings_for(request)
+    token = request.headers.get("X-Admin-Token", "")
+    if not s.admin_token:
+        raise HTTPException(status_code=403, detail="reload выключен: FACTORY_ADMIN_TOKEN не задан")
+    if not hmac.compare_digest(token, s.admin_token):
+        raise HTTPException(status_code=401, detail="неверный X-Admin-Token")
+    clear_settings_cache()
+    fresh = settings_for(request)
+    return {"status": "reloaded", "env": fresh.env, "llm_backend": fresh.llm_backend}
+
+
 # ---------------------------------------------------------------------------
 # Потоки (threads)
 # ---------------------------------------------------------------------------
 
 @app.get("/api/threads")
-def list_threads() -> dict:
+def list_threads(request: Request) -> dict:
     """Список потоков с кратким состоянием (для дашборда)."""
-    s = get_settings()
+    s = settings_for(request)
     threads = _list_threads(s)
-    g = create_factory_graph()
+    g = graph_for(request)
     try:
         out = []
         for tid in threads:
@@ -244,9 +714,9 @@ def list_threads() -> dict:
 
 
 @app.get("/api/threads/{thread_id}")
-def get_thread(thread_id: str) -> dict:
+def get_thread(thread_id: str, request: Request) -> dict:
     """Полное состояние потока (для страницы потока)."""
-    g = create_factory_graph()
+    g = graph_for(request)
     try:
         st = g.get_state(thread_id)
         if not st:
@@ -258,11 +728,33 @@ def get_thread(thread_id: str) -> dict:
             "task_graph": st.get("task_graph"),
             "ideas": st.get("ideas") or [],
             "shortlisted": st.get("shortlisted") or [],
+            "market_analyses": [_market_dict(a) for a in (st.get("market_analyses") or [])],
             "growth_draft": st.get("growth_draft"),
+            "marketing_kit": st.get("marketing_kit"),
+            "publish_gate_id": st.get("publish_gate_id"),
+            "published": st.get("published") or [],
+            "leads": st.get("leads") or [],
+            "outreach_draft": st.get("outreach_draft") or {},
+            "outreach_log": st.get("outreach_log") or [],
+            "feedback_report": st.get("feedback_report"),
+            "feedback_gate_id": _safe_str(st.get("feedback_gate_id")),
+            "feedback_cycles": st.get("feedback_cycles") or 0,
+            "strategy": st.get("strategy"),
+            "strategy_cycles": st.get("strategy_cycles") or 0,
+            "swarm": st.get("swarm") or {},
             "workdir": _safe_str(st.get("workdir")),
-            "files": _public_workdir(s := get_settings().workdir_root, summary["project_id"]),
+            "files": _public_workdir(settings_for(request).workdir_root, summary["project_id"]),
             "audit_log": [_safe_str(x) for x in (st.get("audit_log") or [])],
             "qa_outcomes": st.get("qa_outcomes") or [],
+            "design_spec": st.get("design_spec"),
+            "design_gate_id": _safe_str(st.get("design_gate_id")),
+            "verification_report": st.get("verification_report"),
+            "verification_passed": bool(st.get("verification_passed")),
+            "metrics": st.get("metrics"),
+            "deploy_result": st.get("deploy_result"),
+            "git_push": st.get("git_push"),
+            "hosting_upgrade_gate_id": _safe_str(st.get("hosting_upgrade_gate_id")),
+            "spend_gate_id": _safe_str(st.get("spend_gate_id")),
             "gates": gates,
             "pending_gates": [
                 _gate_dict(x)
@@ -274,16 +766,26 @@ def get_thread(thread_id: str) -> dict:
 
 
 @app.post("/api/threads/run")
-def run_thread(req: RunRequest) -> dict:
+def run_thread(req: RunRequest, request: Request) -> dict:
     """Запустить новый поток (ideation -> ... -> стоп на гейте)."""
-    g = create_factory_graph()
+    s = settings_for(request)
+    _enforce_project_quota(s, req.thread_id)
+    _enforce_global_parallelism(s, req.thread_id)
+    g = graph_for(request)
     try:
-        out = g.run(req.thread_id, initial={"project_id": req.thread_id, "thread_id": req.thread_id, "brief": req.brief})
+        out = g.run(
+            req.thread_id,
+            initial={"project_id": req.thread_id, "thread_id": req.thread_id, "brief": req.brief},
+        )
         return {
             "thread_id": req.thread_id,
             "phase": _safe_str(out.get("phase")),
             "idea_gate_id": _safe_str(out.get("idea_gate_id")),
-            "message": "Поток запущен" if not out.get("idea_gate_id") else "Поток остановлен на гейте идеи",
+            "message": (
+                "Поток запущен"
+                if not out.get("idea_gate_id")
+                else "Поток остановлен на гейте идеи"
+            ),
             "state": _state_summary(req.thread_id, out or {}),
         }
     finally:
@@ -291,9 +793,9 @@ def run_thread(req: RunRequest) -> dict:
 
 
 @app.post("/api/threads/resume")
-def resume_thread(req: ResumeRequest) -> dict:
+def resume_thread(req: ResumeRequest, request: Request) -> dict:
     """Продолжить поток (после решения гейта)."""
-    g = create_factory_graph()
+    g = graph_for(request)
     try:
         st = g.get_state(req.thread_id)
         if not st:
@@ -309,17 +811,98 @@ def resume_thread(req: ResumeRequest) -> dict:
         g.close()
 
 
+@app.post("/api/threads/run-async", status_code=202)
+def run_thread_async(req: AsyncRunRequest, request: Request) -> dict:
+    """Запуск в фоне: клиент сразу получает job_id, результат — polling/SSE/webhook."""
+    s = settings_for(request)
+    tenant = resolve_tenant(request)
+    _enforce_project_quota(s, req.thread_id)
+    _enforce_global_parallelism(s, req.thread_id)
+    if req.webhook_url:
+        ok, reason = webhook_allowed(req.webhook_url)
+        if not ok:
+            raise HTTPException(status_code=400, detail=f"webhook_url отклонён: {reason}")
+
+    job = _jobs.create(req.thread_id)
+
+    def _work() -> dict:
+        g = create_factory_graph(tenant) if tenant else create_factory_graph()
+        try:
+            out = g.run(
+                req.thread_id,
+                initial={
+                    "project_id": req.thread_id,
+                    "thread_id": req.thread_id,
+                    "brief": req.brief,
+                },
+            )
+            return {
+                "thread_id": req.thread_id,
+                "phase": _safe_str(out.get("phase")),
+                "idea_gate_id": _safe_str(out.get("idea_gate_id")),
+                "state": _state_summary(req.thread_id, out or {}),
+            }
+        finally:
+            g.close()
+
+    _jobs.start(job, _work, webhook_url=req.webhook_url)
+    return {
+        "job_id": job.job_id,
+        "thread_id": req.thread_id,
+        "status": "queued",
+        "status_url": f"/api/jobs/{job.job_id}",
+        "events_url": f"/api/jobs/{job.job_id}/events",
+    }
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str) -> dict:
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Задание {job_id} не найдено")
+    return job.as_dict()
+
+
+@app.get("/api/jobs/{job_id}/events")
+def job_events(job_id: str) -> StreamingResponse:
+    """SSE-поток статуса задания до завершения (максимум ~5 минут)."""
+    if _jobs.get(job_id) is None:
+        raise HTTPException(status_code=404, detail=f"Задание {job_id} не найдено")
+
+    async def _stream():
+        for _ in range(600):
+            job = _jobs.get(job_id)
+            yield sse_event(job)
+            if job and job.status in ("done", "error"):
+                return
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(_stream(), media_type="text/event-stream")
+
+
+@app.get("/api/metrics")
+def api_metrics_view() -> dict:
+    """Латентность и коды ответов по эндпоинтам (in-memory, для диагностики)."""
+    return _api_metrics.snapshot()
+
+
+@app.get("/api/v1/openapi.json")
+def openapi_v1() -> dict:
+    return app.openapi()
+
+
 # ---------------------------------------------------------------------------
 # Гейты (human-in-the-loop)
 # ---------------------------------------------------------------------------
 
 @app.get("/api/gates")
 def list_gates(
+    request: Request,
     project_id: str = Query(default="", description="Фильтр по проекту"),
     status: str = Query(default="", description="pending|approved|rejected|expired"),
 ) -> dict:
     """Список гейтов (все / по проекту / по статусу)."""
-    g = create_factory_graph()
+    g = graph_for(request)
     try:
         status_filter = None
         if status:
@@ -336,8 +919,8 @@ def list_gates(
 
 
 @app.get("/api/gates/{gate_id}")
-def get_gate(gate_id: str) -> dict:
-    g = create_factory_graph()
+def get_gate(gate_id: str, request: Request) -> dict:
+    g = graph_for(request)
     try:
         gate = g.gates.load(gate_id)
         if not gate:
@@ -348,9 +931,9 @@ def get_gate(gate_id: str) -> dict:
 
 
 @app.post("/api/gates/{gate_id}/decide")
-def decide_gate(gate_id: str, req: GateDecideRequest) -> dict:
+def decide_gate(gate_id: str, req: GateDecideRequest, request: Request) -> dict:
     """Решение владельца: approve / reject. Кладёт решение через GateRegistry."""
-    g = create_factory_graph()
+    g = graph_for(request)
     try:
         gate = g.gates.load(gate_id)
         if not gate:
@@ -376,11 +959,11 @@ def decide_gate(gate_id: str, req: GateDecideRequest) -> dict:
 # ---------------------------------------------------------------------------
 
 @app.get("/api/signals")
-def get_signals(limit: int = Query(default=8, ge=1, le=50)) -> dict:
+def get_signals(request: Request, limit: int = Query(default=8, ge=1, le=50)) -> dict:
     """Свежие сигналы трендов (HackerNews / GitHub / PH)."""
     from factory.services.signal_sources import build_signal_sources, collect_signals
 
-    s = get_settings()
+    s = settings_for(request)
     sources = build_signal_sources(
         mock=(s.llm_backend == "mock"),
         producthunt_token=s.producthunt_token,
@@ -388,7 +971,13 @@ def get_signals(limit: int = Query(default=8, ge=1, le=50)) -> dict:
     collected = collect_signals(sources, limit_per_source=limit)
     return {
         "signals": [
-            {"title": x.title, "url": x.url, "source": x.source, "category": x.category, "snippet": x.snippet}
+            {
+                "title": x.title,
+                "url": x.url,
+                "source": x.source,
+                "category": x.category,
+                "snippet": x.snippet,
+            }
             for x in collected[:20]
         ],
         "total": len(collected),
@@ -397,28 +986,75 @@ def get_signals(limit: int = Query(default=8, ge=1, le=50)) -> dict:
 
 
 @app.post("/api/deploy")
-def deploy_project(req: DeployRequest) -> dict:
+def deploy_project(req: DeployRequest, request: Request) -> dict:
     """Деплой проекта на free-tier хостинг (dry-run без токена)."""
     from factory.services.deployer import Deployer
 
-    s = get_settings()
+    s = settings_for(request)
     d = Deployer(
         workdir_root=s.workdir_root,
         netlify_token=s.netlify_token,
         vercel_token=s.vercel_token,
+        platform=getattr(s, "deploy_platform", "auto"),
     )
     res = d.deploy(req.project_id)
     return res.as_dict()
 
 
+@app.post("/api/feedback")
+def add_feedback(body: FeedbackRequest, request: Request) -> dict:
+    """Принять реальный отзыв пользователя (append-only feedback.jsonl)."""
+    from factory.services.feedback import FeedbackStore
+
+    s = settings_for(request)
+    store = FeedbackStore(Path(s.workdir_root) / body.project_id)
+    item = store.add(
+        body.text,
+        source=body.source,
+        rating=body.rating,
+        category=body.category,
+    )
+    return {"status": "stored", "feedback": item.model_dump()}
+
+
+@app.get("/api/feedback/{project_id}")
+def list_feedback(project_id: str, request: Request) -> dict:
+    """Отзывы проекта (диагностика и дашборд)."""
+    from factory.services.feedback import FeedbackStore
+
+    s = settings_for(request)
+    items = FeedbackStore(Path(s.workdir_root) / project_id).load()
+    return {
+        "project_id": project_id,
+        "count": len(items),
+        "feedback": [i.model_dump() for i in items],
+    }
+
+
+@app.get("/api/strategy/{project_id}")
+def strategy_view(project_id: str, request: Request) -> dict:
+    """Последняя стратегия проекта + история периодов (Фаза 6C)."""
+    from factory.services.strategy_store import StrategyStore
+
+    s = settings_for(request)
+    store = StrategyStore(Path(s.workdir_root) / project_id)
+    latest = store.load()
+    history = store.history(limit=20)
+    return {
+        "project_id": project_id,
+        "strategy": latest.model_dump() if latest else None,
+        "history": [h.model_dump() for h in history],
+    }
+
+
 @app.get("/api/marketing/{project_id}")
-def marketing_kit(project_id: str) -> dict:
+def marketing_kit(project_id: str, request: Request) -> dict:
     """Маркетинговый набор для проекта (генерация черновика по идее)."""
     from factory.agents.growth import GrowthAgent
     from factory.llm import LLMClient
 
-    s = get_settings()
-    g = create_factory_graph()
+    s = settings_for(request)
+    g = graph_for(request)
     try:
         st = g.get_state(project_id)
         if not st:
@@ -440,6 +1076,199 @@ def marketing_kit(project_id: str) -> dict:
         }
     finally:
         g.close()
+
+
+@app.get("/api/outreach/{project_id}")
+def outreach_view(project_id: str, request: Request) -> dict:
+    """Проспектинг проекта: лиды, письма, журнал отправок, отказы и троттлинг."""
+    from factory.services.mail import MailConfig
+    from factory.services.optout import OptOutStore
+    from factory.services.sentlog import LedgerError, SentLedger
+
+    s = settings_for(request)
+    g = graph_for(request)
+    try:
+        st = g.get_state(project_id)
+        if not st:
+            raise HTTPException(status_code=404, detail=f"Поток {project_id} не найден")
+        leads = st.get("leads") or []
+        drafts = st.get("outreach_draft") or {}
+        log = st.get("outreach_log") or []
+        gates = [
+            _gate_dict(x)
+            for x in g.gates.list_gates(project_id=str(st.get("project_id") or project_id))
+            if any(u.startswith("send_to_customer:") for u in x.unlocks)
+        ]
+        records = OptOutStore(s.optout_path).records()
+        statuses = [str(item.get("status", "")) for item in log]
+        # Общий журнал отправок: кому уже писали (связывает проекты) + лимиты
+        # троттлинга. Битый журнал не роняет ответ — показываем причину.
+        sent_log: dict = {
+            "path": str(s.outreach_sent_path),
+            "entries": [],
+            "today": 0,
+            "error": "",
+            "limits": {
+                "daily": int(s.outreach_daily_limit),
+                "domain": int(s.outreach_domain_limit),
+                "cooldown_days": int(s.outreach_cooldown_days),
+                "delay_seconds": float(s.outreach_send_delay_seconds),
+                "smtp_configured": bool(MailConfig.from_settings(s).configured),
+            },
+        }
+        try:
+            ledger = SentLedger(s.outreach_sent_path)
+            sent_log["entries"] = ledger.entries()[-20:]
+            sent_log["today"] = ledger.count_today()
+        except LedgerError as exc:
+            sent_log["error"] = str(exc)[:200]
+        return {
+            "project_id": project_id,
+            "leads": leads,
+            "drafts": drafts,
+            "outreach_log": log,
+            "gates": gates,
+            "counts": {
+                "leads": len(leads),
+                "drafted": len(drafts),
+                "sent": statuses.count("sent"),
+                "denied": statuses.count("denied"),
+                "suppressed": statuses.count("suppressed"),
+                "duplicate": statuses.count("duplicate"),
+                "throttled": statuses.count("throttled"),
+                "channel_unsupported": statuses.count("channel_unsupported"),
+                "opted_out": len(records),
+            },
+            "optout": {"path": str(s.optout_path), "entries": records[-20:]},
+            "sent_log": sent_log,
+        }
+    finally:
+        g.close()
+
+
+# ---------------------------------------------------------------------------
+# Отписка в один клик (RFC 8058) — публичный эндпоинт, см. services/unsubscribe.py
+# ---------------------------------------------------------------------------
+
+_UNSUB_PAGE = """<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+ body{{font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#101418;color:#e8eef5;
+      display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}
+ .card{{max-width:520px;padding:32px 36px;background:#171e26;border:1px solid #29323d;
+       border-radius:14px;line-height:1.55}}
+ h1{{font-size:20px;margin:0 0 12px}}
+ p{{margin:0 0 14px;color:#b9c6d4}}
+ button{{background:#2f6feb;color:#fff;border:0;border-radius:8px;padding:11px 20px;
+         font-size:15px;cursor:pointer}}
+ .muted{{font-size:13px;color:#7f8d9c}}
+</style></head><body><div class="card">
+<h1>{title}</h1>
+<p>{message}</p>
+{form}
+</div></body></html>"""
+
+
+def _unsub_html(
+    title: str, message: str, *, form_token: str = "", status_code: int = 200,
+) -> HTMLResponse:
+    """HTML-страница отписки. Токен экранируется: он приходит из ссылки."""
+    form = ""
+    if form_token:
+        token = html.escape(form_token, quote=True)
+        form = (
+            f'<form method="post" action="{UNSUBSCRIBE_PATH}">'
+            f'<input type="hidden" name="{UNSUBSCRIBE_PARAM}" value="{token}">'
+            '<button type="submit">Отписаться</button></form>'
+        )
+    page = _UNSUB_PAGE.format(
+        title=html.escape(title),
+        message=html.escape(message),
+        form=form,
+    )
+    return HTMLResponse(content=page, status_code=status_code)
+
+
+@app.get("/api/unsubscribe", response_class=HTMLResponse)
+async def unsubscribe_link(
+    request: Request,
+    t: str = Query(default="", max_length=512),
+) -> HTMLResponse:
+    """Страница по ссылке из письма: подтверждение отписки (GET ничего не меняет).
+
+    Почтовый клиент с кнопкой «Отписаться» дёрнет URL сам — POST-ом
+    (`List-Unsubscribe-Post`), а человеку по обычной ссылке показываем
+    кнопку: случайный переход по ссылке не должен отписывать адресата.
+    """
+    settings = get_settings()
+    token = t or request.query_params.get(UNSUBSCRIBE_PARAM, "")
+    email = verify_token(token, str(settings.unsubscribe_secret or ""))
+    if not email:
+        return _unsub_html(
+            "Ссылка недействительна",
+            "Токен в ссылке не подходит: возможно, письмо переслали или ссылка "
+            "обрезана переносом строки. Ответьте на письмо словом «отписаться» — "
+            "и адрес уберут вручную.",
+            status_code=400,
+        )
+    return _unsub_html(
+        "Отписка от писем",
+        f"Отписать адрес {email} от рассылки? После подтверждения этому адресу "
+        "письма больше не отправляются.",
+        form_token=token,
+    )
+
+
+@app.post("/api/unsubscribe")
+async def unsubscribe_one_click(
+    request: Request,
+    t: str = Query(default="", max_length=512),
+) -> JSONResponse:
+    """Отписка в один клик (RFC 8058): POST по ссылке из `List-Unsubscribe`.
+
+    Почтовые клиенты шлют `POST` с телом `List-Unsubscribe=One-Click` и не
+    показывают человеку никакой страницы, поэтому здесь JSON, а не HTML.
+    Токен берётся из query, из формы или из тела — что нашлось. Неверный
+    токен -> 400 (и ничего не меняется), верный -> адрес в `OptOutStore`.
+    """
+    from factory.services.optout import OptOutStore
+
+    settings = get_settings()
+    token = t or request.query_params.get(UNSUBSCRIBE_PARAM, "")
+    if not token:
+        try:
+            form = await request.form()
+            token = str(form.get(UNSUBSCRIBE_PARAM, "") or "")
+        except Exception:  # noqa: BLE001 — не форма и не JSON — не беда
+            token = ""
+    if not token:
+        try:
+            raw = (await request.body()).decode("utf-8", "replace")
+            fields = dict(pair.split("=", 1) for pair in raw.split("&") if "=" in pair)
+            token = fields.get(UNSUBSCRIBE_PARAM, "")
+        except Exception:  # noqa: BLE001 — тело нечитаемо -> токена нет
+            token = ""
+    store = OptOutStore(settings.optout_path)
+    result = apply_token(
+        token,
+        store,
+        secret=str(settings.unsubscribe_secret or ""),
+        source="one-click",
+    )
+    if not result.get("ok"):
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "detail": str(result.get("detail", "ссылка недействительна"))},
+        )
+    return JSONResponse(
+        content={
+            "ok": True,
+            "email": str(result.get("email", "")),
+            "detail": "адрес добавлен в список отказов",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

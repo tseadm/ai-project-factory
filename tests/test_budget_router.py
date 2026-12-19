@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from factory.config import Settings
-from factory.domain.llm import ProviderUsage, today_str
 from factory.llm import LLMClient
 from factory.services.budget_router import BudgetExhausted, BudgetRouter
 

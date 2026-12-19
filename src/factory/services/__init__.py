@@ -8,6 +8,7 @@
 - GitService (исполнитель и QA)
 """
 
+from factory.domain.gate import PermissionDenied
 from factory.services.budget_router import (
     Assignment,
     BudgetExhausted,
@@ -16,7 +17,6 @@ from factory.services.budget_router import (
 from factory.services.git_service import GitError, GitService
 from factory.services.notifier import Notifier
 from factory.services.notion import NotionClient
-from factory.domain.gate import PermissionDenied
 from factory.services.permissions import GateRegistry
 from factory.services.reality_filter import RealityFilter, RealityFilterResult
 

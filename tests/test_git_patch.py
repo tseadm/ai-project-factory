@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
@@ -213,3 +212,63 @@ def test_snapshot_lists_files_and_content(rel_workdir: Path) -> None:
     assert "value = 1" in snap
     assert "def handler():" in snap
     assert "пустой файл: empty.txt" in snap
+
+
+class TestGitPush:
+    """Публикация кода в remote: настройка, push, изоляция ошибок."""
+
+    @staticmethod
+    def _repo(tmp_path):
+        from factory.services.git_service import GitService
+
+        work = tmp_path / "proj"
+        work.mkdir()
+        (work / "index.html").write_text("<h1>hi</h1>", encoding="utf-8")
+        git = GitService(work)
+        git.init()
+        return git
+
+    def test_has_remote_false_initially(self, tmp_path):
+        git = self._repo(tmp_path)
+        assert git.has_remote() is False
+
+    def test_set_remote_is_idempotent(self, tmp_path):
+        git = self._repo(tmp_path)
+        git.set_remote("https://example.com/a.git")
+        assert git.has_remote() is True
+        git.set_remote("https://example.com/b.git")  # set-url, не add
+        assert git.has_remote() is True
+
+    def test_push_to_local_bare_remote(self, tmp_path):
+        """Реальный push в локальный bare-репозиторий (без сети)."""
+        bare = tmp_path / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+
+        git = self._repo(tmp_path)
+        git.set_remote(str(bare))
+        git.push(branch="main")
+
+        sha = git.head_sha()
+        assert sha
+        # Коммит реально доехал до remote
+        out = subprocess.run(
+            ["git", "--git-dir", str(bare), "rev-parse", "main"],
+            capture_output=True, text=True,
+        )
+        assert out.returncode == 0
+        assert out.stdout.strip() == sha
+
+    def test_push_without_remote_raises(self, tmp_path):
+        from factory.services.git_service import GitError
+
+        git = self._repo(tmp_path)
+        with pytest.raises(GitError, match="remote"):
+            git.push()
+
+    def test_push_non_repo_raises(self, tmp_path):
+        from factory.services.git_service import GitError, GitService
+
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        with pytest.raises(GitError, match="git-репозиторий"):
+            GitService(plain).push()

@@ -18,7 +18,10 @@ from . import FactoryModel
 class TaskRunState(FactoryModel):
     """Состояние одной задачи в state.json (спецификация 4.4)."""
 
-    status: str = Field(default="pending", pattern=r"^(pending|assigned|in_progress|done|failed|blocked)$")
+    status: str = Field(
+        default="pending",
+        pattern=r"^(pending|assigned|in_progress|done|failed|blocked)$",
+    )
     test_result: str = Field(default="", pattern=r"^(pass|fail|skip|)$")
     commit: str = ""
     notes: str = ""
@@ -35,7 +38,7 @@ class ProjectState(FactoryModel):
     overall_progress_pct: float = Field(default=0.0, ge=0.0, le=100.0)
 
     @classmethod
-    def from_tasks(cls, project_id: str, task_runs: dict[str, TaskRunState]) -> "ProjectState":
+    def from_tasks(cls, project_id: str, task_runs: dict[str, TaskRunState]) -> ProjectState:
         total = len(task_runs)
         done = sum(1 for r in task_runs.values() if r.status == "done")
         pct = round((done / total) * 100.0, 1) if total else 0.0
@@ -46,7 +49,7 @@ class ProjectState(FactoryModel):
             overall_progress_pct=pct,
         )
 
-    def compute_progress(self) -> "ProjectState":
+    def compute_progress(self) -> ProjectState:
         total = len(self.tasks)
         done = sum(1 for r in self.tasks.values() if r.status == "done")
         self.overall_progress_pct = round((done / total) * 100.0, 1) if total else 0.0
@@ -62,5 +65,5 @@ class ProjectState(FactoryModel):
         return path
 
     @classmethod
-    def load(cls, path: Path) -> "ProjectState":
+    def load(cls, path: Path) -> ProjectState:
         return cls.model_validate(json.loads(path.read_text(encoding="utf-8")))

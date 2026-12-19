@@ -1,188 +1,540 @@
 <!DOCTYPE html>
-<html lang="ru">
+<html lang="ru" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI Project Factory — Dashboard</title>
+<title>AI Project Factory — Control Room</title>
 <style>
   :root {
-    --bg: #0d1117;
-    --bg2: #161b22;
-    --bg3: #21262d;
-    --border: #30363d;
-    --text: #e6edf3;
-    --text-dim: #8b949e;
-    --accent: #58a6ff;
-    --green: #3fb950;
-    --red: #f85149;
-    --yellow: #d29922;
-    --purple: #bc8cff;
-    --radius: 8px;
+    --bg: #0b0f14;
+    --bg2: #11161d;
+    --bg3: #171e27;
+    --bg4: #1f2833;
+    --border: #26303c;
+    --border-soft: #1d2530;
+    --text: #e8eef5;
+    --dim: #93a1b1;
+    --muted: #64748b;
+    --accent: #4f8cff;
+    --accent2: #8b5cf6;
+    --green: #2dd4a7;
+    --red: #ff6b6b;
+    --yellow: #f5b942;
+    --cyan: #22d3ee;
+    --pink: #f472b6;
+    --radius: 14px;
+    --radius-sm: 9px;
+    --shadow: 0 18px 50px rgba(0, 0, 0, .45);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #f4f7fb;
+    --bg2: #ffffff;
+    --bg3: #eef3f9;
+    --bg4: #e3ebf5;
+    --border: #d8e2ee;
+    --border-soft: #e8eff7;
+    --text: #142132;
+    --dim: #506176;
+    --muted: #7b8a9d;
+    --accent: #2563eb;
+    --accent2: #7c3aed;
+    --green: #0f9d76;
+    --red: #d92d20;
+    --yellow: #b7791f;
+    --cyan: #0e7490;
+    --pink: #be185d;
+    --shadow: 0 18px 50px rgba(20, 33, 50, .12);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
   body {
-    background: var(--bg);
+    background:
+      radial-gradient(1100px 600px at 82% -10%, color-mix(in srgb, var(--accent2) 14%, transparent), transparent 60%),
+      radial-gradient(900px 500px at 8% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 55%),
+      var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: var(--sans);
     font-size: 14px;
-    line-height: 1.5;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
   }
-  header {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--bg2);
-    position: sticky; top: 0; z-index: 10;
-  }
-  header h1 { font-size: 18px; font-weight: 700; }
-  header h1 span { color: var(--accent); }
-  .badges { display: flex; gap: 8px; }
-  .badge {
-    background: var(--bg3); border: 1px solid var(--border); border-radius: 20px;
-    padding: 3px 12px; font-size: 12px; color: var(--text-dim);
-  }
-  .badge.green { color: var(--green); border-color: var(--green); }
-  .badge.yellow { color: var(--yellow); border-color: var(--yellow); }
-  .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
-  .card {
-    background: var(--bg2); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 20px; margin-bottom: 20px;
-  }
-  .card h2 { font-size: 16px; margin-bottom: 14px; color: var(--accent); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
-  .thread-card { border-left: 3px solid var(--border); }
-  .thread-card.phase-ideation { border-left-color: var(--accent); }
-  .thread-card.phase-execution { border-left-color: var(--yellow); }
-  .thread-card.phase-reporting { border-left-color: var(--green); }
-  .thread-card h3 { font-size: 15px; margin-bottom: 6px; }
-  .thread-card h3 .id { color: var(--text-dim); font-weight: 400; }
-  .thread-card .phase {
-    display: inline-block; font-size: 12px; padding: 2px 10px; border-radius: 12px;
-    background: var(--bg3); color: var(--accent); margin-bottom: 10px;
-  }
-  .progress { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
-  .bar { flex: 1; height: 8px; background: var(--bg3); border-radius: 4px; overflow: hidden; }
-  .bar > div { height: 100%; background: var(--accent); border-radius: 4px; transition: width .4s; }
-  .bar > div.full { background: var(--green); }
-  .meta { color: var(--text-dim); font-size: 12px; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-  button {
-    background: var(--bg3); border: 1px solid var(--border); color: var(--text);
-    border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px; transition: all .15s;
-  }
-  button:hover { border-color: var(--accent); color: var(--accent); }
-  button.primary { background: var(--accent); color: #0d1117; border-color: var(--accent); font-weight: 600; }
-  button.primary:hover { filter: brightness(1.1); }
-  button.green { background: var(--green); color: #0d1117; border-color: var(--green); }
-  button.red { background: var(--red); color: #fff; border-color: var(--red); }
-  button.small { padding: 3px 10px; font-size: 12px; }
-  input, textarea, select {
-    background: var(--bg); border: 1px solid var(--border); color: var(--text);
-    border-radius: 6px; padding: 8px 12px; font-size: 13px; font-family: inherit;
-  }
-  input:focus, textarea:focus { outline: none; border-color: var(--accent); }
-  .form-row { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
-  .form-row input { flex: 1; min-width: 200px; }
-  table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 13px; }
-  th { color: var(--text-dim); font-weight: 600; }
-  .status { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 12px; }
-  .status.pending { background: rgba(210,153,34,.15); color: var(--yellow); }
-  .status.approved { background: rgba(63,185,80,.15); color: var(--green); }
-  .status.rejected { background: rgba(248,81,73,.15); color: var(--red); }
-  .status.expired { background: rgba(139,148,158,.15); color: var(--text-dim); }
-  .status.done { background: rgba(63,185,80,.15); color: var(--green); }
-  .status.failed, .status.blocked { background: rgba(248,81,73,.15); color: var(--red); }
-  .status.in_progress, .status.assigned { background: rgba(210,153,34,.15); color: var(--yellow); }
-  .status.pending-g { background: rgba(139,148,158,.15); color: var(--text-dim); }
-  .gate {
-    border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; margin-bottom: 12px;
-    background: var(--bg3);
-  }
-  .gate h4 { font-size: 14px; margin-bottom: 4px; }
-  .gate .desc { color: var(--text-dim); font-size: 13px; margin-bottom: 8px; }
-  .gate .ctx { font-size: 12px; color: var(--text-dim); white-space: pre-wrap; background: var(--bg);
-    padding: 8px; border-radius: 6px; margin: 8px 0; max-height: 150px; overflow: auto; }
-  .gate .actions { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
-  .gate .actions input { flex: 1; }
-  .muted { color: var(--text-dim); }
-  .empty { color: var(--text-dim); text-align: center; padding: 30px; }
-  .signal { padding: 8px 0; border-bottom: 1px solid var(--border); }
-  .signal .title { font-weight: 600; }
-  .signal .src { color: var(--purple); font-size: 12px; }
-  .signal .snippet { color: var(--text-dim); font-size: 12px; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .tabs { display: flex; gap: 4px; margin-bottom: 16px; flex-wrap: wrap; }
-  .tabs button { border-radius: 6px 6px 0 0; border-bottom: 2px solid transparent; }
-  .tabs button.active { border-bottom-color: var(--accent); color: var(--accent); }
+  .app { display: flex; min-height: 100vh; }
+
+  /* ---------------- sidebar ---------------- */
+  .sidebar {
+    width: 236px; flex: 0 0 236px; padding: 18px 14px;
+    background: color-mix(in srgb, var(--bg2) 88%, transparent);
+    border-right: 1px solid var(--border-soft);
+    display: flex; flex-direction: column; gap: 18px;
+    position: sticky; top: 0; height: 100vh; backdrop-filter: blur(12px);
+  }
+  .brand { display: flex; align-items: center; gap: 11px; padding: 4px 6px 10px; }
+  .brand .mark {
+    width: 38px; height: 38px; border-radius: 12px; flex: 0 0 38px;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 16px;
+    box-shadow: 0 8px 20px color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  .brand h1 { font-size: 15px; line-height: 1.2; letter-spacing: .2px; }
+  .brand small { display: block; color: var(--muted); font-size: 11px; font-weight: 500; margin-top: 2px; }
+  .nav { display: flex; flex-direction: column; gap: 4px; }
+  .nav button {
+    all: unset; cursor: pointer; display: flex; align-items: center; gap: 10px;
+    padding: 10px 12px; border-radius: 10px; color: var(--dim); font-size: 13.5px;
+    border: 1px solid transparent; transition: all .15s;
+  }
+  .nav button:hover { background: var(--bg3); color: var(--text); }
+  .nav button.active {
+    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 16%, transparent), transparent);
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    color: var(--text); font-weight: 600;
+  }
+  .nav .ico { width: 20px; text-align: center; font-size: 15px; opacity: .95; }
+  .nav .count {
+    margin-left: auto; background: var(--bg4); color: var(--dim);
+    border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600;
+  }
+  .nav button.active .count { background: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--text); }
+  .side-foot { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
+  .side-foot .hint { font-size: 11px; color: var(--muted); line-height: 1.45; padding: 0 6px; }
+  .side-foot .row { display: flex; gap: 8px; }
+
+  /* ---------------- main ---------------- */
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    display: flex; align-items: center; gap: 14px; padding: 14px 24px;
+    background: color-mix(in srgb, var(--bg) 72%, transparent);
+    border-bottom: 1px solid var(--border-soft); backdrop-filter: blur(14px);
+  }
+  .topbar h2 { font-size: 17px; font-weight: 700; letter-spacing: .2px; }
+  .topbar .sub { color: var(--muted); font-size: 12px; margin-top: 1px; }
+  .topbar .spacer { flex: 1; }
+  .search {
+    display: flex; align-items: center; gap: 8px; min-width: 240px;
+    background: var(--bg2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 7px 11px; color: var(--muted);
+  }
+  .search input { all: unset; flex: 1; color: var(--text); font-size: 13px; }
+  .search input::placeholder { color: var(--muted); }
+  .content { padding: 22px 24px 40px; max-width: 1320px; width: 100%; margin: 0 auto; }
+  .view { display: none; animation: fade .22s ease; }
+  .view.active { display: block; }
+  @keyframes fade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+  /* ---------------- generic ---------------- */
+  .card {
+    background: color-mix(in srgb, var(--bg2) 92%, transparent);
+    border: 1px solid var(--border-soft); border-radius: var(--radius);
+    padding: 20px; box-shadow: 0 1px 0 rgba(255,255,255,.02) inset;
+  }
+  .card h3 { font-size: 14px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
+  .card h3 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+  .grid { display: grid; gap: 16px; }
+  .grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+  .muted { color: var(--muted); }
+  .dim { color: var(--dim); }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .divider { height: 1px; background: var(--border-soft); margin: 14px 0; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; border-radius: 999px;
+    padding: 2px 10px; font-size: 11.5px; font-weight: 600; border: 1px solid var(--border);
+    color: var(--dim); background: var(--bg3);
+  }
+  .pill.green { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); background: color-mix(in srgb, var(--green) 10%, transparent); }
+  .pill.red { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); background: color-mix(in srgb, var(--red) 10%, transparent); }
+  .pill.yellow { color: var(--yellow); border-color: color-mix(in srgb, var(--yellow) 45%, transparent); background: color-mix(in srgb, var(--yellow) 10%, transparent); }
+  .pill.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .pill.purple { color: var(--accent2); border-color: color-mix(in srgb, var(--accent2) 45%, transparent); background: color-mix(in srgb, var(--accent2) 10%, transparent); }
+  .pill.cyan { color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 45%, transparent); background: color-mix(in srgb, var(--cyan) 10%, transparent); }
+
+  button {
+    font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
+    border-radius: 9px; padding: 8px 14px; border: 1px solid var(--border);
+    background: var(--bg3); color: var(--text); transition: all .15s;
+  }
+  button:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); transform: translateY(-1px); }
+  button:active { transform: none; }
+  button:disabled { opacity: .55; cursor: not-allowed; transform: none; }
+  button.primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); border-color: transparent; color: #fff; box-shadow: 0 8px 20px color-mix(in srgb, var(--accent) 30%, transparent); }
+  button.ghost { background: transparent; }
+  button.green { background: color-mix(in srgb, var(--green) 16%, transparent); color: var(--green); border-color: color-mix(in srgb, var(--green) 40%, transparent); }
+  button.red { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
+  button.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+  input, textarea, select {
+    font-family: inherit; font-size: 13px; color: var(--text);
+    background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
+    padding: 9px 12px; width: 100%; transition: border-color .15s;
+  }
+  input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent); }
+  textarea { resize: vertical; min-height: 74px; }
+  label.field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--dim); }
+  .form-grid { display: grid; grid-template-columns: 220px 1fr auto; gap: 12px; align-items: end; }
+
+  /* ---------------- kpi ---------------- */
+  .kpi { display: flex; flex-direction: column; gap: 6px; position: relative; overflow: hidden; }
+  .kpi::after {
+    content: ""; position: absolute; right: -30px; top: -30px; width: 110px; height: 110px;
+    border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%);
+  }
+  .kpi .label { font-size: 12px; color: var(--muted); }
+  .kpi .value { font-size: 28px; font-weight: 800; letter-spacing: -.5px; line-height: 1.15; }
+  .kpi .foot { font-size: 12px; color: var(--dim); }
+
+  /* ---------------- threads ---------------- */
+  .threads { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 16px; }
+  .thread {
+    background: color-mix(in srgb, var(--bg2) 94%, transparent);
+    border: 1px solid var(--border-soft); border-radius: var(--radius);
+    padding: 18px; display: flex; flex-direction: column; gap: 12px;
+    transition: transform .18s, border-color .18s, box-shadow .18s;
+    position: relative; overflow: hidden;
+  }
+  .thread::before {
+    content: ""; position: absolute; inset: 0 auto 0 0; width: 3px;
+    background: var(--border); transition: background .18s;
+  }
+  .thread:hover { transform: translateY(-2px); border-color: color-mix(in srgb, var(--accent) 32%, var(--border)); box-shadow: var(--shadow); }
+  .thread.phase-done::before, .thread.phase-monitoring::before { background: var(--green); }
+  .thread.phase-feedback::before, .thread.phase-verification::before { background: var(--accent2); }
+  .thread.phase-execution::before, .thread.phase-qa::before { background: var(--yellow); }
+  .thread.phase-ideation::before, .thread.phase-design::before, .thread.phase-planning::before { background: var(--accent); }
+  .thread .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .thread .head h4 { font-size: 15px; font-weight: 700; word-break: break-word; }
+  .thread .head .id { color: var(--muted); font-size: 11px; font-family: var(--mono); }
+  .thread .brief { color: var(--dim); font-size: 12.5px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .progress { display: flex; align-items: center; gap: 10px; }
+  .bar { flex: 1; height: 7px; background: var(--bg4); border-radius: 999px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .5s; }
+  .bar > i.full { background: linear-gradient(90deg, var(--green), var(--cyan)); }
+  .thread .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; }
+  .empty { text-align: center; padding: 44px 20px; color: var(--muted); border: 1px dashed var(--border); border-radius: var(--radius); }
+
+  /* ---------------- gates / signals ---------------- */
+  .gate { border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 16px; background: var(--bg3); display: flex; flex-direction: column; gap: 9px; }
+  .gate.pending { border-left: 3px solid var(--yellow); }
+  .gate.approved { border-left: 3px solid var(--green); }
+  .gate.rejected, .gate.expired { border-left: 3px solid var(--red); }
+  .gate .title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .gate .title h4 { font-size: 13.5px; }
+  .gate .desc { color: var(--dim); font-size: 12.5px; }
+  .ctx {
+    font-family: var(--mono); font-size: 11.5px; color: var(--dim); white-space: pre-wrap;
+    background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px;
+    padding: 10px; max-height: 190px; overflow: auto;
+  }
+  .signal { border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 14px; background: var(--bg3); }
+  .signal .t { font-weight: 600; margin-bottom: 3px; }
+  .signal .s { color: var(--muted); font-size: 12px; }
+
+  /* ---------------- drawer ---------------- */
+  .drawer-wrap { position: fixed; inset: 0; z-index: 60; display: none; }
+  .drawer-wrap.open { display: block; }
+  .drawer-bg { position: absolute; inset: 0; background: rgba(3, 6, 10, .62); backdrop-filter: blur(3px); animation: fade .18s; }
+  .drawer {
+    position: absolute; top: 0; right: 0; height: 100%; width: min(980px, 96vw);
+    background: var(--bg); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; box-shadow: var(--shadow);
+    animation: slide .24s ease;
+  }
+  @keyframes slide { from { transform: translateX(28px); opacity: .4; } to { transform: none; opacity: 1; } }
+  .drawer-head { padding: 18px 22px; border-bottom: 1px solid var(--border-soft); display: flex; align-items: flex-start; gap: 14px; }
+  .drawer-head h3 { font-size: 18px; font-weight: 800; }
+  .drawer-head .sub { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .drawer-tabs { display: flex; gap: 4px; padding: 10px 18px; border-bottom: 1px solid var(--border-soft); overflow-x: auto; }
+  .drawer-tabs button { border: none; background: transparent; color: var(--muted); padding: 7px 12px; border-radius: 8px; font-size: 12.5px; white-space: nowrap; }
+  .drawer-tabs button.active { background: var(--bg3); color: var(--text); }
+  .drawer-body { padding: 20px 22px 40px; overflow-y: auto; flex: 1; }
+  .drawer-pane { display: none; }
+  .drawer-pane.active { display: block; }
+  .drawer-close { margin-left: auto; }
+  .kv { display: grid; grid-template-columns: 170px 1fr; gap: 6px 14px; font-size: 12.5px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { color: var(--text); word-break: break-word; }
+  .erc-columns { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .erc {
+    background: var(--bg3); border: 1px solid var(--border-soft); border-radius: 10px; padding: 12px;
+  }
+  .erc .h { font-size: 12px; font-weight: 800; letter-spacing: .4px; text-transform: uppercase; margin-bottom: 7px; }
+  .erc.eliminate .h { color: var(--red); }
+  .erc.reduce .h { color: var(--yellow); }
+  .erc.raise .h { color: var(--green); }
+  .erc.create .h { color: var(--cyan); }
+  .erc ul { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+  .erc li { font-size: 12px; color: var(--dim); padding-left: 11px; position: relative; }
+  .erc li::before { content: ""; position: absolute; left: 0; top: 7px; width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .6; }
+
+  /* ---------------- tables ---------------- */
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 11.5px; text-transform: uppercase; letter-spacing: .4px; }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
+  tr:hover td { background: color-mix(in srgb, var(--bg3) 55%, transparent); }
+  .st { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .st.done, .st.passed, .st.approved { color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
+  .st.failed, .st.rejected { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+  .st.pending, .st.assigned, .st.in_progress { color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, transparent); }
+  .st.blocked, .st.expired { color: var(--muted); background: var(--bg3); }
+
+  /* ---------------- toast / misc ---------------- */
   .toast {
-    position: fixed; bottom: 20px; right: 20px; background: var(--bg3); border: 1px solid var(--border);
-    border-left: 3px solid var(--green); border-radius: 8px; padding: 12px 18px; z-index: 100;
-    max-width: 400px; font-size: 13px; display: none;
+    position: fixed; right: 22px; bottom: 22px; z-index: 100; display: none;
+    background: var(--bg4); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    color: var(--text); padding: 12px 16px; border-radius: 10px; font-size: 13px;
+    box-shadow: var(--shadow); max-width: 420px;
   }
   .toast.error { border-left-color: var(--red); }
-  .file-row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--border);
-    font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; }
-  .file-row .size { color: var(--text-dim); }
-  .mono { font-family: ui-monospace, SFMono-Regular, monospace; }
-  pre { background: var(--bg); padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px;
-    max-height: 300px; white-space: pre-wrap; word-break: break-word; }
-  .hide { display: none; }
+  .toast.ok { border-left-color: var(--green); }
+  .spinner {
+    width: 15px; height: 15px; border-radius: 50%; display: inline-block;
+    border: 2px solid color-mix(in srgb, var(--text) 25%, transparent);
+    border-top-color: var(--accent); animation: spin .7s linear infinite; vertical-align: -2px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 12px; color: var(--dim); }
+  .switch input { display: none; }
+  .switch .track { width: 34px; height: 19px; border-radius: 999px; background: var(--bg4); border: 1px solid var(--border); position: relative; transition: background .15s; }
+  .switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--dim); transition: all .15s; }
+  .switch input:checked + .track { background: color-mix(in srgb, var(--accent) 45%, transparent); border-color: var(--accent); }
+  .switch input:checked + .track::after { left: 17px; background: #fff; }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; }
+  .filters button { border-radius: 999px; padding: 4px 12px; font-size: 12px; background: var(--bg3); }
+  .filters button.active { background: color-mix(in srgb, var(--accent) 20%, transparent); border-color: var(--accent); color: var(--text); }
+  .banner {
+    display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: 10px;
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent); font-size: 12.5px; color: var(--dim);
+  }
+  .banner b { color: var(--text); }
+
+  @media (max-width: 1080px) {
+    .grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid.cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 860px) {
+    .app { display: block; }
+    .sidebar { width: auto; height: auto; position: static; flex-direction: row; align-items: center; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border-soft); padding: 10px 14px; }
+    .brand { padding: 0 10px 0 0; }
+    .brand h1 { font-size: 13px; }
+    .brand small { display: none; }
+    .nav { flex-direction: row; gap: 2px; }
+    .nav button { padding: 8px 10px; white-space: nowrap; }
+    .nav .count { display: none; }
+    .side-foot { margin: 0; flex-direction: row; }
+    .side-foot .hint { display: none; }
+    .topbar { padding: 10px 14px; flex-wrap: wrap; }
+    .content { padding: 16px 14px 32px; }
+    .grid.cols-2, .grid.cols-3, .grid.cols-4 { grid-template-columns: 1fr; }
+    .form-grid { grid-template-columns: 1fr; }
+    .erc-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .drawer { width: 100%; }
+    .kv { grid-template-columns: 130px 1fr; }
+  }
 </style>
 </head>
 <body>
-
-<header>
-  <h1>⚙️ AI Project <span>Factory</span></h1>
-  <div class="badges">
-    <span class="badge" id="b-env">env</span>
-    <span class="badge" id="b-backend">backend</span>
-    <span class="badge" id="b-gates">auto-gates</span>
-  </div>
-</header>
-
-<div class="container">
-
-  <div class="card">
-    <h2>🚀 Запустить поток</h2>
-    <div class="form-row">
-      <input id="run-thread" placeholder="ID потока (напр. my-product)" value="my-product">
-      <input id="run-brief" placeholder="Бриф для Idea Scout (опционально)">
-      <button class="primary" onclick="runThread()">Запустить</button>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="mark">AF</div>
+      <h1>AI Project Factory<small>Control Room</small></h1>
     </div>
-    <div class="muted" id="run-result"></div>
-  </div>
-
-  <div class="tabs">
-    <button class="active" data-tab="threads" onclick="switchTab('threads')">Потоки</button>
-    <button data-tab="gates" onclick="switchTab('gates')">Гейты</button>
-    <button data-tab="signals" onclick="switchTab('signals')">Сигналы</button>
-    <button data-tab="config" onclick="switchTab('config')">Конфигурация</button>
-  </div>
-
-  <div id="tab-threads">
-    <div id="threads-list" class="grid"></div>
-  </div>
-
-  <div id="tab-gates" class="hide">
-    <div id="gates-list"></div>
-  </div>
-
-  <div id="tab-signals" class="hide">
-    <div class="card">
-      <div class="row" style="margin-top:0">
-        <button onclick="loadSignals()">Обновить сигналы</button>
-        <span class="muted" id="signals-total"></span>
+    <nav class="nav" id="nav">
+      <button data-view="overview" class="active"><span class="ico">◉</span>Обзор<span class="count" id="nav-threads">0</span></button>
+      <button data-view="gates"><span class="ico">◆</span>Гейты<span class="count" id="nav-gates">0</span></button>
+      <button data-view="outreach"><span class="ico">✉</span>Проспектинг<span class="count" id="nav-leads">0</span></button>
+      <button data-view="signals"><span class="ico">✦</span>Сигналы</button>
+      <button data-view="metrics"><span class="ico">▦</span>Метрики</button>
+      <button data-view="settings"><span class="ico">⚙</span>Настройки</button>
+    </nav>
+    <div class="side-foot">
+      <div class="hint">Human-in-the-loop: публикация, деньги и изменения продукта требуют решения владельца.</div>
+      <div class="row">
+        <button class="small ghost" data-action="toggle-theme" title="Тема">◐ Тема</button>
+        <button class="small ghost" data-action="refresh-all" title="Обновить">↻ Refresh</button>
       </div>
-      <div id="signals-list" style="margin-top:14px"></div>
     </div>
-  </div>
+  </aside>
 
-  <div id="tab-config" class="hide">
-    <div class="card">
-      <div id="config-body" class="muted"></div>
+  <main class="main">
+    <div class="topbar">
+      <div>
+        <h2 id="view-title">Обзор</h2>
+        <div class="sub" id="view-sub">Потоки, прогресс и решения владельца</div>
+      </div>
+      <div class="spacer"></div>
+      <div class="search">
+        <span>⌕</span>
+        <input id="search" placeholder="Поиск потоков, идей, гейтов..." autocomplete="off">
+      </div>
+      <label class="switch" title="Автообновление раз в 10 секунд">
+        <input type="checkbox" id="auto-refresh">
+        <span class="track"></span>
+        <span>Авто</span>
+      </label>
+      <span class="pill" id="pill-env">—</span>
     </div>
-  </div>
 
+    <div class="content">
+      <section class="view active" id="view-overview">
+        <div class="grid cols-4" style="margin-bottom:16px">
+          <div class="card kpi"><div class="label">Потоки</div><div class="value" id="kpi-threads">—</div><div class="foot" id="kpi-threads-foot">в работе и завершённые</div></div>
+          <div class="card kpi"><div class="label">Гейты ждут решения</div><div class="value" id="kpi-gates">—</div><div class="foot">human-in-the-loop</div></div>
+          <div class="card kpi"><div class="label">Средний прогресс</div><div class="value" id="kpi-progress">—</div><div class="foot">по всем потокам</div></div>
+          <div class="card kpi"><div class="label">Провайдеры LLM</div><div class="value" id="kpi-providers">—</div><div class="foot" id="kpi-backend">backend</div></div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Запустить поток</h3>
+          <div class="form-grid">
+            <label class="field">ID потока
+              <input id="run-thread" placeholder="my-product">
+            </label>
+            <label class="field">Бриф (что строим)
+              <input id="run-brief" placeholder="Мини-SaaS для онлайн-записи и напоминаний">
+            </label>
+            <div class="row">
+              <label class="switch" title="Запуск через /api/threads/run-async">
+                <input type="checkbox" id="run-async">
+                <span class="track"></span>
+                <span>Async</span>
+              </label>
+              <button class="primary" data-action="run-thread">Запустить</button>
+            </div>
+          </div>
+          <div class="banner" style="margin-top:12px" id="run-hint">
+            <span>ⓘ</span><span>Поток остановится на гейтах: идея, деньги, публикация и изменения продукта. Решения — на вкладке «Гейты».</span>
+          </div>
+        </div>
+
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <h3 style="font-size:14px">Потоки</h3>
+          <div class="filters" id="thread-filters">
+            <button data-filter="all" class="active">Все</button>
+            <button data-filter="active">В работе</button>
+            <button data-filter="done">Завершённые</button>
+            <button data-filter="blocked">Ждут гейт</button>
+          </div>
+        </div>
+        <div class="threads" id="threads-list">
+          <div class="empty">Загрузка...</div>
+        </div>
+      </section>
+
+      <section class="view" id="view-gates">
+        <div class="row" style="justify-content:space-between;margin-bottom:14px">
+          <div class="filters" id="gate-filters">
+            <button data-gate-filter="pending" class="active">Pending</button>
+            <button data-gate-filter="approved">Approved</button>
+            <button data-gate-filter="rejected">Rejected</button>
+            <button data-gate-filter="all">Все</button>
+          </div>
+          <button class="small" data-action="refresh-gates">↻ Обновить</button>
+        </div>
+        <div class="grid cols-2" id="gates-list"><div class="empty">Загрузка...</div></div>
+      </section>
+
+      <section class="view" id="view-outreach">
+        <div class="card" style="margin-bottom:14px">
+          <h3><span class="dot"></span>Проспектинг: карты → лиды → письма</h3>
+          <div class="row" style="gap:10px;flex-wrap:wrap">
+            <label class="field" style="min-width:240px">Поток (проект)
+              <input id="outreach-project" list="outreach-projects" placeholder="my-product">
+              <datalist id="outreach-projects"></datalist>
+            </label>
+            <button class="primary small" data-action="load-outreach">Показать</button>
+            <button class="small ghost" data-action="refresh-outreach">↻ Обновить</button>
+          </div>
+          <div class="banner" style="margin-top:12px"><span>ⓘ</span><span>Письма предприятиям уходят только после approve на гейте PUBLIC_COMMUNICATION — по одному разрешению на адресата.</span></div>
+        </div>
+        <div id="outreach-body"><div class="empty">Выберите поток и нажмите «Показать».</div></div>
+      </section>
+
+      <section class="view" id="view-signals">
+        <div class="row" style="justify-content:space-between;margin-bottom:12px">
+          <div class="dim" id="signals-total">—</div>
+          <button class="small" data-action="refresh-signals">↻ Обновить</button>
+        </div>
+        <div class="grid cols-3" id="signals-list"><div class="empty">Загрузка...</div></div>
+      </section>
+
+      <section class="view" id="view-metrics">
+        <div class="grid cols-2" style="margin-bottom:16px">
+          <div class="card"><h3><span class="dot"></span>Состояние сервиса</h3><dl class="kv" id="health-kv"></dl></div>
+          <div class="card"><h3><span class="dot"></span>Конфигурация</h3><dl class="kv" id="config-kv"></dl></div>
+        </div>
+        <div class="card">
+          <h3><span class="dot"></span>Латентность API</h3>
+          <div id="metrics-summary" class="row" style="margin-bottom:12px"></div>
+          <div style="overflow:auto"><table id="metrics-table"><thead><tr><th>Endpoint</th><th>Count</th><th>Avg, ms</th><th>p95, ms</th><th>Max, ms</th></tr></thead><tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-settings">
+        <div class="grid cols-2">
+          <div class="card">
+            <h3><span class="dot"></span>Доступ к API</h3>
+            <div class="stack">
+              <label class="field">Tenant ID (X-Tenant-Id)
+                <input id="set-tenant" placeholder="acme">
+              </label>
+              <label class="field">API-ключ (Authorization: Bearer)
+                <input id="set-key" type="password" placeholder="tenant key">
+              </label>
+              <label class="field">Admin token (для reload)
+                <input id="set-admin" type="password" placeholder="FACTORY_ADMIN_TOKEN">
+              </label>
+              <div class="row">
+                <button class="primary" data-action="save-access">Сохранить</button>
+                <button data-action="reload-settings">↻ Reload settings</button>
+              </div>
+              <div class="muted" style="font-size:12px">Значения хранятся только в localStorage этого браузера.</div>
+            </div>
+          </div>
+          <div class="card">
+            <h3><span class="dot"></span>О интерфейсе</h3>
+            <dl class="kv">
+              <dt>Режим</dt><dd>SPA без сборки, один файл</dd>
+              <dt>Гейты</dt><dd>idea, spend, public_comm, product_change, hosting, kill/continue</dd>
+              <dt>Асинхронный запуск</dt><dd>202 + job_id, polling и SSE</dd>
+              <dt>Документация</dt><dd><a href="/docs" target="_blank" rel="noopener">Swagger /docs</a> · <a href="/openapi.json" target="_blank" rel="noopener">OpenAPI</a></dd>
+            </dl>
+            <div class="divider"></div>
+            <div class="banner"><span>ⓘ</span><span>Публикация и траты не выполняются без approve на гейте — даже из этого интерфейса.</span></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div class="drawer-wrap" id="drawer">
+  <div class="drawer-bg" data-action="close-drawer"></div>
+  <aside class="drawer" role="dialog" aria-modal="true">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawer-title">Поток</h3>
+        <div class="sub" id="drawer-sub"></div>
+      </div>
+      <button class="small drawer-close" data-action="close-drawer">Закрыть</button>
+    </div>
+    <div class="drawer-tabs" id="drawer-tabs">
+      <button data-ptab="overview" class="active">Обзор</button>
+      <button data-ptab="market">Рынок и ERRC</button>
+      <button data-ptab="tasks">Задачи</button>
+      <button data-ptab="gates">Гейты</button>
+      <button data-ptab="artifacts">Артефакты</button>
+      <button data-ptab="audit">Аудит</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -190,33 +542,7 @@
 <script>
 "use strict";
 
-// ------------------------------------------------------------------ helpers
-
-let CONFIG = null;
-
-async function api(path, opts) {
-  const res = await fetch(path, opts);
-  const ct = res.headers.get("content-type") || "";
-  let body;
-  try { body = await res.json(); }
-  catch (e) { body = { detail: res.statusText }; }
-  if (!res.ok) {
-    throw new Error((body && body.detail) || ("HTTP " + res.status));
-  }
-  return body;
-}
-
-function toast(msg, isError) {
-  const el = document.getElementById("toast");
-  el.textContent = msg;
-  el.className = "toast" + (isError ? " error" : "");
-  el.style.display = "block";
-  clearTimeout(el._t);
-  el._t = setTimeout(() => { el.style.display = "none"; }, 3500);
-}
-
-const AMP = String.fromCharCode(38);  // "&" без литеральной сущности в исходнике
-
+const AMP = String.fromCharCode(38);
 function esc(s) {
   return String(s == null ? "" : s)
     .replace(/&/g, AMP + "amp;")
@@ -225,297 +551,927 @@ function esc(s) {
     .replace(/"/g, AMP + "quot;")
     .replace(/'/g, AMP + "#39;");
 }
-
+function fmt(n, d) {
+  if (n == null || Number.isNaN(Number(n))) return "—";
+  return Number(n).toLocaleString("ru-RU", { maximumFractionDigits: d == null ? 1 : d });
+}
 function fmtSize(n) {
   if (n == null) return "";
   if (n < 1024) return n + " B";
   if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
   return (n / 1048576).toFixed(1) + " MB";
 }
-
-// ------------------------------------------------------------------ tabs
-
-function switchTab(name) {
-  document.querySelectorAll(".tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
-  document.querySelectorAll("[id^=tab-]").forEach(t => t.classList.add("hide"));
-  document.getElementById("tab-" + name).classList.remove("hide");
-  if (name === "gates") loadGates();
-  if (name === "signals") loadSignals();
-  if (name === "config") loadConfig();
+function when(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 19);
+  return d.toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" });
+}
+function phasePill(p) {
+  const v = String(p || "?");
+  const cls = v === "done" || v === "monitoring" ? "green"
+    : v === "killed" ? "red"
+    : v === "feedback" || v === "verification" ? "purple"
+    : v === "execution" || v === "qa" ? "yellow" : "accent";
+  return '<span class="pill ' + cls + '">' + esc(v) + '</span>';
+}
+function statusPill(s) {
+  return '<span class="st ' + esc(s || "") + '">' + esc(s || "—") + '</span>';
 }
 
-// ------------------------------------------------------------------ threads
+const S = {
+  threads: [], gates: [], config: null, health: null, metrics: null,
+  thread: null, ptab: "overview", view: "overview",
+  outreach: null, outreachProject: "",
+  threadFilter: "all", gateFilter: "pending", q: "",
+  access: JSON.parse(localStorage.getItem("factory.access") || "{}"),
+  autoTimer: null,
+};
 
-function phaseClass(p) {
-  return "phase-" + String(p || "").toLowerCase();
+function toast(msg, kind) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = "toast" + (kind ? " " + kind : "");
+  el.style.display = "block";
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = "none"; }, 4200);
 }
 
-function renderThreads(threads) {
-  const el = document.getElementById("threads-list");
-  if (!threads || threads.length === 0) {
-    el.innerHTML = '<div class="empty">Потоков пока нет. Запустите первый поток в форме выше.</div>';
-    return;
+async function api(path, opts) {
+  const o = Object.assign({}, opts || {});
+  o.headers = Object.assign({}, o.headers || {});
+  if (S.access.tenant) o.headers["X-Tenant-Id"] = S.access.tenant;
+  if (S.access.key) o.headers["Authorization"] = "Bearer " + S.access.key;
+  const res = await fetch(path, o);
+  let body = null;
+  try { body = await res.json(); } catch (e) { body = null; }
+  if (!res.ok) {
+    const detail = body && body.detail ? body.detail : ("HTTP " + res.status);
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
   }
-  el.innerHTML = threads.map(t => {
-    const pct = Math.round(t.overall_progress_pct || 0);
-    const barCls = pct >= 100 ? "full" : "";
-    const ideaGate = t.idea_gate_id
-      ? `<div class="meta">⏳ Гейт идеи: <span class="mono">${esc(t.idea_gate_id)}</span></div>` : "";
-    return `
-      <div class="card thread-card ${phaseClass(t.phase)}">
-        <h3><span class="id">${esc(t.thread_id)}</span>${esc(t.project_id !== t.thread_id ? " — " + esc(t.project_id) : "")}</h3>
-        <span class="phase">${esc(t.phase || "?")}</span>
-        <div class="progress">
-          <span class="muted">${t.tasks_done}/${t.tasks_total}</span>
-          <div class="bar"><div class="${barCls}" style="width:${pct}%"></div></div>
-          <span class="muted">${pct}%</span>
-        </div>
-        ${ideaGate}
-        ${t.plan_escalated ? `<div class="meta" style="color:var(--yellow)">⚠️ ${esc(t.plan_escalated)}</div>` : ""}
-        ${(t.errors || []).length ? `<div class="meta" style="color:var(--red)">⛔ ${esc((t.errors || []).slice(-1)[0])}</div>` : ""}
-        <div class="row">
-          <button class="small" onclick="openThread('${esc(t.thread_id)}')">Детали</button>
-          <button class="small" onclick="resumeThread('${esc(t.thread_id)}')">Resume</button>
-          <button class="small" onclick="deployProject('${esc(t.project_id || t.thread_id)}')">Деплой</button>
-        </div>
-      </div>`;
-  }).join("");
+  return body;
+}
+
+/* ------------------------------------------------------------------ navigation */
+
+const VIEWS = {
+  overview: ["Обзор", "Потоки, прогресс и решения владельца"],
+  gates: ["Гейты", "Human-in-the-loop: approve / reject"],
+  outreach: ["Проспектинг", "Лиды из карт, письма и журнал отправок"],
+  signals: ["Сигналы", "Тренды из Hacker News, GitHub, Product Hunt"],
+  metrics: ["Метрики", "Состояние сервиса и латентность API"],
+  settings: ["Настройки", "Доступ, тема и документация"],
+};
+
+function setView(name) {
+  S.view = name;
+  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("active", b.dataset.view === name));
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
+  const meta = VIEWS[name] || VIEWS.overview;
+  document.getElementById("view-title").textContent = meta[0];
+  document.getElementById("view-sub").textContent = meta[1];
+  if (name === "gates") loadGates();
+  if (name === "outreach") loadOutreach();
+  if (name === "signals") loadSignals();
+  if (name === "metrics") loadMetrics();
+  if (name === "settings") fillAccess();
+}
+
+/* ------------------------------------------------------------------ data */
+
+async function loadHealth() {
+  try {
+    S.health = await api("/api/health");
+    const p = document.getElementById("pill-env");
+    p.textContent = "env: " + S.health.env + " · " + S.health.llm_backend;
+    p.className = "pill " + (S.health.llm_backend === "real" ? "green" : "accent");
+  } catch (e) { /* тихо: health может быть закрыт ключом */ }
+}
+
+async function loadConfig() {
+  try {
+    S.config = await api("/api/config");
+    renderConfig();
+  } catch (e) { /* не критично */ }
+}
+
+function renderConfig() {
+  const c = S.config;
+  if (!c) return;
+  document.getElementById("kpi-providers").textContent = (c.providers_enabled || []).length || "0";
+  document.getElementById("kpi-backend").textContent = c.llm_backend + " backend";
+  const kv = document.getElementById("config-kv");
+  kv.innerHTML = Object.entries({
+    "env": c.env,
+    "LLM backend": c.llm_backend,
+    "Авто-одобрение гейтов": c.auto_approve_gates ? "включено (только dev)" : "выключено",
+    "Дневной лимит LLM, USD": c.daily_llm_spend_limit_usd,
+    "Провайдеры": (c.providers_enabled || []).join(", ") || "—",
+    "Netlify": c.has_netlify_token ? "токен есть" : "dry-run",
+    "Vercel": c.has_vercel_token ? "токен есть" : "dry-run",
+    "Notion": c.notion_configured ? "подключён" : "—",
+    "Telegram": c.telegram_configured ? "подключён" : "dry-run",
+  }).map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("");
 }
 
 async function loadThreads() {
   try {
     const data = await api("/api/threads");
-    renderThreads(data.threads);
+    S.threads = data.threads || [];
+    renderThreads();
+    outreachProjects();
+    document.getElementById("nav-threads").textContent = String(S.threads.length);
+    document.getElementById("kpi-threads").textContent = String(S.threads.length);
+    const avg = S.threads.length
+      ? Math.round(S.threads.reduce((a, t) => a + (t.overall_progress_pct || 0), 0) / S.threads.length)
+      : 0;
+    document.getElementById("kpi-progress").textContent = avg + "%";
+    document.getElementById("kpi-threads-foot").textContent =
+      S.threads.filter(t => (t.phase || "") !== "done").length + " в работе";
   } catch (e) {
-    toast("Не удалось загрузить потоки: " + e.message, true);
+    document.getElementById("threads-list").innerHTML =
+      '<div class="empty">Не удалось загрузить потоки: ' + esc(e.message) + '</div>';
   }
 }
 
-async function runThread() {
-  const threadId = document.getElementById("run-thread").value.trim() || "my-product";
-  const brief = document.getElementById("run-brief").value.trim();
-  const btn = document.querySelector(".primary");
-  btn.disabled = true; btn.textContent = "Запуск...";
-  try {
-    const res = await api("/api/threads/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ thread_id: threadId, brief }),
-    });
-    document.getElementById("run-result").textContent = res.message +
-      (res.idea_gate_id ? " — создан гейт " + res.idea_gate_id : "");
-    toast(res.message);
-    await loadThreads();
-    await loadGates();
-  } catch (e) {
-    toast("Ошибка запуска: " + e.message, true);
-  } finally {
-    btn.disabled = false; btn.textContent = "Запустить";
-  }
+function matchesQuery(t) {
+  if (!S.q) return true;
+  const q = S.q.toLowerCase();
+  return [t.thread_id, t.project_id, t.phase, t.brief]
+    .some(v => String(v || "").toLowerCase().includes(q));
 }
 
-async function resumeThread(threadId) {
-  try {
-    const res = await api("/api/threads/resume", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ thread_id: threadId }),
-    });
-    toast("Поток " + threadId + ": " + res.message);
-    await loadThreads(); await loadGates();
-  } catch (e) {
-    toast("Ошибка resume: " + e.message, true);
-  }
+function threadFiltered(list) {
+  return list.filter(t => {
+    if (!matchesQuery(t)) return false;
+    const p = t.phase || "";
+    if (S.threadFilter === "active") return p !== "done" && p !== "killed";
+    if (S.threadFilter === "done") return p === "done" || p === "killed";
+    if (S.threadFilter === "blocked") return p === "feedback" || p === "spend_approval" || p === "verification";
+    return true;
+  });
 }
 
-// ------------------------------------------------------------------ thread detail
-
-async function openThread(threadId) {
-  try {
-    const t = await api("/api/threads/" + encodeURIComponent(threadId));
-    const modal = document.createElement("div");
-    modal.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:50;padding:20px";
-    modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
-
-    const tasksRows = Object.entries(t.tasks || {})
-      .map(([tid, r]) => `<tr><td class="mono">${esc(tid)}</td><td><span class="status ${esc((r||{}).status)}">${esc((r||{}).status)}</span></td><td class="muted">${esc((r||{}).test_result || "")}</td><td class="muted">${esc((r||{}).notes || "").slice(0,60)}</td></tr>`)
-      .join("");
-
-    const files = (t.files || []).map(f => `<div class="file-row"><span>${esc(f.path)}</span><span class="size">${fmtSize(f.size)}</span></div>`).join("");
-
-    const gates = (t.gates || []).map(g => gateCard(g)).join("") || '<div class="muted">Нет гейтов.</div>';
-
-    modal.innerHTML = `
-      <div style="background:var(--bg2);border:1px solid var(--border);border-radius:12px;max-width:900px;width:100%;max-height:90vh;overflow:auto;padding:24px">
-        <h2 style="margin-bottom:8px">Поток <span class="mono">${esc(t.thread_id)}</span></h2>
-        <div class="meta" style="margin-bottom:16px">Фаза: <b>${esc(t.phase)}</b> · Прогресс: ${t.tasks_done}/${t.tasks_total} (${t.overall_progress_pct}%)</div>
-
-        <h3 style="margin:16px 0 8px;color:var(--accent)">Задачи</h3>
-        <table><tr><th>ID</th><th>Статус</th><th>Тест</th><th>Заметки</th></tr>${tasksRows || '<tr><td colspan="4" class="muted">Нет задач</td></tr>'}</table>
-
-        <h3 style="margin:20px 0 8px;color:var(--accent)">Гейты</h3>
-        ${gates}
-
-        <h3 style="margin:20px 0 8px;color:var(--accent)">Файлы проекта (${(t.files||[]).length})</h3>
-        ${files || '<div class="muted">Нет файлов</div>'}
-
-        <h3 style="margin:20px 0 8px;color:var(--accent)">Идеи</h3>
-        <div>${(t.shortlisted || []).map(i => `<div class="signal"><div class="title">${esc(i.title)}</div><div class="snippet">${esc(i.description||"").slice(0,200)}</div></div>`).join("") || '<div class="muted">Нет идей</div>'}</div>
-
-        ${t.latest_report ? `<h3 style="margin:20px 0 8px;color:var(--accent)">Отчёт</h3><pre>${esc(t.latest_report)}</pre>` : ""}
-
-        <div style="margin-top:20px;display:flex;gap:8px">
-          <button onclick="resumeThread('${esc(t.thread_id)}');setTimeout(()=>document.querySelector('div[style*=\\'z-index:50\\']')?.remove(),1500)">▶ Продолжить</button>
-          <button onclick="this.closest('div[style*=\\'z-index:50\\']').remove()">Закрыть</button>
-        </div>
-      </div>`;
-    document.body.appendChild(modal);
-  } catch (e) {
-    toast("Ошибка загрузки потока: " + e.message, true);
+function renderThreads() {
+  const el = document.getElementById("threads-list");
+  const list = threadFiltered(S.threads);
+  if (!list.length) {
+    el.innerHTML = '<div class="empty">Потоков нет. Запустите первый поток выше.</div>';
+    return;
   }
-}
-
-// ------------------------------------------------------------------ gates
-
-function gateCard(g) {
-  const ctx = g.context ? Object.entries(g.context)
-    .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join("\n") : "";
-  const isPending = g.status === "pending";
-  return `
-    <div class="gate">
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <h4><span class="mono">${esc(g.gate_id)}</span> <span class="src">(${esc(g.gate_type)})</span></h4>
-        <span class="status ${esc(g.status)}">${esc(g.status)}</span>
-      </div>
-      <div class="desc">${esc(g.description)}</div>
-      <div class="meta">Проект: <span class="mono">${esc(g.project_id)}</span> · Создан: ${esc(g.created_at).slice(0,19).replace("T"," ")}</div>
-      ${g.unlocks && g.unlocks.length ? `<div class="meta">Разблокирует: ${esc(g.unlocks.join(", "))}</div>` : ""}
-      ${ctx ? `<div class="ctx">${esc(ctx)}</div>` : ""}
-      ${isPending ? `
-        <div class="actions">
-          <input id="comment-${esc(g.gate_id)}" placeholder="Комментарий (опционально)">
-          <button class="green small" onclick="decideGate('${esc(g.gate_id)}', true)">✓ Approve</button>
-          <button class="red small" onclick="decideGate('${esc(g.gate_id)}', false)">✗ Reject</button>
-        </div>` : ""}
-      ${g.decided_at ? `<div class="meta" style="margin-top:8px">Решение: ${esc(g.decided_at).slice(0,19).replace("T"," ")}${g.decision && g.decision.decided_by ? " · " + esc(g.decision.decided_by) : ""}</div>` : ""}
-    </div>`;
+  el.innerHTML = list.map(t => {
+    const pct = Math.max(0, Math.min(100, Math.round(t.overall_progress_pct || 0)));
+    const pending = (t.phase === "feedback" || t.phase === "spend_approval" || t.phase === "verification");
+    return (
+      '<article class="thread phase-' + esc(t.phase || "") + '">' +
+        '<div class="head"><div><h4>' + esc(t.thread_id) + '</h4>' +
+          '<div class="id">' + esc(t.project_id || "") + '</div></div>' +
+          phasePill(t.phase) +
+        '</div>' +
+        (t.brief ? '<div class="brief">' + esc(t.brief) + '</div>' : '') +
+        (pending ? '<div class="pill yellow">◆ Ждёт решения владельца</div>' : '') +
+        '<div class="progress"><span class="dim mono">' + (t.tasks_done || 0) + '/' + (t.tasks_total || 0) + '</span>' +
+          '<div class="bar"><i class="' + (pct >= 100 ? 'full' : '') + '" style="width:' + pct + '%"></i></div>' +
+          '<span class="dim mono">' + pct + '%</span></div>' +
+        ((t.errors || []).length ? '<div class="muted" style="color:var(--red);font-size:12px">⛔ ' + esc((t.errors || []).slice(-1)[0]) + '</div>' : '') +
+        '<div class="dim" style="font-size:11.5px">Обновлён: ' + esc(when(t.updated_at)) + '</div>' +
+        '<div class="foot"><div class="row">' +
+          '<button class="small primary" data-action="open-thread" data-id="' + esc(t.thread_id) + '">Открыть</button>' +
+          '<button class="small" data-action="resume-thread" data-id="' + esc(t.thread_id) + '">Resume</button>' +
+        '</div><button class="small ghost" data-action="deploy-thread" data-id="' + esc(t.project_id || t.thread_id) + '">Деплой</button></div>' +
+      '</article>'
+    );
+  }).join("");
 }
 
 async function loadGates() {
   try {
     const data = await api("/api/gates");
-    const el = document.getElementById("gates-list");
-    if (!data.gates.length) {
-      el.innerHTML = '<div class="empty">Гейтов нет.</div>';
-      return;
-    }
-    el.innerHTML = data.gates.map(gateCard).join("");
+    S.gates = data.gates || [];
+    renderGates();
+    const pending = S.gates.filter(g => g.status === "pending").length;
+    document.getElementById("nav-gates").textContent = String(pending);
+    document.getElementById("kpi-gates").textContent = String(pending);
   } catch (e) {
-    toast("Не удалось загрузить гейты: " + e.message, true);
+    document.getElementById("gates-list").innerHTML = '<div class="empty">Ошибка: ' + esc(e.message) + '</div>';
   }
 }
 
-async function decideGate(gateId, approved) {
-  const comment = (document.getElementById("comment-" + gateId) || {}).value || "";
+function gateContext(g) {
+  const ctx = g.context;
+  if (!ctx || !Object.keys(ctx).length) return "";
+  let text;
+  try { text = JSON.stringify(ctx, null, 2); } catch (e) { text = String(ctx); }
+  if (text.length > 2200) text = text.slice(0, 2200) + "\n...";
+  return '<div class="ctx">' + esc(text) + '</div>';
+}
+
+function renderGates() {
+  const el = document.getElementById("gates-list");
+  const list = S.gates.filter(g => {
+    if (S.gateFilter !== "all" && g.status !== S.gateFilter) return false;
+    if (!S.q) return true;
+    const q = S.q.toLowerCase();
+    return [g.gate_id, g.gate_type, g.description, g.project_id]
+      .some(v => String(v || "").toLowerCase().includes(q));
+  });
+  if (!list.length) {
+    el.innerHTML = '<div class="empty">Гейтов с таким фильтром нет.</div>';
+    return;
+  }
+  el.innerHTML = list.map(g => {
+    const pending = g.status === "pending";
+    const unlocks = (g.unlocks || []).map(u => '<span class="pill">' + esc(u) + '</span>').join(" ");
+    return (
+      '<div class="gate ' + esc(g.status) + '">' +
+        '<div class="title"><h4>' + esc(g.gate_type) + '</h4>' + statusPill(g.status) + '</div>' +
+        '<div class="desc">' + esc(g.description) + '</div>' +
+        '<div class="dim mono" style="font-size:11px">' + esc(g.gate_id) + ' · ' + esc(g.project_id) + '</div>' +
+        '<div class="dim" style="font-size:11.5px">Создан: ' + esc(when(g.created_at)) +
+          (g.expires_at ? ' · истекает: ' + esc(when(g.expires_at)) : '') + '</div>' +
+        (unlocks ? '<div class="row">' + unlocks + '</div>' : '') +
+        gateContext(g) +
+        (pending
+          ? '<div class="row" style="margin-top:4px">' +
+              '<input id="comment-' + esc(g.gate_id) + '" placeholder="Комментарий (опционально)" style="flex:1;min-width:160px">' +
+              '<button class="green small" data-action="decide-gate" data-id="' + esc(g.gate_id) + '" data-approved="1">✓ Approve</button>' +
+              '<button class="red small" data-action="decide-gate" data-id="' + esc(g.gate_id) + '" data-approved="0">✗ Reject</button>' +
+            '</div>'
+          : (g.decision
+              ? '<div class="dim" style="font-size:11.5px">Решение: ' + esc(g.decision.decision || "") +
+                ' · ' + esc(g.decision.decided_by || "") + ' · ' + esc(when(g.decision.decided_at)) + '</div>'
+              : '')) +
+      '</div>'
+    );
+  }).join("");
+}
+
+/* ------------------------------------------------------------------ outreach */
+
+function outreachProjects() {
+  const el = document.getElementById("outreach-projects");
+  if (!el) return;
+  el.innerHTML = S.threads.map(t => '<option value="' + esc(t.thread_id) + '"></option>').join("");
+  const input = document.getElementById("outreach-project");
+  if (input && !input.value && S.threads.length) input.value = S.threads[0].thread_id;
+}
+
+async function loadOutreach() {
+  outreachProjects();
+  const input = document.getElementById("outreach-project");
+  const body = document.getElementById("outreach-body");
+  const project = ((input && input.value) || "").trim();
+  S.outreachProject = project;
+  if (!project) {
+    body.innerHTML = '<div class="empty">Укажите ID потока: проспектинг живёт в состоянии потока.</div>';
+    return;
+  }
+  body.innerHTML = '<div class="empty">Загрузка...</div>';
   try {
-    const res = await api("/api/gates/" + encodeURIComponent(gateId) + "/decide", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approved, decided_by: "web-owner", comment }),
-    });
-    toast("Гейт " + gateId + " → " + res.status);
-    await loadGates(); await loadThreads();
+    S.outreach = await api("/api/outreach/" + encodeURIComponent(project));
+    renderOutreach();
   } catch (e) {
-    toast("Ошибка решения гейта: " + e.message, true);
+    body.innerHTML = '<div class="empty">Не удалось загрузить проспектинг: ' + esc(e.message) + '</div>';
   }
 }
 
-// ------------------------------------------------------------------ signals
+function outreachStatusPill(status) {
+  const v = String(status || "");
+  const cls = v === "sent" ? "green"
+    : v === "denied" || v === "error" ? "red"
+    : v === "suppressed" || v === "duplicate" || v === "throttled" ? "yellow" : "accent";
+  return '<span class="pill ' + cls + '">' + esc(v || "—") + '</span>';
+}
+
+function outreachChannel(lead) {
+  if (lead.email) return "email" + (lead.email_source ? " · " + lead.email_source : "");
+  if (lead.website) return "website_form";
+  if (lead.phone) return "phone";
+  return "none";
+}
+
+function renderOutreach() {
+  const d = S.outreach;
+  if (!d) return;
+  const leads = d.leads || [];
+  const drafts = d.drafts || {};
+  const log = d.outreach_log || [];
+  const gates = d.gates || [];
+  const opt = (d.optout || {}).entries || [];
+  const sentLog = d.sent_log || {};
+  const limits = sentLog.limits || {};
+  const c = d.counts || {};
+  document.getElementById("nav-leads").textContent = String(leads.length);
+  const parts = [];
+
+  parts.push(
+    '<div class="grid cols-4" style="margin-bottom:16px">' +
+      '<div class="card kpi"><div class="label">Лиды из карт</div><div class="value">' + esc(c.leads || 0) +
+        '</div><div class="foot">' + esc(c.drafted || 0) + ' с готовым письмом</div></div>' +
+      '<div class="card kpi"><div class="label">Отправлено</div><div class="value">' + esc(c.sent || 0) +
+        '</div><div class="foot">' + esc(c.denied || 0) + ' отклонено · ' + esc(c.suppressed || 0) + ' отказ</div></div>' +
+      '<div class="card kpi"><div class="label">Троттлинг</div><div class="value">' + esc(c.throttled || 0) +
+        '</div><div class="foot">' + esc(c.duplicate || 0) + ' уже писали</div></div>' +
+      '<div class="card kpi"><div class="label">Писем за сутки</div><div class="value">' + esc(sentLog.today || 0) +
+        '</div><div class="foot">лимит ' + esc(limits.daily) + ' · домен ' + esc(limits.domain) + '</div></div>' +
+    '</div>'
+  );
+
+  parts.push(
+    '<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Почта и предохранители</h3>' +
+      '<dl class="kv">' +
+        '<dt>SMTP</dt><dd>' + (limits.smtp_configured
+          ? "настроен — письма уйдут после approve"
+          : "dry-run: без SMTP письмо пишется только в аудит") + '</dd>' +
+        '<dt>Пауза между письмами</dt><dd>' + esc(limits.delay_seconds) + ' с</dd>' +
+        '<dt>Cooldown адресата</dt><dd>' + esc(limits.cooldown_days) + ' дн.</dd>' +
+        '<dt>Журнал отправок</dt><dd class="mono">' + esc(sentLog.path || "") + '</dd>' +
+        '<dt>Записей в журнале</dt><dd>' + esc((sentLog.entries || []).length) + '</dd>' +
+      '</dl>' +
+      (sentLog.error
+        ? '<div class="banner" style="margin-top:10px"><span>⛔</span><span>Журнал не читается: ' +
+          esc(sentLog.error) + '</span></div>'
+        : '') +
+    '</div>'
+  );
+
+  parts.push('<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Лиды (' + leads.length + ')</h3>');
+  if (!leads.length) {
+    parts.push('<div class="empty">Лидов нет. Включите FACTORY_OUTREACH_ENABLED=true и прогоните поток.</div>');
+  } else {
+    parts.push(
+      '<div style="overflow:auto"><table><thead><tr>' +
+        '<th>Предприятие</th><th>Город</th><th>Канал</th><th>Контакт</th><th>Письмо</th>' +
+      '</tr></thead><tbody>' +
+      leads.map(l => {
+        const id = String(l.lead_id || "");
+        const draft = drafts[id];
+        return '<tr>' +
+          '<td>' + esc(l.name || "") + '<div class="dim mono" style="font-size:11px">' + esc(id) + '</div></td>' +
+          '<td>' + esc(l.city || "—") + '</td>' +
+          '<td>' + esc(outreachChannel(l)) + '</td>' +
+          '<td>' + esc(l.email || l.phone || l.website || "—") + '</td>' +
+          '<td>' + (draft ? esc(draft.subject || "") : '<span class="dim">не готовится</span>') + '</td>' +
+        '</tr>';
+      }).join("") +
+      '</tbody></table></div>'
+    );
+  }
+  parts.push('</div>');
+
+  if (log.length) {
+    parts.push(
+      '<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Журнал отправок потока</h3>' +
+      '<div style="overflow:auto"><table><thead><tr>' +
+        '<th>Лид</th><th>Статус</th><th>Кому</th><th>Причина</th>' +
+      '</tr></thead><tbody>' +
+      log.map(item => '<tr>' +
+        '<td>' + esc(item.lead || item.lead_id || "") + '</td>' +
+        '<td>' + outreachStatusPill(item.status) + '</td>' +
+        '<td class="mono">' + esc(item.to || "") + '</td>' +
+        '<td>' + esc(item.reason || item.external_id || "") + '</td>' +
+      '</tr>').join("") +
+      '</tbody></table></div></div>'
+    );
+  }
+
+  if (gates.length) {
+    parts.push('<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Гейты проспектинга</h3>');
+    parts.push(gates.map(g => {
+      const allowed = (g.unlocks || []).filter(u => String(u).startsWith("send_to_customer:"));
+      const pending = String(g.status || "") === "pending";
+      return '<div class="row" style="justify-content:space-between;margin-bottom:10px;gap:10px">' +
+        '<div><b>' + esc(g.gate_id || "") + '</b> <span class="dim">' + esc(g.description || "") + '</span>' +
+          '<div class="dim" style="font-size:12px">разрешит письма: ' + allowed.length +
+          ' · статус: ' + esc(g.status || "—") + '</div>' +
+        '</div>' +
+        (pending
+          ? '<div class="row">' +
+            '<button class="small primary" data-action="decide-gate" data-id="' + esc(g.gate_id || "") + '" data-approved="1">Approve</button>' +
+            '<button class="small" data-action="decide-gate" data-id="' + esc(g.gate_id || "") + '" data-approved="0">Reject</button>' +
+            '</div>'
+          : '<span class="pill green">' + esc(g.status || "") + '</span>') +
+      '</div>';
+    }).join(""));
+    parts.push('</div>');
+  }
+
+  parts.push(
+    '<div class="card"><h3><span class="dot"></span>Список отказов (' + opt.length + ')</h3>' +
+    (opt.length
+      ? '<div style="overflow:auto"><table><thead><tr><th>Адрес</th><th>Причина</th><th>Когда</th></tr></thead><tbody>' +
+        opt.map(e => '<tr><td class="mono">' + esc(e.email || "") + '</td><td>' + esc(e.reason || "") +
+          '</td><td>' + esc(when(e.created_at)) + '</td></tr>').join("") +
+        '</tbody></table></div>'
+      : '<div class="empty">Отказов нет — никому из списка не пишем.</div>') +
+    '<div class="dim" style="font-size:12px;margin-top:8px">Файл: <span class="mono">' +
+      esc((d.optout || {}).path || "") + '</span></div>' +
+    '</div>'
+  );
+
+  document.getElementById("outreach-body").innerHTML = parts.join("");
+}
 
 async function loadSignals() {
+  const el = document.getElementById("signals-list");
+  el.innerHTML = '<div class="empty">Загрузка сигналов...</div>';
   try {
     const data = await api("/api/signals");
-    document.getElementById("signals-total").textContent = `Всего: ${data.total} (${data.backend})`;
-    const el = document.getElementById("signals-list");
-    el.innerHTML = (data.signals || []).map(s => `
-      <div class="signal">
-        <div class="title"><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a></div>
-        <div class="src">${esc(s.source)} / ${esc(s.category)}</div>
-        ${s.snippet ? `<div class="snippet">${esc(s.snippet)}</div>` : ""}
-      </div>`).join("") || '<div class="empty">Нет сигналов (возможно, нет сети).</div>';
+    document.getElementById("signals-total").textContent =
+      "Всего: " + data.total + " · backend: " + (data.backend || "—");
+    const list = (data.signals || []).filter(s => {
+      if (!S.q) return true;
+      const q = S.q.toLowerCase();
+      return [s.title, s.source, s.category].some(v => String(v || "").toLowerCase().includes(q));
+    });
+    el.innerHTML = list.length
+      ? list.map(s => (
+          '<div class="signal"><div class="t"><a href="' + esc(s.url || "#") + '" target="_blank" rel="noopener">' +
+            esc(s.title) + '</a></div><div class="s">' + esc(s.source) + ' · ' + esc(s.category) + '</div>' +
+          (s.snippet ? '<div class="dim" style="margin-top:6px;font-size:12px">' + esc(s.snippet).slice(0, 220) + '</div>' : '') +
+          '</div>'
+        )).join("")
+      : '<div class="empty">Сигналов нет (или все отфильтрованы).</div>';
   } catch (e) {
-    toast("Не удалось загрузить сигналы: " + e.message, true);
+    el.innerHTML = '<div class="empty">Не удалось загрузить сигналы: ' + esc(e.message) + '</div>';
   }
 }
 
-// ------------------------------------------------------------------ deploy
+async function loadMetrics() {
+  try {
+    S.health = S.health || await api("/api/health");
+    S.config = S.config || await api("/api/config");
+    S.metrics = await api("/api/metrics");
+    renderHealth();
+    renderConfig();
+    renderMetrics();
+  } catch (e) {
+    toast("Метрики: " + e.message, "error");
+  }
+}
 
-async function deployProject(projectId) {
+function renderHealth() {
+  const h = S.health;
+  if (!h) return;
+  document.getElementById("health-kv").innerHTML = Object.entries({
+    "status": h.status,
+    "env": h.env,
+    "LLM backend": h.llm_backend,
+    "auto-approve": h.auto_approve_gates ? "включено" : "выключено",
+    "providers": (h.providers_enabled || []).join(", ") || "—",
+    "time": when(h.time),
+  }).map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("");
+}
+
+function renderMetrics() {
+  const m = S.metrics;
+  if (!m) return;
+  const summary = document.getElementById("metrics-summary");
+  const statuses = Object.entries(m.statuses || {}).map(([k, v]) => '<span class="pill">' + esc(k) + ': ' + esc(v) + '</span>').join(" ");
+  summary.innerHTML = '<span class="pill accent">Запросов: ' + esc(m.total_requests) + '</span>' + statuses;
+  const rows = Object.entries(m.paths || {}).sort((a, b) => b[1].count - a[1].count);
+  document.querySelector("#metrics-table tbody").innerHTML = rows.map(([path, v]) => (
+    '<tr><td class="mono">' + esc(path) + '</td><td>' + esc(v.count) + '</td><td>' + esc(v.avg_ms) +
+    '</td><td>' + esc(v.p95_ms) + '</td><td>' + esc(v.max_ms) + '</td></tr>'
+  )).join("") || '<tr><td colspan="5" class="muted">Пока нет данных.</td></tr>';
+}
+
+function fillAccess() {
+  document.getElementById("set-tenant").value = S.access.tenant || "";
+  document.getElementById("set-key").value = S.access.key || "";
+  document.getElementById("set-admin").value = S.access.admin || "";
+}
+
+/* ------------------------------------------------------------------ thread drawer */
+
+async function openThread(id) {
+  try {
+    const t = await api("/api/threads/" + encodeURIComponent(id));
+    S.thread = t;
+    S.ptab = "overview";
+    document.getElementById("drawer-title").textContent = "Поток " + t.thread_id;
+    document.getElementById("drawer-sub").innerHTML =
+      phasePill(t.phase) + ' <span class="dim">' + (t.tasks_done || 0) + '/' + (t.tasks_total || 0) +
+      ' задач · ' + Math.round(t.overall_progress_pct || 0) + '% · ' + esc(t.project_id || "") + '</span>';
+    document.querySelectorAll("#drawer-tabs button").forEach(b => b.classList.toggle("active", b.dataset.ptab === "overview"));
+    renderDrawer();
+    document.getElementById("drawer").classList.add("open");
+    document.body.style.overflow = "hidden";
+  } catch (e) {
+    toast("Поток: " + e.message, "error");
+  }
+}
+
+function closeDrawer() {
+  document.getElementById("drawer").classList.remove("open");
+  document.body.style.overflow = "";
+}
+
+function drawerPane(name) {
+  const t = S.thread;
+  if (!t) return '<div class="empty">Нет данных.</div>';
+  if (name === "overview") return paneOverview(t);
+  if (name === "market") return paneMarket(t);
+  if (name === "tasks") return paneTasks(t);
+  if (name === "gates") return (t.gates || []).length ? t.gates.map(g => gateCardMini(g)).join("") : '<div class="empty">Гейтов нет.</div>';
+  if (name === "artifacts") return paneArtifacts(t);
+  if (name === "audit") return paneAudit(t);
+  return "";
+}
+
+function renderDrawer() {
+  const body = document.getElementById("drawer-body");
+  body.innerHTML = '<div class="drawer-pane active">' + drawerPane(S.ptab) + '</div>';
+}
+
+function paneOverview(t) {
+  const files = t.files || [];
+  const published = t.published || [];
+  const strategy = t.strategy;
+  return (
+    '<div class="grid cols-2">' +
+      '<div class="card"><h3><span class="dot"></span>Состояние</h3><dl class="kv">' +
+        '<dt>Фаза</dt><dd>' + phasePill(t.phase) + '</dd>' +
+        '<dt>Прогресс</dt><dd>' + esc(t.overall_progress_pct) + '% · ' + esc(t.tasks_done) + '/' + esc(t.tasks_total) + '</dd>' +
+        '<dt>Проект</dt><dd class="mono">' + esc(t.project_id) + '</dd>' +
+        '<dt>Workdir</dt><dd class="mono">' + esc(t.workdir || "—") + '</dd>' +
+        '<dt>Бриф</dt><dd>' + esc(t.brief || "—") + '</dd>' +
+        '<dt>Обновлён</dt><dd>' + esc(when(t.updated_at)) + '</dd>' +
+      '</dl>' +
+      '<div class="row" style="margin-top:14px">' +
+        '<button class="small" data-action="resume-thread" data-id="' + esc(t.thread_id) + '">▶ Resume</button>' +
+        '<button class="small" data-action="deploy-thread" data-id="' + esc(t.project_id || t.thread_id) + '">Деплой</button>' +
+      '</div></div>' +
+      '<div class="card"><h3><span class="dot"></span>Публикация и стратегия</h3>' +
+        '<dl class="kv">' +
+          '<dt>Publish gate</dt><dd class="mono">' + esc(t.publish_gate_id || "—") + '</dd>' +
+          '<dt>Опубликовано</dt><dd>' + (published.length ? published.map(p => esc(p.platform || "")).join(", ") : "—") + '</dd>' +
+          '<dt>Strategy action</dt><dd>' + (strategy ? esc(strategy.next_action) : "—") + '</dd>' +
+          '<dt>Strategy cycle</dt><dd>' + esc(t.strategy_cycles || 0) + '</dd>' +
+          '<dt>Feedback</dt><dd>' + ((t.feedback_report || {}).feedback_count || 0) + ' отзывов</dd>' +
+        '</dl>' +
+        (strategy ? strategyBlock(strategy) : "") +
+      '</div>' +
+    '</div>' +
+    (t.latest_report ? '<div class="card" style="margin-top:16px"><h3><span class="dot"></span>Ежедневный отчёт</h3><pre class="ctx" style="max-height:none">' + esc(t.latest_report) + '</pre></div>' : '') +
+    ((t.errors || []).length ? '<div class="card" style="margin-top:16px"><h3><span class="dot"></span>Ошибки</h3>' +
+      t.errors.map(e => '<div class="dim" style="color:var(--red);font-size:12.5px">⛔ ' + esc(e) + '</div>').join("") + '</div>' : '')
+  );
+}
+
+function strategyBlock(s) {
+  const kpis = (s.kpis || []).map(k => {
+    const span = (k.target - k.baseline) || 1;
+    const pct = Math.max(0, Math.min(100, Math.round(((k.current - k.baseline) / span) * 100)));
+    return '<div style="margin-top:8px"><div class="row" style="justify-content:space-between;font-size:12px">' +
+      '<span class="dim">' + esc(k.name) + '</span><span class="mono">' + esc(k.current) + ' / ' + esc(k.target) + '</span></div>' +
+      '<div class="bar" style="margin-top:4px"><i style="width:' + pct + '%"></i></div></div>';
+  }).join("");
+  return '<div class="divider"></div><div class="row"><span class="pill ' +
+    (s.next_action === "scale" ? "green" : s.next_action === "stop" ? "red" : "yellow") + '">' +
+    esc(s.next_action) + '</span><span class="dim">' + esc(s.rationale || "") + '</span></div>' + kpis;
+}
+
+function paneMarket(t) {
+  const analyses = t.market_analyses || [];
+  const raw = t.shortlisted || t.ideas || [];
+  // Скауты могут вернуть одну и ту же идею несколько раз (одинаковый idea_id):
+  // в панели владельца она должна быть ровно одна.
+  const seen = new Set();
+  const ideas = raw.filter(i => {
+    const key = i.idea_id || i.title;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const byId = {};
+  analyses.forEach(a => { if (a.idea_id && !byId[a.idea_id]) byId[a.idea_id] = a; });
+  const ideaCards = ideas.map((i, idx) => {
+    const ma = byId[i.idea_id] || (ideas.length === analyses.length ? analyses[idx] : null);
+    return '<div class="card" style="margin-bottom:14px">' +
+      '<div class="row" style="justify-content:space-between"><h3 style="margin:0">' + esc(i.title) + '</h3>' +
+        (ma && ma.is_blue_ocean ? '<span class="pill cyan">◈ Blue Ocean</span>' : '<span class="pill">red ocean</span>') +
+      '</div>' +
+      '<div class="dim" style="margin:6px 0 10px">' + esc(i.description || "") + '</div>' +
+      (ma ? marketSummary(ma) + ercBlock(ma.blue_ocean) : '<div class="muted">Анализ рынка ещё не выполнен.</div>') +
+    '</div>';
+  }).join("");
+  return ideaCards || '<div class="empty">Идей пока нет.</div>';
+}
+
+function marketSummary(m) {
+  const score = m.market_score != null ? m.market_score : null;
+  return '<div class="grid cols-4" style="margin-bottom:12px">' +
+    kpiMini("Demand", fmt(m.demand_score, 2)) +
+    kpiMini("Urgency", fmt(m.urgency_score, 2)) +
+    kpiMini("Competition", fmt(m.competition_score, 2)) +
+    kpiMini("Market score", score == null ? "—" : fmt(score, 3)) +
+  '</div>' +
+  '<dl class="kv">' +
+    '<dt>Персона</dt><dd>' + esc((m.target_user || {}).name || "—") + ' · ' + esc((m.target_user || {}).segment || "") + '</dd>' +
+    '<dt>TAM / SAM / SOM</dt><dd>' + esc(fmt(m.tam_usd, 0)) + ' / ' + esc(fmt(m.sam_usd, 0)) + ' / ' + esc(fmt(m.som_usd, 0)) + '</dd>' +
+    '<dt>Рвы</dt><dd>' + esc((m.moats || []).join(", ") || "—") + '</dd>' +
+    '<dt>Инвестиции</dt><dd>' + esc(fmt(m.investment_potential_usd, 0)) + ' · payback ' + esc(m.payback_months) + ' мес.</dd>' +
+    '<dt>Вердикт LLM / детерминированный</dt><dd>' + esc(m.verdict || "—") + ' / ' + esc(m.deterministic_verdict || "—") + '</dd>' +
+  '</dl>';
+}
+
+function kpiMini(label, value) {
+  return '<div class="card kpi" style="padding:12px"><div class="label">' + esc(label) + '</div><div class="value" style="font-size:20px">' + esc(value) + '</div></div>';
+}
+
+function ercBlock(bo) {
+  if (!bo) return "";
+  const col = (cls, title, items) => (
+    '<div class="erc ' + cls + '"><div class="h">' + esc(title) + '</div><ul>' +
+      ((items || []).length ? items.map(x => '<li>' + esc(x) + '</li>').join("") : '<li class="muted">—</li>') +
+    '</ul></div>'
+  );
+  return '<div class="divider"></div>' +
+    '<div class="row" style="justify-content:space-between;margin-bottom:8px"><b>Blue Ocean / ERRC</b>' +
+      '<span class="dim">score: ' + esc(fmt(bo.score, 3)) + ' · ' + (bo.is_blue_ocean ? 'квалифицирован' : 'не квалифицирован') + '</span></div>' +
+    '<div class="erc-columns">' +
+      col("eliminate", "Eliminate", bo.eliminate) +
+      col("reduce", "Reduce", bo.reduce) +
+      col("raise", "Raise", bo.raise_factors) +
+      col("create", "Create", bo.create) +
+    '</div>' +
+    (bo.why ? '<div class="banner" style="margin-top:10px"><span>◈</span><span>' + esc(bo.why) + '</span></div>' : '');
+}
+
+function paneTasks(t) {
+  const tasks = t.tasks || {};
+  const graph = (t.task_graph || {}).tasks || [];
+  const rows = Object.entries(tasks).map(([tid, r]) => {
+    const task = graph.find(x => x.task_id === tid) || {};
+    return '<tr><td class="mono">' + esc(tid) + '</td><td>' + esc(task.title || "—") + '</td><td>' +
+      statusPill((r || {}).status) + '</td><td>' + esc((r || {}).test_result || "—") + '</td><td class="mono">' +
+      esc((r || {}).commit || "") + '</td><td class="dim">' + esc(((r || {}).error_log || "").slice(0, 120)) + '</td></tr>';
+  }).join("");
+  return '<div class="card"><h3><span class="dot"></span>Задачи (' + Object.keys(tasks).length + ')</h3>' +
+    '<div style="overflow:auto"><table><thead><tr><th>ID</th><th>Задача</th><th>Статус</th><th>Тест</th><th>Коммит</th><th>Ошибка</th></tr></thead>' +
+    '<tbody>' + (rows || '<tr><td colspan="6" class="muted">Нет задач.</td></tr>') + '</tbody></table></div>' +
+    (t.verification_report ? verificationBlock(t.verification_report) : "") + '</div>';
+}
+
+function verificationBlock(v) {
+  const findings = (v.findings || []).slice(0, 20);
+  return '<div class="divider"></div><div class="row" style="justify-content:space-between">' +
+    '<b>Верификация</b><span class="pill ' + (v.verdict === "passed" ? "green" : v.verdict === "escalated" ? "yellow" : "red") + '">' +
+    esc(v.verdict) + '</span></div>' +
+    '<div class="dim" style="font-size:12px;margin:4px 0">модель: ' + esc(v.verifier_model || "—") + ' · попыток: ' + esc(v.attempts) + '</div>' +
+    (findings.length ? findings.map(f => (
+      '<div class="dim" style="font-size:12px;margin-top:4px">' +
+        '<span class="pill ' + (f.severity === "critical" || f.severity === "error" ? "red" : "yellow") + '">' + esc(f.severity) + '</span> ' +
+        esc(f.title) + ' <span class="muted">— ' + esc((f.detail || "").slice(0, 160)) + '</span></div>'
+    )).join("") : '<div class="muted" style="font-size:12px">Замечаний нет.</div>');
+}
+
+function paneArtifacts(t) {
+  const files = t.files || [];
+  const marketing = t.marketing_kit || {};
+  const published = t.published || [];
+  const fileRows = files.map(f => '<tr><td class="mono">' + esc(f.path) + '</td><td>' + esc(fmtSize(f.size)) + '</td></tr>').join("");
+  const kit = Object.entries(marketing).filter(([k, v]) => typeof v === "string").map(([k, v]) => (
+    '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>'
+  )).join("");
+  return '<div class="grid cols-2">' +
+    '<div class="card"><h3><span class="dot"></span>Файлы проекта (' + files.length + ')</h3>' +
+      '<div style="max-height:420px;overflow:auto"><table><thead><tr><th>Путь</th><th>Размер</th></tr></thead><tbody>' +
+      (fileRows || '<tr><td colspan="2" class="muted">Нет файлов.</td></tr>') + '</tbody></table></div></div>' +
+    '<div class="card"><h3><span class="dot"></span>Маркетинг</h3>' +
+      (kit ? '<dl class="kv">' + kit + '</dl>' : '<div class="muted">Комплект ещё не готов.</div>') +
+      '<div class="divider"></div><b>Публикации</b>' +
+      (published.length ? published.map(p => '<div class="dim" style="font-size:12px">' + esc(p.platform) +
+        ' · dry_run=' + esc(p.dry_run) + ' · ' + esc(p.published_at || "") +
+        (p.error ? ' · ошибка: ' + esc(p.error) : '') + '</div>').join("") : '<div class="muted" style="font-size:12px">Нет.</div>') +
+    '</div></div>';
+}
+
+function paneAudit(t) {
+  const log = (t.audit_log || []).slice(-80).reverse();
+  return '<div class="card"><h3><span class="dot"></span>Аудит-трейл (' + (t.audit_log || []).length + ')</h3>' +
+    (log.length ? log.map(line => '<div class="mono" style="padding:6px 0;border-bottom:1px solid var(--border-soft);color:var(--dim)">' +
+      esc(line) + '</div>').join("") : '<div class="empty">Аудит пуст.</div>') + '</div>';
+}
+
+function gateCardMini(g) {
+  const pending = g.status === "pending";
+  return '<div class="gate ' + esc(g.status) + '" style="margin-bottom:10px">' +
+    '<div class="title"><h4>' + esc(g.gate_type) + '</h4>' + statusPill(g.status) + '</div>' +
+    '<div class="desc">' + esc(g.description) + '</div>' +
+    '<div class="mono dim" style="font-size:11px">' + esc(g.gate_id) + '</div>' +
+    (pending ? '<div class="row"><input id="comment-' + esc(g.gate_id) + '" placeholder="Комментарий">' +
+      '<button class="green small" data-action="decide-gate" data-id="' + esc(g.gate_id) + '" data-approved="1">✓</button>' +
+      '<button class="red small" data-action="decide-gate" data-id="' + esc(g.gate_id) + '" data-approved="0">✗</button></div>' : "") +
+  '</div>';
+}
+
+/* ------------------------------------------------------------------ actions */
+
+async function runThread() {
+  const id = (document.getElementById("run-thread").value || "").trim() || "my-product";
+  const brief = (document.getElementById("run-brief").value || "").trim();
+  const asyncMode = document.getElementById("run-async").checked;
+  const btn = document.querySelector('[data-action="run-thread"]');
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.innerHTML = '<span class="spinner"></span> Запуск';
+  try {
+    if (asyncMode) {
+      const res = await api("/api/threads/run-async", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ thread_id: id, brief }),
+      });
+      toast("Задание " + res.job_id + " запущено");
+      await pollJob(res.job_id);
+    } else {
+      const res = await api("/api/threads/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ thread_id: id, brief }),
+      });
+      toast(res.message || "Поток запущен", "ok");
+    }
+    await Promise.all([loadThreads(), loadGates()]);
+  } catch (e) {
+    toast("Запуск: " + e.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+async function pollJob(jobId) {
+  for (let i = 0; i < 240; i++) {
+    await new Promise(r => setTimeout(r, 1500));
+    try {
+      const job = await api("/api/jobs/" + encodeURIComponent(jobId));
+      if (job.status === "done") { toast("Задание завершено", "ok"); return job; }
+      if (job.status === "error") { toast("Задание упало: " + (job.error || ""), "error"); return job; }
+    } catch (e) { /* продолжаем */ }
+  }
+  toast("Задание всё ещё выполняется — откройте поток позже");
+}
+
+async function resumeThread(id) {
+  try {
+    const res = await api("/api/threads/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thread_id: id }),
+    });
+    toast("Поток " + id + ": " + (res.message || "продолжен"), "ok");
+    await Promise.all([loadThreads(), loadGates()]);
+    if (S.thread && S.thread.thread_id === id) openThread(id);
+  } catch (e) {
+    toast("Resume: " + e.message, "error");
+  }
+}
+
+async function deployProject(id) {
   try {
     const res = await api("/api/deploy", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project_id: projectId }),
+      body: JSON.stringify({ project_id: id }),
     });
-    toast((res.ok ? "✅ " : "❌ ") + res.platform + (res.dry_run ? " (dry-run) " : " ") + res.url + "\n" + (res.log || "").slice(0,120), !res.ok);
+    toast("Деплой: " + (res.url || res.status || "готово"), res.ok ? "ok" : "error");
   } catch (e) {
-    toast("Ошибка деплоя: " + e.message, true);
+    toast("Деплой: " + e.message, "error");
   }
 }
 
-// ------------------------------------------------------------------ config
-
-async function loadConfig() {
+async function decideGate(id, approved) {
+  const input = document.getElementById("comment-" + id);
+  const comment = input ? input.value : "";
   try {
-    const c = await api("/api/config");
-    CONFIG = c;
-    const rows = [
-      ["Окружение", c.env],
-      ["LLM backend", c.llm_backend],
-      ["Авто-гейты", c.auto_approve_gates ? "вкл (demo)" : "выкл (production)"],
-      ["Дневной лимит LLM (USD)", c.daily_llm_spend_limit_usd],
-      ["Макс. параллельных проектов", c.max_parallel_projects],
-      ["Таймаут гейта (часов)", c.default_gate_timeout_hours],
-      ["Провайдеры", (c.providers_enabled || []).join(", ") || "—"],
-      ["Netlify token", c.has_netlify_token ? "есть" : "нет (dry-run)"],
-      ["Vercel token", c.has_vercel_token ? "есть" : "нет (dry-run)"],
-      ["Notion", c.notion_configured ? "настроен" : "не настроен"],
-      ["Telegram", c.telegram_configured ? "настроен" : "не настроен"],
-    ];
-    document.getElementById("config-body").innerHTML =
-      "<table>" + rows.map(([k, v]) => `<tr><th style="width:220px">${esc(k)}</th><td>${esc(v)}</td></tr>`).join("") + "</table>";
+    const res = await api("/api/gates/" + encodeURIComponent(id) + "/decide", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ approved, decided_by: "web-owner", comment }),
+    });
+    toast("Гейт " + id + " → " + res.status, approved ? "ok" : "error");
+    await Promise.all([loadGates(), loadThreads()]);
+    if (S.thread && (S.thread.gates || []).some(g => g.gate_id === id)) openThread(S.thread.thread_id);
   } catch (e) {
-    toast("Не удалось загрузить конфигурацию: " + e.message, true);
+    toast("Решение гейта: " + e.message, "error");
   }
 }
 
-// ------------------------------------------------------------------ init
-
-async function init() {
+async function reloadSettings() {
   try {
-    const h = await api("/api/health");
-    document.getElementById("b-env").textContent = "env: " + h.env;
-    document.getElementById("b-backend").textContent = "llm: " + h.llm_backend;
-    const g = document.getElementById("b-gates");
-    g.textContent = "gates: " + (h.auto_approve_gates ? "auto" : "manual");
-    if (h.auto_approve_gates) g.classList.add("yellow"); else g.classList.add("green");
+    const headers = {};
+    if (S.access.admin) headers["X-Admin-Token"] = S.access.admin;
+    const res = await api("/api/admin/reload-settings", { method: "POST", headers });
+    toast("Настройки перечитаны: " + res.status, "ok");
+    await Promise.all([loadHealth(), loadConfig()]);
   } catch (e) {
-    toast("Сервер недоступен: " + e.message, true);
+    toast("Reload: " + e.message, "error");
   }
-  await loadThreads();
-  await loadGates();
 }
 
-// Поллинг каждые 5 секунд (только активные вкладки)
-setInterval(() => {
-  const active = document.querySelector(".tabs button.active");
-  if (active) {
-    if (active.dataset.tab === "threads") loadThreads();
-    if (active.dataset.tab === "gates") loadGates();
-  }
-}, 5000);
+function saveAccess() {
+  S.access = {
+    tenant: document.getElementById("set-tenant").value.trim(),
+    key: document.getElementById("set-key").value.trim(),
+    admin: document.getElementById("set-admin").value.trim(),
+  };
+  localStorage.setItem("factory.access", JSON.stringify(S.access));
+  toast("Доступ сохранён в браузере", "ok");
+  refreshAll();
+}
 
-init();
+function toggleTheme() {
+  const root = document.documentElement;
+  const next = root.dataset.theme === "dark" ? "light" : "dark";
+  root.dataset.theme = next;
+  localStorage.setItem("factory.theme", next);
+}
+
+function setupAuto() {
+  const box = document.getElementById("auto-refresh");
+  box.addEventListener("change", () => {
+    if (S.autoTimer) { clearInterval(S.autoTimer); S.autoTimer = null; }
+    if (box.checked) S.autoTimer = setInterval(() => { loadThreads(); loadGates(); }, 10000);
+  });
+}
+
+async function refreshAll() {
+  await Promise.all([loadHealth(), loadConfig(), loadThreads(), loadGates()]);
+}
+
+/* ------------------------------------------------------------------ events */
+
+document.addEventListener("click", (ev) => {
+  const nav = ev.target.closest("#nav button");
+  if (nav) { setView(nav.dataset.view); return; }
+  const tf = ev.target.closest("#thread-filters button");
+  if (tf) {
+    S.threadFilter = tf.dataset.filter;
+    document.querySelectorAll("#thread-filters button").forEach(b => b.classList.toggle("active", b === tf));
+    renderThreads();
+    return;
+  }
+  const gf = ev.target.closest("#gate-filters button");
+  if (gf) {
+    S.gateFilter = gf.dataset.gateFilter;
+    document.querySelectorAll("#gate-filters button").forEach(b => b.classList.toggle("active", b === gf));
+    renderGates();
+    return;
+  }
+  const pt = ev.target.closest("#drawer-tabs button");
+  if (pt) {
+    S.ptab = pt.dataset.ptab;
+    document.querySelectorAll("#drawer-tabs button").forEach(b => b.classList.toggle("active", b === pt));
+    renderDrawer();
+    return;
+  }
+  const act = ev.target.closest("[data-action]");
+  if (!act) return;
+  const a = act.dataset.action;
+  if (a === "run-thread") runThread();
+  else if (a === "open-thread") openThread(act.dataset.id);
+  else if (a === "resume-thread") resumeThread(act.dataset.id);
+  else if (a === "deploy-thread") deployProject(act.dataset.id);
+  else if (a === "decide-gate") decideGate(act.dataset.id, act.dataset.approved === "1");
+  else if (a === "close-drawer") closeDrawer();
+  else if (a === "toggle-theme") toggleTheme();
+  else if (a === "refresh-all") refreshAll();
+  else if (a === "refresh-gates") loadGates();
+  else if (a === "load-outreach") loadOutreach();
+  else if (a === "refresh-outreach") loadOutreach();
+  else if (a === "refresh-signals") loadSignals();
+  else if (a === "save-access") saveAccess();
+  else if (a === "reload-settings") reloadSettings();
+});
+
+document.getElementById("search").addEventListener("input", (e) => {
+  S.q = e.target.value.trim();
+  if (S.view === "overview") renderThreads();
+  if (S.view === "gates") renderGates();
+  if (S.view === "signals") loadSignals();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeDrawer();
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    document.getElementById("search").focus();
+  }
+});
+
+/* ------------------------------------------------------------------ boot */
+
+(function boot() {
+  const theme = localStorage.getItem("factory.theme");
+  if (theme) document.documentElement.dataset.theme = theme;
+  fillAccess();
+  setupAuto();
+  refreshAll();
+  setInterval(loadHealth, 60000);
+})();
 </script>
 </body>
 </html>

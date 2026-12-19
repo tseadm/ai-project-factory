@@ -188,6 +188,8 @@ class TestAutoApproveSafety:
             GateType.SPEND_APPROVAL,
             GateType.PUBLIC_COMMUNICATION,
             GateType.HOSTING_UPGRADE,
+            GateType.DESIGN_APPROVAL,
+            GateType.PRODUCT_CHANGE,
         }
 
     def test_auto_approve_skips_human_only_gates(self, tmp_path):
@@ -195,7 +197,7 @@ class TestAutoApproveSafety:
         reg = GateRegistry(s)
 
         for gate_type in (GateType.SPEND_APPROVAL, GateType.PUBLIC_COMMUNICATION,
-                          GateType.HOSTING_UPGRADE):
+                          GateType.HOSTING_UPGRADE, GateType.PRODUCT_CHANGE):
             gate = reg.create(gate_type, "p1", "обязательный гейт", unlocks=["deploy_paid_hosting"])
             assert gate.status == GateStatus.PENDING, (
                 f"{gate_type.value} не должен авто-одобряться"

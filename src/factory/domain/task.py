@@ -26,12 +26,19 @@ class Task(FactoryModel):
     description: str = Field(min_length=1, max_length=4000)
     depends_on: list[str] = Field(default_factory=list, description="task_id-ы предшественников")
     acceptance_criteria: list[str] = Field(min_length=1, description="Машинно-проверяемые критерии")
-    test_spec: str = Field(min_length=1, max_length=4000, description="Описание теста, который должен пройти")
+    test_spec: str = Field(
+        min_length=1,
+        max_length=4000,
+        description="Описание теста, который должен пройти",
+    )
     estimated_minutes: int = Field(ge=15, le=60, description="15-60 минут работы исполнителя")
     assigned_tier: str = Field(default="free", pattern=r"^(free|paid)$")
 
     # Поля состояния исполнения (заполняются Executor / QA)
-    status: str = Field(default="pending", pattern=r"^(pending|assigned|in_progress|done|failed|blocked)$")
+    status: str = Field(
+        default="pending",
+        pattern=r"^(pending|assigned|in_progress|done|failed|blocked)$",
+    )
     assigned_model: str = ""
     test_result: str = ""  # "pass" | "fail" | "skip"
     error_log: str = ""
@@ -54,9 +61,16 @@ class TaskGraph(FactoryModel):
     project_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     architecture_summary: str = Field(min_length=1, max_length=8000)
     tech_stack: list[str] = Field(default_factory=list)
+    # Общие контракты задач: «app/db.py — get_session() -> Session»,
+    # «POST /api/plans -> 201 {plan_id}». Один источник правды для имён,
+    # путей и типов, чтобы задачи не изобретали разные названия.
+    contracts: list[str] = Field(default_factory=list)
     tasks: list[Task] = Field(default_factory=list)
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
-    plan_status: str = Field(default="draft", pattern=r"^(draft|approved|rejected|executing|done|failed)$")
+    plan_status: str = Field(
+        default="draft",
+        pattern=r"^(draft|approved|rejected|executing|done|failed)$",
+    )
 
     def task_map(self) -> dict[str, Task]:
         return {t.task_id: t for t in self.tasks}

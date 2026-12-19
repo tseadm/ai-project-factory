@@ -8,28 +8,66 @@ human-in-the-loop, создают гейт в GateRegistry и возвращаю
 from __future__ import annotations
 
 import logging
+import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from factory.agents.designer import DesignAgent, default_tokens
 from factory.agents.executor import TaskExecutor
-from factory.agents.growth import GrowthAgent, ReportAgent
+from factory.agents.feedback_analyst import FeedbackAnalyst
+from factory.agents.growth import ContentDraft, GrowthAgent, ReportAgent
 from factory.agents.ideation import scout_ideas
+from factory.agents.market_analyst import MarketAnalyst
+from factory.agents.pitch import PitchAgent
 from factory.agents.planner import PlanningCouncil
+from factory.agents.prospector import OutreachMessage, Prospector
 from factory.agents.qa import QACouncil
-from factory.domain.gate import GateType
-from factory.domain.idea import Idea
+from factory.agents.strategy_agent import StrategyAgent
+from factory.agents.verifier import IndependentVerifier
+from factory.domain.design import DesignSpec
+from factory.domain.design_contract import DceReport
+from factory.domain.gate import Gate, GateType, PermissionDenied
+from factory.domain.idea import Idea, PhasePlan
+from factory.domain.lead import Lead
+from factory.domain.market import MarketAnalysis, blue_ocean_priority
+from factory.domain.phase_review import review_phases
+from factory.domain.pitch import PitchDeck
 from factory.domain.state import ProjectState, TaskRunState
+from factory.domain.strategy import StrategyReport
 from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
+from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
 from factory.services.deployer import Deployer
-from factory.services.git_service import GitService
+from factory.services.directories import DirectorySource
+from factory.services.enrichment import LeadEnricher
+from factory.services.feedback import FeedbackStore
+from factory.services.git_service import GitService, mask_credentials
+from factory.services.mail import MailPool
+from factory.services.metrics import MetricsAggregator
 from factory.services.notion import NotionClient
+from factory.services.optout import OptOutStore, SuppressedError
 from factory.services.permissions import GateRegistry
+from factory.services.places import LeadQuery, PlacesSource
+from factory.services.producthunt import ProductHuntPublisher
+from factory.services.quality_score import compute_quality_score
 from factory.services.reality_filter import RealityFilter
+from factory.services.sentlog import DuplicateContactError, SentLedger, ThrottledError
 from factory.services.signal_sources import collect_signals, format_signals
+from factory.services.strategy_store import StrategyStore
+from factory.services.swarm import (
+    aggregate_market_analyses,
+    aggregate_verification_reports,
+    swarm_spread,
+)
 
 logger = logging.getLogger("factory.graph")
+
+# Служебный коммит состояния: только эти файлы, без `git add -A`, иначе в
+# историю проекта попадает любой мусор из рабочего каталога.
+STATE_COMMIT_MSG = "chore: update state.json + README"
+STATE_COMMIT_PATHS = ["state.json", "README.md"]
 
 
 class GraphDeps:
@@ -49,6 +87,30 @@ class GraphDeps:
         hosting_threshold: int = 50,
         signal_sources: list | None = None,
         deployer: Deployer | None = None,
+        design_enabled: bool = True,
+        design_gate_required: bool = False,
+        figma_token: str = "",
+        design_contract_enabled: bool = False,
+        dce_bin: str = "dce",
+        dce_widths: str = "320,768",
+        dce_timeout_seconds: float = 180.0,
+        dce_rebaseline: bool = False,
+        verification_enabled: bool = True,
+        verifier_provider: str = "",
+        verifier_max_attempts: int = 2,
+        autofix_max_rounds: int = 2,
+        metrics: Any = None,
+        market_analysis_enabled: bool = True,
+        market_analysis_top_n: int = 3,
+        feedback_enabled: bool = True,
+        feedback_max_cycles: int = 1,
+        strategy_enabled: bool = True,
+        pitch_enabled: bool = True,
+        swarm_enabled: bool = True,
+        swarm_max_agents: int = 3,
+        qa_candidates: int = 3,
+        verifier_agents: int = 2,
+        swarm_budget_calls: int = 6,
     ):
         self.gates = gates
         self.llm = llm
@@ -62,6 +124,31 @@ class GraphDeps:
         self.hosting_threshold = hosting_threshold
         self.signal_sources = signal_sources or []
         self.deployer = deployer
+        self.design_enabled = design_enabled
+        self.design_gate_required = design_gate_required
+        self.figma_token = figma_token
+        # Приёмка макета детерминированными гейтами DCE (services/design_contract.py)
+        self.design_contract_enabled = design_contract_enabled
+        self.dce_bin = dce_bin
+        self.dce_widths = dce_widths
+        self.dce_timeout_seconds = dce_timeout_seconds
+        self.dce_rebaseline = dce_rebaseline
+        self.verification_enabled = verification_enabled
+        self.verifier_provider = verifier_provider
+        self.metrics = metrics or MetricsAggregator(workdir_root)
+        self.verifier_max_attempts = verifier_max_attempts
+        self.autofix_max_rounds = autofix_max_rounds
+        self.market_analysis_enabled = market_analysis_enabled
+        self.market_analysis_top_n = market_analysis_top_n
+        self.feedback_enabled = feedback_enabled
+        self.feedback_max_cycles = feedback_max_cycles
+        self.strategy_enabled = strategy_enabled
+        self.pitch_enabled = pitch_enabled
+        self.swarm_enabled = swarm_enabled
+        self.swarm_max_agents = swarm_max_agents
+        self.qa_candidates = qa_candidates
+        self.verifier_agents = verifier_agents
+        self.swarm_budget_calls = swarm_budget_calls
 
 
 # --------------------------------------------------------------------------
@@ -82,51 +169,352 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
         gate = deps.gates.load(existing_gate_id)
         if gate is not None:
             if gate.is_approved() and state.get("shortlisted"):
-                logger.info("Гейт %s уже одобрен — продолжаем с существующим шорт-листом", existing_gate_id)
-                return {"phase": "ideation", "audit_log": [f"resume gate {existing_gate_id} approved"]}
+                logger.info(
+                    "Гейт %s уже одобрен — продолжаем с существующим шорт-листом", existing_gate_id
+                )
+                return {
+                    "phase": "ideation",
+                    "audit_log": [f"resume gate {existing_gate_id} approved"],
+                }
             if not gate.is_approved():
                 logger.info("Гейт %s ещё не одобрен — граф остановлен", existing_gate_id)
                 return {"phase": "ideation"}
+        else:
+            # Гейт потерян (удалён файл/другой каталог гейтов), но шорт-лист в
+            # чекпоинте есть. Раньше здесь генерировались идеи заново и создавался
+            # ВТОРОЙ гейт idea_approval — отсюда «зависание» с двумя гейтами.
+            logger.warning(
+                "Гейт %s не найден — пересоздаём по шорт-листу из чекпоинта", existing_gate_id
+            )
+            shortlisted = state.get("shortlisted") or []
+            if shortlisted:
+                gate = deps.gates.create(
+                    gate_type=GateType.IDEA_APPROVAL,
+                    project_id=state.get("project_id") or "pipeline",
+                    description="Выберите идею из шорт-листа (гейт одобрения идеи, раздел 0).",
+                    context={
+                        "ideas": shortlisted,
+                        "market_analyses": state.get("market_analyses") or [],
+                    },
+                    unlocks=["approve_idea"],
+                )
+                deps.notify.notify_gate(
+                    gate.gate_id, state.get("project_id", "?"), gate.description
+                )
+                return {
+                    "idea_gate_id": gate.gate_id,
+                    "phase": "ideation",
+                    "audit_log": [f"recreated gate {gate.gate_id} (idea_approval)"],
+                }
+            return {"phase": "ideation"}
 
     signals_text = ""
     if deps.signal_sources:
         signals = collect_signals(deps.signal_sources)
         signals_text = format_signals(signals)
         logger.info("Собрано сигналов трендов: %d", len(signals))
-    ideas = scout_ideas(deps.llm, signals_text=signals_text)
+    # Бюджет действует и на идеацию: если владелец уже одобрил SPEND_APPROVAL,
+    # платная модель разрешена (иначе resume после гейта не продолжил бы поток).
+    spend_gate_id = state.get("spend_gate_id") or ""
+    spend_gate = deps.gates.load(spend_gate_id) if spend_gate_id else None
+    spend_approved = bool(
+        spend_gate is not None and spend_gate.is_approved() and not spend_gate.is_expired()
+    )
+    outcome = scout_ideas(
+        deps.llm,
+        brief=state.get("brief", "") or "",
+        signals_text=signals_text,
+        router=deps.router,
+        spend_approved=spend_approved,
+    )
+    ideas = outcome.ideas
     if not ideas:
+        if outcome.blocked and not spend_approved:
+            # Деньги решает владелец (раздел 0б): молча падать «нет идей» нельзя.
+            pid = state.get("project_id") or "pipeline"
+            if spend_gate is not None and not spend_gate.is_expired():
+                # Гейт трат уже создан в прошлом прогоне: при resume не плодим дубли.
+                return {
+                    "spend_gate_id": spend_gate.gate_id,
+                    "phase": "spend_approval",
+                    "errors": outcome.blocked,
+                }
+            gate = deps.gates.create(
+                gate_type=GateType.SPEND_APPROVAL,
+                project_id=pid,
+                description=(
+                    "Идеация требует платной LLM-модели: free-квоты исчерпаны "
+                    "или превышен дневной лимит трат"
+                ),
+                context={"blocked": outcome.blocked},
+                unlocks=["purchase_paid_llm", "enable_paid_provider"],
+            )
+            deps.notify.notify_gate(gate.gate_id, pid, gate.description)
+            return {
+                "spend_gate_id": gate.gate_id,
+                "phase": "spend_approval",
+                "errors": outcome.blocked,
+                "audit_log": [f"created gate {gate.gate_id} (spend_approval, ideation)"],
+            }
         return {"errors": ["Нет идей от скаутов"]}
     shortlisted: list[Idea] = []
     for idea in ideas:
         res = deps.reality.filter(idea)
         if res.is_duplicate:
-            logger.info("Идея %s отклонена: дубль (%d аналогов)", idea.title, len(res.similar_products))
+            logger.info(
+                "Идея %s отклонена: дубль (%d аналогов)", idea.title, len(res.similar_products),
+            )
             continue
         shortlisted.append(idea)
     if not shortlisted:
         return {"errors": ["Все идеи отсеяны фильтром реальности"]}
 
-    shortlisted.sort(key=lambda i: i.rank_score(), reverse=True)
+    # Экономика + защищённость ниши: rank_score с поправкой на нишевый тезис.
+    shortlisted.sort(key=lambda i: i.opportunity_score(), reverse=True)
+
+    # Анализ рынка ДО решения владельца: персона, TAM/SAM/SOM, конкуренты и рвы,
+    # спрос, инвестиционный потенциал, гипотезы. Без него гейт был бы «выбором
+    # вслепую» — владелец видит не только идею, но и рынок.
+    analyses: list[dict] = []
+    market_context: dict = {}
+    swarm_meta: dict = {}
+    if deps.market_analysis_enabled:
+        market = MarketAnalyst(deps.llm)
+        variants = deps.swarm_max_agents if deps.swarm_enabled else 1
+        for idea in shortlisted[: deps.market_analysis_top_n]:
+            members = []
+            for variant in range(variants):
+                try:
+                    members.append(market.analyze(idea, signals_text, variant=variant))
+                except Exception as exc:  # noqa: BLE001 — один член роя не роняет анализ
+                    logger.warning("Рой: анализ варианта %d не удался: %s", variant, exc)
+            if not members:
+                continue
+            if len(members) > 1:
+                aggregate = aggregate_market_analyses(members)
+                spread = swarm_spread(members)
+            else:
+                aggregate = members[0]
+                spread = {}
+            analyses.append(aggregate.model_dump())
+            market_context[idea.idea_id] = aggregate.to_gate_context()
+            swarm_meta[idea.idea_id] = {
+                "requested": variants,
+                "members": len(members),
+                "degraded": variants > 1 and len(members) < variants,
+                "spread": spread,
+            }
+        # Приоритет: голубой океан (полный ERRC) поднимает идею выше в шорт-листе
+        # и в гейте владельца. Ключ детерминированный, без голосования LLM.
+        if analyses:
+            by_id = {a["idea_id"]: MarketAnalysis.model_validate(a) for a in analyses}
+            shortlisted.sort(
+                key=lambda i: (
+                    blue_ocean_priority(i.rank_score(), by_id.get(i.idea_id)),
+                    i.niche_score(),
+                ),
+                reverse=True,
+            )
+        logger.info("Анализ рынка выполнен для %d идей (рой до %d агентов)",
+                    len(analyses), variants)
+
     # Аудит-след: шорт-лист идей в Notion (dry-run в mock-режиме)
     try:
-        deps.notion.sync_ideas([i.model_dump() for i in shortlisted], project_id=state.get("project_id") or "pipeline")
+        deps.notion.sync_ideas(
+            [i.model_dump() for i in shortlisted],
+            project_id=state.get("project_id") or "pipeline",
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Не удалось синхронизировать идеи в Notion: %s", exc)
     gate = deps.gates.create(
         gate_type=GateType.IDEA_APPROVAL,
         project_id=state.get("project_id") or "pipeline",
         description="Выберите идею из шорт-листа (гейт одобрения идеи, раздел 0).",
-        context={"ideas": [i.model_dump() for i in shortlisted]},
+        context={
+            "ideas": [i.model_dump() for i in shortlisted],
+            "market_analysis": market_context,
+        },
         unlocks=["approve_idea"],
     )
     deps.notify.notify_gate(gate.gate_id, "pipeline", gate.description)
     return {
         "ideas": [i.model_dump() for i in shortlisted],
         "shortlisted": [i.model_dump() for i in shortlisted],
+        "market_analyses": analyses,
+        "swarm": swarm_meta,
         "idea_gate_id": gate.gate_id,
         "phase": "ideation",
         "audit_log": [f"created gate {gate.gate_id} (idea_approval)"],
     }
+
+
+# --------------------------------------------------------------------------
+# DESIGN (раздел 3.2) — макет ДО разработки
+# --------------------------------------------------------------------------
+
+def pitch_node(state: FactoryState, deps: GraphDeps) -> dict:
+    """Pitch-документ по одобренной идее: deck JSON + markdown в каталоге проекта.
+
+    Идемпотентность при resume: готовый deck в чекпоинте не пересоздаётся.
+    Ошибка агента не блокирует разработку — остаётся детерминированный fallback.
+    """
+    if not deps.pitch_enabled:
+        return {"phase": "pitch"}
+
+    if state.get("pitch"):
+        deck = PitchDeck.model_validate(state["pitch"])
+        return {"phase": "pitch", "pitch_path": deck.md_path}
+
+    idea_data = state["shortlisted"][0] if state.get("shortlisted") else None
+    if not idea_data:
+        return {"phase": "pitch", "errors": ["Нет одобренной идеи для презентации"]}
+
+    idea = Idea.model_validate(idea_data)
+    pid = (state.get("project_id") or idea.idea_id)[:32]
+    workdir = Path(deps.workdir_root) / pid
+
+    agent = PitchAgent(deps.llm)
+    market_text = ""
+    for analysis in state.get("market_analyses") or []:
+        if analysis.get("idea_id") == idea.idea_id:
+            market_text = str(analysis.get("verdict") or analysis.get("rationale") or "")
+            break
+
+    deck = agent.build(idea, market_text=market_text)
+    try:
+        deck = agent.persist(deck, workdir)
+    except OSError as exc:  # запись не должна ронять пайплайн
+        logger.warning("pitch.md не записан: %s", exc)
+        return {
+            "phase": "pitch",
+            "pitch": deck.model_dump(),
+            "errors": [f"pitch: {exc}"],
+        }
+    return {
+        "phase": "pitch",
+        "pitch": deck.model_dump(),
+        "pitch_path": deck.md_path,
+        "audit_log": [
+            f"pitch created {deck.deck_id} (phases={len(deck.phases)}, ask=${deck.ask_usd:.0f})"
+        ],
+    }
+
+
+def design_node(state: FactoryState, deps: GraphDeps) -> dict:
+    """Design Agent: макет (Figma-совместимый JSON + HTML-превью) до планирования.
+
+    Идемпотентность при resume: если макет уже в чекпоинте — не генерируем заново.
+    При design_gate_required создаётся гейт DESIGN_APPROVAL; граф останавливается
+    до решения владельца (условное ребро уводит в planning только после APPROVED).
+
+    При `design_contract_enabled` макет дополнительно проходит приёмку
+    детерминированными гейтами DCE (contrast/spacing/a11y/overflow/states/
+    visual-diff): вердикт ложится в `state["design_contract"]`, в контекст гейта
+    DESIGN_APPROVAL и в отчёт верификатора. Красный вердикт макет не удаляет и
+    граф не останавливает — решение остаётся за человеком.
+    """
+    if not deps.design_enabled:
+        return {"phase": "design", "design_approved": True}
+
+    if state.get("design_spec"):
+        gate_id = state.get("design_gate_id") or ""
+        if gate_id:
+            gate = deps.gates.load(gate_id)
+            approved = bool(gate and gate.is_approved())
+            return {"phase": "design", "design_approved": approved}
+        return {"phase": "design", "design_approved": True}
+
+    idea_data = state["shortlisted"][0] if state.get("shortlisted") else None
+    if not idea_data:
+        return {"errors": ["Нет одобренной идеи для дизайна"]}
+    idea = Idea.model_validate(idea_data)
+
+    pid = (state.get("project_id") or idea.idea_id)[:32]
+    workdir = Path(deps.workdir_root) / pid
+    agent = DesignAgent(deps.llm, workdir=workdir, figma_token=deps.figma_token)
+    try:
+        spec = agent.design(idea)
+    except Exception as exc:  # noqa: BLE001 — дизайн не должен ронять пайплайн
+        logger.warning("Дизайн-агент не дал макет: %s", exc)
+        return {"phase": "design", "design_approved": True, "errors": [f"design: {exc}"]}
+
+    if not spec.tokens:
+        spec.tokens = default_tokens()
+    spec = agent.persist(spec)
+
+    design_contract = _design_contract_check(
+        deps, workdir, spec, state.get("project_id") or idea.idea_id
+    )
+
+    ret: dict = {
+        "design_spec": spec.model_dump(),
+        "phase": "design",
+        "design_approved": not deps.design_gate_required,
+        "audit_log": [f"design created {spec.design_id} ({len(spec.screens)} screens)"],
+    }
+    if design_contract is not None:
+        ret["design_contract"] = design_contract
+        gates = design_contract.get("gates") or []
+        passed = sum(1 for g in gates if g.get("status") == "pass")
+        verdict = design_contract.get("verdict", "error")
+        ret["audit_log"].append(
+            f"design contract: {verdict} (гейтов пройдено {passed} из {len(gates)})"
+        )
+        if verdict == "error":
+            # Прогон не состоялся (нет node/браузера/эталона): это не про макет,
+            # а про среду — предупреждаем владельца, но пайплайн не роняем.
+            ret.setdefault("errors", []).append(
+                f"design contract не проверен: {design_contract.get('reason', '')[:300]}"
+            )
+    if deps.design_gate_required:
+        gate = deps.gates.create(
+            gate_type=GateType.DESIGN_APPROVAL,
+            project_id=state.get("project_id") or idea.idea_id,
+            description="Утвердите макет до начала разработки (раздел 3.2).",
+            context={
+                "design": spec.model_dump(),
+                "preview": spec.preview_path,
+                # Красный вердикт гейтов виден человеку до решения: «человек
+                # решает только на зелёном» — это данные контекста, а не совет.
+                "design_contract": design_contract,
+            },
+            unlocks=["approve_design"],
+        )
+        deps.notify.notify_gate(gate.gate_id, state.get("project_id", "?"), gate.description)
+        ret["design_gate_id"] = gate.gate_id
+        ret["design_approved"] = gate.is_approved()
+        ret["audit_log"].append(f"created gate {gate.gate_id} (design_approval)")
+    return ret
+
+
+def _design_contract_check(
+    deps: GraphDeps, workdir: Path, spec: DesignSpec, project_id: str
+) -> dict | None:
+    """Приёмка макета детерминированными гейтами DCE (Design Contract Enforcer).
+
+    Возвращает `DceReport` как dict или None, когда приёмка выключена флагом.
+    Ни один исход не роняет граф: `skipped`/`error` — отсутствие вердикта, а не
+    зелёный, поэтому окончательное решение остаётся за гейтом DESIGN_APPROVAL.
+    """
+    if not deps.design_contract_enabled:
+        return None
+    from factory.services.design_contract import DceRunner
+
+    try:
+        runner = DceRunner(
+            binary=deps.dce_bin,
+            widths=deps.dce_widths,
+            timeout_seconds=deps.dce_timeout_seconds,
+            rebaseline=getattr(deps, "dce_rebaseline", False),
+        )
+        return runner.run(workdir, spec, project_id=project_id).model_dump()
+    except Exception as exc:  # noqa: BLE001 — приёмка не должна ронять пайплайн
+        logger.warning("Приёмка макета не выполнена: %s", exc)
+        return {
+            "project_id": project_id,
+            "verdict": "error",
+            "reason": f"приёмка макета не выполнена: {exc}"[:500],
+        }
 
 
 # --------------------------------------------------------------------------
@@ -135,15 +523,42 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
 
 def planning_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Planning Council: граф задач (JSON), синхронизация в Notion."""
+    # Идемпотентность при resume: план не пересоздаётся. Иначе каждый resume
+    # генерировал новый TaskGraph (T1/T2 снова pending), и задачи исполнялись
+    # повторно поверх уже готового проекта.
+    if state.get("task_graph"):
+        return {"phase": "planning"}
+
     idea_data = state["shortlisted"][0] if state.get("shortlisted") else None
     if not idea_data:
         return {"errors": ["Нет одобренной идеи для планирования"]}
     idea = Idea.model_validate(idea_data)
 
-    council = PlanningCouncil(deps.llm)
-    graph, note = council.plan(idea)
+    council = PlanningCouncil(
+        deps.llm,
+        provider=getattr(deps.llm.settings, "planner_provider", "") or None,
+    )
+    design = DesignSpec.model_validate(state["design_spec"]) if state.get("design_spec") else None
+    graph, note = council.plan(idea, design=design)
     if graph is None:
-        return {"plan_escalated": note, "errors": [note]}
+        # План, который не покрывает продукт (или не сошёлся у совета) — это стоп,
+        # а не «поехали исполнять что попало». Гейт эскалации фиксирует причину,
+        # чтобы владелец увидел её в `factory gate list` и переписал бриф.
+        project_id = idea.idea_id or state.get("project_id") or "pipeline"
+        gate = deps.gates.create(
+            gate_type=GateType.HUMAN_ESCALATION,
+            project_id=project_id,
+            description="Планировщик не выдал план, покрывающий продукт: " + note[:600],
+            context={"plan_feedback": note, "idea": idea.model_dump()},
+            unlocks=["manual_fix"],
+        )
+        deps.notify.notify_gate(gate.gate_id, project_id, gate.description)
+        return {
+            "plan_escalated": note,
+            "plan_gate_id": gate.gate_id,
+            "errors": [note],
+            "audit_log": [f"created gate {gate.gate_id} (human_escalation, planning)"],
+        }
 
     errors = graph.validate_dependencies()
     if errors:
@@ -179,11 +594,37 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
                 if r.get("status") == "done"}
 
     ready = graph.ready_tasks(done_ids)
+    if ready:
+        # Свежие задачи (pending) важнее уже упавших: задачи авто-фикса после
+        # провала верификации дописываются в конец графа, и без приоритета
+        # граф снова брался бы за упавшую задачу, так и не начав чинить.
+        runs = state.get("project_state", {}).get("tasks", {})
+        ready.sort(
+            key=lambda t: 0
+            if runs.get(t.task_id, {}).get("status", "pending") == "pending"
+            else 1
+        )
     if not ready:
-        return {"phase": "execution", "errors": ["Нет готовых задач (все зависят от незавершённых)"]}
+        pending = [
+            t for t in graph.tasks
+            if t.task_id not in done_ids and t.status == "pending"
+        ]
+        if pending:
+            return {
+                "phase": "execution",
+                "errors": ["Нет готовых задач (все зависят от незавершённых)"],
+            }
+        # Все задачи уже done (resume после фидбека/гейта) — идём в QA,
+        # а не застреваем с ложной ошибкой.
+        return {"phase": "qa"}
 
     task: Task = ready[0]
-    ps = ProjectState.model_validate(state.get("project_state")) if state.get("project_state") else _init_project_state(graph_data=state["task_graph"])
+    stored = state.get("project_state")
+    ps = (
+        ProjectState.model_validate(stored)
+        if stored
+        else _init_project_state(graph_data=state["task_graph"])
+    )
 
     # workdir привязываем к thread_id (state.project_id), чтобы resume был стабильным
     pid = (state.get("project_id") or graph.project_id)[:32]
@@ -199,8 +640,51 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
     )
     git = GitService(workdir)
     git.init()
-    executor = TaskExecutor(deps.llm, git, deps.router, ps)
+    design = DesignSpec.model_validate(state["design_spec"]) if state.get("design_spec") else None
+    # APPROVED гейт SPEND_APPROVAL снимает блокировку денежного шага; проверка
+    # идёт через единую точку enforcement (тип гейта + статус + unlocks).
+    spend_gate_id = state.get("spend_gate_id") or ""
+    spend_gate = deps.gates.load(spend_gate_id) if spend_gate_id else None
+    spend_approved = False
+    if spend_gate is not None and spend_gate.is_approved() and not spend_gate.is_expired():
+        try:
+            deps.gates.require(spend_gate, "purchase_paid_llm")
+            spend_approved = True
+        except PermissionDenied as exc:
+            logger.warning("Платный LLM не разрешён гейтом %s: %s", spend_gate_id, exc)
+
+    executor = TaskExecutor(
+        deps.llm, git, deps.router, ps, design=design,
+        max_patch_attempts=deps.max_retries,
+        spend_approved=spend_approved,
+    )
     result = executor.execute(task)
+
+    # Задача заблокирована бюджетом: создаём SPEND_APPROVAL и останавливаем поток.
+    # Раньше blocked уходил в QA и превращался в HUMAN_ESCALATION — владельца
+    # о деньгах не спрашивали вовсе (нарушение раздела 0б).
+    if result.run_state.status == "blocked":
+        gate = deps.gates.load(spend_gate_id) if spend_gate_id else None
+        if gate is None:
+            gate = deps.gates.create(
+                gate_type=GateType.SPEND_APPROVAL,
+                project_id=state.get("project_id") or graph.project_id,
+                description=f"Исполнение требует платной LLM-модели: {result.message}",
+                context={"task_id": task.task_id, "reason": result.message},
+                unlocks=["purchase_paid_llm", "enable_paid_provider"],
+            )
+            deps.notify.notify_gate(gate.gate_id, graph.project_id, gate.description)
+        ps.tasks[task.task_id] = result.run_state
+        ps.compute_progress()
+        ps.save(workdir / "state.json")
+        git.commit_all(STATE_COMMIT_MSG, paths=STATE_COMMIT_PATHS)
+        return {
+            "spend_gate_id": gate.gate_id,
+            "project_state": ps.model_dump(),
+            "phase": "spend_approval",
+            "errors": [f"{task.task_id}: {result.message}"],
+            "audit_log": [f"created gate {gate.gate_id} (spend_approval)"],
+        }
 
     # обновить state.json
     ps.tasks[task.task_id] = result.run_state
@@ -211,7 +695,7 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
         + "\n".join(f"- {tid}: {r.status} ({r.test_result})" for tid, r in ps.tasks.items()),
         encoding="utf-8",
     )
-    git.commit_all("chore: update state.json + README")
+    git.commit_all(STATE_COMMIT_MSG, paths=STATE_COMMIT_PATHS)
 
     new_results = state.get("exec_results", []) + [{
         "task_id": task.task_id,
@@ -243,6 +727,24 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
 # QA / FIX (раздел 5)
 # --------------------------------------------------------------------------
 
+def _last_commit_diff(workdir: str, limit: int = 8000) -> str:
+    """Diff последнего коммита проекта (для контекста QA-совета).
+
+    Пустая строка — если репозитория/коммитов нет: совет деградирует до
+    диагностики по error_log, но не падает.
+    """
+    try:
+        r = subprocess.run(
+            ["git", "show", "HEAD", "--stat", "--patch", "--unified=3"],
+            cwd=workdir, capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode != 0:
+            return ""
+        return r.stdout[-limit:]
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+
+
 def qa_node(state: FactoryState, deps: GraphDeps) -> dict:
     """CI-прогон тестов + LLM-совет при красных тестах (до max_retries)."""
     if not state.get("project_state"):
@@ -250,20 +752,48 @@ def qa_node(state: FactoryState, deps: GraphDeps) -> dict:
     graph = TaskGraph.model_validate(state["task_graph"])
     pid = (state.get("project_id") or graph.project_id)[:32]
     workdir = str(Path(deps.workdir_root) / pid)
-    qa = QACouncil(deps.llm, workdir=workdir, max_attempts=deps.max_retries)
+    budget = deps.swarm_budget_calls
+    candidates = (
+        min(deps.swarm_max_agents, deps.qa_candidates, budget)
+        if deps.swarm_enabled and budget > 0 else 1
+    )
+    qa = QACouncil(
+        deps.llm,
+        workdir=workdir,
+        max_attempts=deps.max_retries,
+        tournament=candidates > 1,
+        candidates=candidates,
+        call_budget=max(1, budget),
+        write_mode=getattr(deps.llm.settings, "executor_write_mode", "files"),
+    )
     ps = ProjectState.model_validate(state["project_state"])
 
     failed_ids = [tid for tid, r in ps.tasks.items() if r.status == "failed"]
     if not failed_ids:
         # Запускаем CI по всем задачам с тестами
         rc, log = qa.run_tests()
-        return {"qa_outcomes": [{"all": "pass" if rc == 0 else "fail", "log": log[-1000:]}], "phase": "qa"}
+        return {
+            "qa_outcomes": [{"all": "pass" if rc == 0 else "fail", "log": log[-1000:]}],
+            "phase": "qa",
+        }
 
     outcomes = list(state.get("qa_outcomes", []))
     escalated = state.get("qa_escalated_to_owner", False)
+    swarm = dict(state.get("swarm") or {})
+    task_by_id = {t.task_id: t for t in graph.tasks}
     for tid in failed_ids[:1]:  # по одной задаче за шаг
-        last_diff = ""  # в реальном CI берётся diff последнего коммита
-        res = qa.diagnose_and_fix(tid, ps, last_diff, ps.tasks[tid].error_log)
+        # Реальный diff последнего коммита: без него LLM-совет чинит вслепую
+        # и гарантированно исчерпывает попытки -> HUMAN_ESCALATION по каждой задаче.
+        last_diff = _last_commit_diff(workdir)
+        failed_task = task_by_id.get(tid)
+        # Задача целиком (описание + критерии + test_spec) уходит в QA-совет:
+        # «done» без её артефакта — ложный (real-9: T3), а без описания совет
+        # чинит вслепую и возвращает патч-пустышку.
+        res = qa.diagnose_and_fix(
+            tid, ps, last_diff, ps.tasks[tid].error_log,
+            task_spec=(failed_task.test_spec if failed_task else ""),
+            task=failed_task,
+        )
         ps.tasks[tid].status = "done" if res.passed else "failed"
         ps.tasks[tid].test_result = "pass" if res.passed else "fail"
         if res.escalated_to_owner:
@@ -276,6 +806,13 @@ def qa_node(state: FactoryState, deps: GraphDeps) -> dict:
             )
             deps.notify.notify_gate(gate.gate_id, graph.project_id, gate.description)
         outcomes.append(res.__dict__ if hasattr(res, "__dict__") else {"tid": tid})
+        if res.candidates:
+            swarm.setdefault("qa", {})[tid] = {
+                "candidates": res.candidates,
+                "winner": res.winner,
+                "passed": res.passed,
+                "requested": candidates,
+            }
 
     ps.compute_progress()
     (Path(workdir) / "state.json").write_text(ps.to_json(), encoding="utf-8")
@@ -289,12 +826,202 @@ def qa_node(state: FactoryState, deps: GraphDeps) -> dict:
         "qa_outcomes": outcomes,
         "qa_escalated_to_owner": escalated,
         "project_state": ps.model_dump(),
+        "swarm": swarm,
     }
+
+
+# --------------------------------------------------------------------------
+# VERIFICATION (раздел 5.3) — независимый второй агент-тестировщик
+# --------------------------------------------------------------------------
+
+def _pick_verifier_provider(deps: GraphDeps, executor_provider: str) -> str:
+    """Верификатор ОБЯЗАН быть другой моделью, чем исполнитель (раздел 5.3)."""
+    if deps.verifier_provider:
+        return deps.verifier_provider
+    try:
+        names = deps.llm.settings.provider_names()
+    except Exception:  # noqa: BLE001
+        names = []
+    for name in names:
+        if name != executor_provider:
+            return name
+    return ""  # mock-режим: провайдер не важен
+
+
+def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
+    """Второй агент (другая модель) сам тестирует результат разработки.
+
+    Проверяет functional (CI + acceptance), design (соответствие макету) и spec.
+    Вердикт детерминирован. При провале находки превращаются в задачи-фиксы
+    (`services.autofix`), граф возвращается в execution; человек зовётся
+    (HUMAN_ESCALATION) только после `autofix_max_rounds` раундов авто-фикса.
+    """
+    if not deps.verification_enabled:
+        # Отключённая верификация не должна «подписывать» провал: если задачи
+        # остались failed/pending, поток не идёт в деплой как успешный.
+        runs = (state.get("project_state") or {}).get("tasks") or {}
+        bad = [
+            tid
+            for tid, r in runs.items()
+            if r.get("status") in ("failed", "blocked", "pending")
+        ]
+        if bad:
+            return {
+                "phase": "verification",
+                "verification_passed": False,
+                "errors": [f"Верификация отключена, но задачи не завершены: {', '.join(bad[:5])}"],
+            }
+        return {"phase": "verification", "verification_passed": True}
+
+    if not state.get("task_graph"):
+        return {"errors": ["Нет графа задач для верификации"]}
+    graph = TaskGraph.model_validate(state["task_graph"])
+    pid = (state.get("project_id") or graph.project_id)[:32]
+    workdir = Path(deps.workdir_root) / pid
+
+    executor_provider = ""
+    for res in state.get("exec_results", []):
+        if res.get("ok"):
+            executor_provider = res.get("provider", "") or executor_provider
+    verifier_provider = _pick_verifier_provider(deps, executor_provider)
+
+    idea = Idea.model_validate(state["shortlisted"][0]) if state.get("shortlisted") else None
+    design = DesignSpec.model_validate(state["design_spec"]) if state.get("design_spec") else None
+    ps = ProjectState.model_validate(state["project_state"]) if state.get("project_state") else None
+    # Вердикт детерминированных гейтов макета (DCE) — если приёмка была.
+    design_contract = (
+        DceReport.model_validate(state["design_contract"])
+        if state.get("design_contract") else None
+    )
+
+    attempt = int(state.get("verification_attempts", 0)) + 1
+    quorum = (
+        min(deps.verifier_agents, deps.swarm_budget_calls)
+        if deps.swarm_enabled and deps.swarm_budget_calls > 0 else 1
+    )
+    providers = [verifier_provider or ""]
+    try:
+        names = deps.llm.settings.provider_names()
+    except Exception:  # noqa: BLE001
+        names = []
+    for name in names:
+        if name != executor_provider and name not in providers:
+            providers.append(name)
+    providers = providers[: max(1, quorum)]
+
+    reports = []
+    for provider in providers:
+        try:
+            verifier = IndependentVerifier(
+                deps.llm, workdir=workdir,
+                verifier_provider=provider or None,
+                executor_provider=executor_provider,
+            )
+            reports.append(
+                verifier.verify(
+                    idea, graph, ps, design, attempt=attempt,
+                    design_contract=design_contract,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 — один верификатор не роняет кворум
+            logger.warning("Верификатор %s упал: %s", provider or "auto", exc)
+    if not reports:
+        return {
+            "phase": "verification",
+            "errors": ["Верификация не дала ни одного отчёта"],
+        }
+    report = (
+        reports[0] if len(reports) == 1
+        else aggregate_verification_reports(reports, executor_model=executor_provider)
+    )
+
+    swarm = dict(state.get("swarm") or {})
+    swarm["verification"] = {
+        "requested": len(providers),
+        "members": len(reports),
+        "degraded": len(reports) < len(providers),
+        "quorum": len(reports) > 1,
+        "verifier_model": report.verifier_model,
+    }
+    ret: dict = {
+        "verification_report": report.model_dump(),
+        "verification_attempts": attempt,
+        "verification_passed": report.verdict == "passed",
+        "phase": "verification",
+        "swarm": swarm,
+        "audit_log": [f"verification attempt {attempt}: {report.verdict}"],
+    }
+
+    # Авто-фикс вместо эскалации: блокирующие находки -> задачи-фиксы, поток
+    # возвращается в execution. Человека зовём, только если раунды кончились.
+    rounds = int(state.get("autofix_rounds", 0))
+    autofix_available = rounds < deps.autofix_max_rounds
+    if report.verdict != "passed" and autofix_available:
+        # Незавершённые задачи возвращаем в очередь как есть: у них есть
+        # описание, критерии и настоящий test_spec. Новая задача «Авто-фикс:
+        # Задача T9 не завершена» с `test -d .` ничего создать не могла (real-9).
+        revive = revive_targets(report)
+        fix_tasks = fix_tasks_from_report(graph, report, rounds + 1)
+        if fix_tasks or revive:
+            graph.tasks.extend(fix_tasks)
+            stored_ps = state.get("project_state") or {}
+            ps_fix = (
+                ProjectState.model_validate(stored_ps)
+                if stored_ps
+                else _init_project_state(graph_data=graph.model_dump())
+            )
+            for tid in revive:
+                ps_fix.tasks[tid] = TaskRunState(status="pending")
+            for fix_task in fix_tasks:
+                ps_fix.tasks[fix_task.task_id] = TaskRunState(status="pending")
+            ps_fix.compute_progress()
+            ret["task_graph"] = graph.model_dump()
+            ret["project_state"] = ps_fix.model_dump()
+            ret["autofix_rounds"] = rounds + 1
+            # свежий бюджет попыток верификации на новый раунд авто-фикса
+            ret["verification_attempts"] = 0
+            ret["audit_log"].append(
+                f"autofix round {rounds + 1}: "
+                + (f"revive {', '.join(revive)}; " if revive else "")
+                + ", ".join(t.task_id for t in fix_tasks)
+            )
+            return ret
+
+    if report.verdict != "passed" and (
+        attempt >= deps.verifier_max_attempts or not autofix_available
+    ):
+        gate = deps.gates.create(
+            gate_type=GateType.HUMAN_ESCALATION,
+            project_id=graph.project_id,
+            description=(
+                f"Независимая верификация не пройдена за {attempt} попыток "
+                f"({len(report.blocking_findings())} блокирующих замечаний) — нужен человек."
+            ),
+            context={"report": report.model_dump()},
+            unlocks=["manual_fix"],
+        )
+        deps.notify.notify_gate(gate.gate_id, graph.project_id, gate.description)
+        ret["verification_gate_id"] = gate.gate_id
+        ret["verification_report"]["verdict"] = "escalated"
+        ret["audit_log"].append(f"created gate {gate.gate_id} (human_escalation)")
+    return ret
 
 
 # --------------------------------------------------------------------------
 # OPS / GROWTH / REPORT (разделы 6-8)
 # --------------------------------------------------------------------------
+
+def git_branch_for(settings: object, project_id: str) -> str:
+    """Ветка для push: project/<id> (по умолчанию) или общая settings.git_branch.
+
+    Один общий remote на несколько проектов иначе перетирает историю:
+    второй проект не может запушить main без force и деплой теряет код.
+    """
+    per_project = getattr(settings, "git_branch_per_project", True)
+    if per_project and project_id:
+        return f"project/{project_id}"
+    return getattr(settings, "git_branch", "main") or "main"
+
 
 def ops_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Деплой на free-tier хостинг (без гейта) + порог трафика -> гейт HOSTING_UPGRADE.
@@ -303,12 +1030,54 @@ def ops_node(state: FactoryState, deps: GraphDeps) -> dict:
     деплой на бесплатный хостинг не требует одобрения — это free-tier.
     """
     ret: dict = {}
-    pid = (state.get("project_id") or state.get("task_graph", {}).get("project_id", "pipeline"))[:32]
+    pid_source = state.get("project_id") or state.get("task_graph", {}).get(
+        "project_id", "pipeline"
+    )
+    pid = pid_source[:32]
+
+    # 0.1) Одобренный HOSTING_UPGRADE разблокирует платный деплой. Без APPROVED
+    # гейт остаётся только аудитом: платный тир не включается.
+    upgrade_gate_id = state.get("hosting_upgrade_gate_id") or ""
+    upgrade_gate = deps.gates.load(upgrade_gate_id) if upgrade_gate_id else None
+    paid_deploy = False
+    if upgrade_gate is not None and upgrade_gate.is_approved() and not upgrade_gate.is_expired():
+        try:
+            deps.gates.require_spend("deploy_paid_hosting", upgrade_gate)
+            paid_deploy = True
+            ret["audit_log"] = [f"paid hosting allowed by gate {upgrade_gate.gate_id}"]
+        except PermissionDenied as exc:
+            logger.warning("Платный деплой не разрешён: %s", exc)
+
+    # 0) Не деплоим проект, не прошедший независимую верификацию (раздел 5.3)
+    if deps.verification_enabled and not state.get("verification_passed"):
+        logger.warning("Деплой пропущен: независимая верификация не пройдена")
+        ret["deploy_result"] = {"ok": False, "skipped": True, "reason": "verification_failed"}
+        return ret
+
+    # 0.5) Публикация кода в git (если настроен remote) — до деплоя,
+    # чтобы хостинг собирал именно запушенный коммит.
+    settings = deps.llm.settings
+    if settings.git_remote_url:
+        try:
+            # workdir_root в GraphDeps хранится строкой: без Path() получаем
+            # TypeError «unsupported operand type(s) for /: 'str' and 'str'»
+            # и git push молча не выполняется.
+            git = GitService(Path(deps.workdir_root) / pid)
+            if git.is_repo():
+                branch = git_branch_for(settings, pid)
+                git.set_remote(settings.git_remote_url)
+                git.push(branch=branch)
+                remote = mask_credentials(settings.git_remote_url)
+                ret["git_push"] = {"ok": True, "sha": git.head_sha(), "branch": branch}
+                logger.info("Код запушен в %s (%s)", remote, branch)
+        except Exception as exc:  # noqa: BLE001 — push не должен ронять граф
+            logger.warning("git push не выполнен: %s", exc)
+            ret["git_push"] = {"ok": False, "error": str(exc)[:300]}
 
     # 1) Деплой готового проекта на free-tier хостинг
     if deps.deployer:
         try:
-            deploy_res = deps.deployer.deploy(pid)
+            deploy_res = deps.deployer.deploy(pid, paid=paid_deploy)
             ret["deploy_result"] = deploy_res.as_dict()
             logger.info(
                 "Деплой %s: ok=%s dry=%s url=%s",
@@ -319,13 +1088,17 @@ def ops_node(state: FactoryState, deps: GraphDeps) -> dict:
             ret["deploy_result"] = {"ok": False, "log": str(exc)[:500]}
 
     # 2) Порог трафика -> гейт перевода на платный хостинг (деньги — только владелец)
-    metrics = {"daily_unique_users": 0, "mrr_usd": 0.0}  # из агрегатора
+    metrics = deps.metrics.collect(pid, ret.get("deploy_result"))
+    ret["metrics"] = metrics.as_dict()
     threshold = deps.hosting_threshold
-    if metrics["daily_unique_users"] >= threshold:
+    if metrics.daily_unique_users >= threshold:
         gate = deps.gates.create(
             gate_type=GateType.HOSTING_UPGRADE,
             project_id=state.get("project_id") or "pipeline",
-            description=f"Трафик {metrics['daily_unique_users']} >= {threshold}: перевести хостинг на платный тир?",
+            description=(
+                f"Трафик {metrics.daily_unique_users} >= {threshold}: "
+                "перевести хостинг на платный тир?"
+            ),
             unlocks=["deploy_paid_hosting"],
         )
         deps.notify.notify_gate(gate.gate_id, state.get("project_id", "?"), gate.description)
@@ -333,11 +1106,121 @@ def ops_node(state: FactoryState, deps: GraphDeps) -> dict:
     return ret
 
 
+def _outreach_query(deps: GraphDeps) -> LeadQuery:
+    """Запрос к картам из настроек: категория OSM + район поиска."""
+    settings = deps.llm.settings
+    center: tuple[float, float] | None = None
+    raw_center = str(getattr(settings, "outreach_center", "") or "").strip()
+    parts = [part.strip() for part in raw_center.split(",")]
+    if len(parts) == 2:
+        try:
+            center = (float(parts[0]), float(parts[1]))
+        except ValueError:
+            logger.warning("FACTORY_OUTREACH_CENTER задан неверно: %r", raw_center)
+    return LeadQuery(
+        osm_tag=str(getattr(settings, "outreach_category", "") or ""),
+        center=center,
+        area=str(getattr(settings, "outreach_area", "") or ""),
+        radius_m=int(getattr(settings, "outreach_radius_m", 5000)),
+        limit=int(getattr(settings, "outreach_max_leads", 5)),
+    )
+
+
+def _enterprise_word(count: int) -> str:
+    """«предприятию» / «предприятиям» — описание гейта должно читаться."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "предприятию"
+    return "предприятиям"
+
+
+def _plan_outreach(
+    deps: GraphDeps, title: str, description: str, project_id: str = "",
+) -> dict:
+    """Лиды из карт + персональные письма. Только черновики, ничего не отправляется.
+
+    Кого искать — решает детерминированный сервис карт, текст пишет LLM.
+    Лиды из списка отказов отбрасываются ещё до черновика; при включённом
+    обогащении адрес ищется на сайте предприятия (`mailto:` + контакты).
+    Письмо готовится только тем, у кого есть корпоративный e-mail: остальные
+    (website_form/phone) остаются в списке для владельца, но в `unlocks` гейта
+    не попадают. Отправка возможна только после APPROVED гейта.
+    """
+    settings = deps.llm.settings
+    try:
+        # Сеть в проспектинге — только по явному согласию владельца
+        # (`FACTORY_OUTREACH_LIVE_SEARCH=true`). Mock-LLM её не запрещает: он лишь
+        # пишет письмо по категорийному шаблону вместо генерации, а лиды из карт
+        # и справочников при этом настоящие.
+        live_search = bool(getattr(settings, "outreach_live_search", False))
+        places = PlacesSource(
+            live=live_search,
+            timeout_seconds=float(getattr(settings, "outreach_timeout_seconds", 10.0)),
+            total_timeout_seconds=float(
+                getattr(settings, "outreach_total_timeout_seconds", 0.0) or 0.0
+            ),
+        )
+        enricher = (
+            LeadEnricher(
+                timeout_seconds=float(
+                    getattr(settings, "outreach_enrich_timeout_seconds", 8.0),
+                ),
+            )
+            if getattr(settings, "outreach_enrich", False)
+            else None
+        )
+        # Второй источник лидов (2GIS/Yelp): без ключей источник сам выключен и
+        # сеть не трогается вовсе.
+        directories = DirectorySource(
+            twogis_key=str(getattr(settings, "outreach_twogis_api_key", "") or ""),
+            yelp_key=str(getattr(settings, "outreach_yelp_api_key", "") or ""),
+            live=live_search,
+            timeout_seconds=float(getattr(settings, "outreach_enrich_timeout_seconds", 8.0)),
+        )
+        prospector = Prospector(
+            deps.llm,
+            places=places,
+            optout=OptOutStore(getattr(settings, "optout_path", "data/optout.json")),
+            sent=SentLedger(
+                getattr(settings, "outreach_sent_path", "data/outreach_sent.json"),
+            ),
+            project_id=project_id,
+            enricher=enricher,
+            directories=directories,
+            unsubscribe_secret=str(getattr(settings, "unsubscribe_secret", "") or ""),
+            unsubscribe_base_url=str(getattr(settings, "unsubscribe_base_url", "") or ""),
+        )
+        leads = prospector.plan_leads(_outreach_query(deps))
+        drafts: dict[str, dict] = {}
+        for lead in leads:
+            if not lead.can_email:
+                continue
+            message = prospector.draft_message(lead, title, description=description)
+            drafts[lead.lead_id] = message.model_dump()
+    except Exception as exc:  # noqa: BLE001 — проспектинг не роняет граф
+        logger.warning("Проспектинг пропущен: %s", exc)
+        return {}
+    if not leads:
+        return {}
+    return {"leads": [lead.model_dump() for lead in leads], "outreach_draft": drafts}
+
+
 def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
-    """Черновик контента + маркетинговый комплект (безопасно).
+    """Черновик контента + маркетинговый комплект + гейт на публикацию.
 
     Публикация любой единицы — только через гейт PUBLIC_COMMUNICATION.
+    Гейт создаётся здесь (pending), публикация выполняется в publish_node
+    после одобрения владельцем.
     """
+    # Идемпотентность при resume: гейт публикации создаётся один раз.
+    # Иначе каждая итерация плодила новый pending-гейт, и одобренный владельцем
+    # гейт никогда не срабатывал — публикация молча пропускалась.
+    existing_gate_id = state.get("publish_gate_id") or ""
+    if existing_gate_id and state.get("growth_draft"):
+        existing = deps.gates.load(existing_gate_id)
+        if existing is not None:
+            logger.info("Гейт публикации %s уже создан — переиспользуем", existing_gate_id)
+            return {"phase": "growth", "publish_gate_id": existing.gate_id}
+
     growth = GrowthAgent(deps.llm)
     idea_data = (state.get("ideas") or [{}])[0]
     title = idea_data.get("title", "Продукт")
@@ -348,28 +1231,610 @@ def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
     ret: dict = {"growth_draft": draft.model_dump()}
 
     try:
-        kit = growth.draft_marketing_kit(title, description=description, target_market=target_market)
+        kit = growth.draft_marketing_kit(
+            title, description=description, target_market=target_market
+        )
         ret["marketing_kit"] = kit.model_dump()
     except Exception as exc:  # noqa: BLE001 — комплект не критичен для пайплайна
         logger.warning("Маркетинговый комплект не сгенерирован: %s", exc)
+
+    # Проспектинг (раздел 7.4): предприятия из карт + черновики персональных писем.
+    # Здесь только подготовка: ни одно письмо не уходит до одобрения владельцем.
+    if getattr(deps.llm.settings, "outreach_enabled", False):
+        ret.update(
+            _plan_outreach(
+                deps, title, description, project_id=state.get("project_id") or "pipeline",
+            ),
+        )
+    leads = ret.get("leads") or []
+    drafts = ret.get("outreach_draft") or {}
+    # Адресаты = те, кому действительно готово письмо (есть e-mail и нет отказа).
+    recipients = [lead for lead in leads if lead.get("lead_id") in drafts]
+
+    # Гейт публикации: создаётся всегда, но публикация без APPROVED невозможна.
+    pid = state.get("project_id") or "pipeline"
+    unlocks = [f"publish:{draft.platform}"]
+    # Product Hunt — отдельное действие того же гейта: владелец видит в контексте
+    # telegram-черновик, поэтому unlock добавляется только при явном включении.
+    if getattr(deps.llm.settings, "producthunt_publish_enabled", False):
+        unlocks.append("publish:producthunt")
+    # Каждому адресату — свой unlock: одно решение владельца разрешает ровно тот
+    # список получателей, который он видит в контексте гейта.
+    unlocks.extend(f"send_to_customer:{lead['lead_id']}" for lead in recipients)
+    gate_description = f"Публикация черновика «{draft.title}» на {draft.platform}?"
+    gate_context: dict = {
+        "platform": draft.platform,
+        "title": draft.title,
+        "body": draft.body[:500],
+    }
+    if recipients:
+        gate_description = (
+            f"Публикация черновика «{draft.title}» на {draft.platform} "
+            f"и письма {len(recipients)} {_enterprise_word(len(recipients))}?"
+        )
+        gate_context["leads"] = [
+            {
+                "lead_id": lead.get("lead_id", ""),
+                "name": lead.get("name", ""),
+                "city": lead.get("city", ""),
+                "contact": lead.get("email", ""),
+                "subject": drafts.get(lead.get("lead_id", ""), {}).get("subject", ""),
+            }
+            for lead in recipients
+        ]
+        others = len(leads) - len(recipients)
+        if others > 0:
+            gate_context["leads_without_email"] = others
+    gate = deps.gates.create(
+        gate_type=GateType.PUBLIC_COMMUNICATION,
+        project_id=pid,
+        description=gate_description,
+        context=gate_context,
+        unlocks=unlocks,
+    )
+    deps.notify.notify_gate(gate.gate_id, pid, gate.description)
+    ret["publish_gate_id"] = gate.gate_id
     return ret
+
+
+def _publish_producthunt(state: FactoryState, deps: GraphDeps, gate: Gate) -> list[dict]:
+    """Launch-пакет Product Hunt — только при APPROVED гейте с unlock publish:producthunt.
+
+    У Product Hunt API v2 нет mutation создания поста, поэтому максимум
+    автоматизации: валидированный пакет на диске + проверка токена + ссылка
+    на форму. Submit остаётся за владельцем (human-in-the-loop раздела 0).
+    """
+    settings = deps.llm.settings
+    if not getattr(settings, "producthunt_publish_enabled", False):
+        return []
+    if "publish:producthunt" not in (gate.unlocks or []):
+        logger.info("Гейт %s не разблокирует publish:producthunt — пакет не собираем", gate.gate_id)
+        return []
+    kit = state.get("marketing_kit") or {}
+    if not kit:
+        logger.info("Нет маркетингового комплекта — Product Hunt пакет пропущен")
+        return []
+    pid = state.get("project_id") or "pipeline"
+    deployed = (state.get("deploy_result") or {}).get("url", "")
+    landing_url = settings.producthunt_launch_url or deployed
+    topics = [t.strip() for t in (settings.producthunt_topics or "").split(",") if t.strip()]
+    publisher = ProductHuntPublisher(
+        token=settings.producthunt_token,
+        api_url=settings.producthunt_api_url,
+        timeout_seconds=settings.publish_timeout_seconds,
+    )
+    try:
+        return [publisher.prepare(
+            gate=gate,
+            project_id=pid,
+            workdir=Path(deps.workdir_root) / pid[:32],
+            kit=kit,
+            landing_url=landing_url,
+            topics=topics,
+        )]
+    except PermissionDenied as exc:
+        logger.info("Product Hunt заблокирован гейтом: %s", exc)
+        return []
+    except Exception as exc:  # noqa: BLE001 — пакет не критичен для пайплайна
+        logger.warning("Product Hunt launch-пакет не собран: %s", exc)
+        return []
+
+
+def _publish_outreach(state: FactoryState, deps: GraphDeps, gate: Gate) -> list[dict]:
+    """Письма предприятиям — по одному unlock на адресата.
+
+    Владелец одобрил гейт PUBLIC_COMMUNICATION, в `unlocks` которого перечислены
+    `send_to_customer:<lead_id>`, — значит разрешил ровно этих адресатов.
+    Каждый лид проверяется через `GateRegistry.require`; отказ попадает в аудит
+    явной записью, а не молчаливым пропуском. Уже отправленные лиды (по
+    `outreach_log`) пропускаются: resume не рассылает письма повторно.
+    Лид без e-mail не «отправляется в dry-run», а честно помечается
+    `channel_unsupported`; адрес из списка отказов — `suppressed`.
+    """
+    settings = deps.llm.settings
+    leads = state.get("leads") or []
+    drafts = state.get("outreach_draft") or {}
+    if not leads:
+        return []
+    max_sends = int(getattr(settings, "outreach_max_sends", 20))
+    already = {
+        item.get("lead_id")
+        for item in (state.get("outreach_log") or [])
+        if item.get("status") == "sent"
+    }
+    pid = state.get("project_id") or "pipeline"
+    prospector = Prospector(
+        deps.llm,
+        optout=OptOutStore(getattr(settings, "optout_path", "data/optout.json")),
+        timeout_seconds=float(getattr(settings, "publish_timeout_seconds", 15.0)),
+        # Один надёжный SMTP-путь (services/mail.py): TLS по порту, повтор на
+        # втором порту, Message-ID/Date. Раньше здесь был свой naive smtplib.
+        # Пул ящиков: ротация нескольких отправителей с общим журналом.
+        mail_pool=MailPool.from_settings(settings),
+        # Общий журнал отправок: два проекта не напишут одному предприятию дважды.
+        sent=SentLedger(getattr(settings, "outreach_sent_path", "data/outreach_sent.json")),
+        cooldown_days=int(getattr(settings, "outreach_cooldown_days", 30)),
+        daily_limit=int(getattr(settings, "outreach_daily_limit", 40)),
+        domain_limit=int(getattr(settings, "outreach_domain_limit", 3)),
+        send_delay_seconds=float(getattr(settings, "outreach_send_delay_seconds", 0.0) or 0.0),
+        project_id=pid,
+        # Отписка в один клик: подписанная ссылка в List-Unsubscribe.
+        unsubscribe_secret=str(getattr(settings, "unsubscribe_secret", "") or ""),
+        unsubscribe_base_url=str(getattr(settings, "unsubscribe_base_url", "") or ""),
+    )
+    log: list[dict] = []
+    attempts = 0
+    for raw in leads:
+        if attempts >= max_sends:
+            logger.warning("Лимит писем outreach_max_sends=%d достигнут", max_sends)
+            break
+        try:
+            lead = Lead.model_validate(raw)
+        except Exception as exc:  # noqa: BLE001 — битая карточка не роняет граф
+            logger.warning("Лид пропущен: %s", exc)
+            continue
+        if lead.lead_id in already:
+            logger.info("Лиду %s письмо уже отправлено — пропускаем", lead.lead_id)
+            continue
+        if not lead.can_email:
+            # Писать некуда: карточка есть только с сайтом/телефоном. Честная
+            # запись вместо пустого «dry-run отправлено».
+            log.append({
+                "lead_id": lead.lead_id,
+                "lead": lead.name,
+                "action": lead.contact_action,
+                "gate_id": gate.gate_id,
+                "status": "channel_unsupported",
+                "reason": (
+                    f"канал {lead.contact_channel}: письма уходят только "
+                    "на корпоративный e-mail из карточки"
+                ),
+            })
+            continue
+        draft_data = drafts.get(lead.lead_id) or {}
+        message = OutreachMessage(
+            subject=str(draft_data.get("subject", "")),
+            body=str(draft_data.get("body", "")),
+            ai_disclosure=bool(draft_data.get("ai_disclosure", True)),
+        )
+        attempts += 1
+        try:
+            deps.gates.require(gate, lead.contact_action)
+            record = prospector.send(message, lead, gate)
+        except PermissionDenied as exc:
+            logger.info("Письмо лиду %s заблокировано гейтом: %s", lead.lead_id, exc)
+            log.append({
+                "lead_id": lead.lead_id,
+                "lead": lead.name,
+                "action": lead.contact_action,
+                "gate_id": gate.gate_id,
+                "status": "denied",
+                "reason": str(exc)[:200],
+            })
+            continue
+        except SuppressedError as exc:
+            logger.info("Письмо лиду %s не отправлено: %s", lead.lead_id, exc)
+            log.append({
+                "lead_id": lead.lead_id,
+                "lead": lead.name,
+                "action": lead.contact_action,
+                "gate_id": gate.gate_id,
+                "status": "suppressed",
+                "reason": str(exc)[:200],
+            })
+            continue
+        except DuplicateContactError as exc:
+            # Этому адресату уже писали (общий журнал, cooldown). Повтор не шлём:
+            # два проекта не должны написать одному предприятию дважды.
+            logger.info("Лиду %s уже писали: %s", lead.lead_id, exc)
+            log.append({
+                "lead_id": lead.lead_id,
+                "lead": lead.name,
+                "action": lead.contact_action,
+                "gate_id": gate.gate_id,
+                "status": "duplicate",
+                "reason": str(exc)[:200],
+            })
+            continue
+        except ThrottledError as exc:
+            # Троттлинг: суточный лимит ящика или лимит на домен.
+            logger.warning("Письмо лиду %s отложено троттлингом: %s", lead.lead_id, exc)
+            log.append({
+                "lead_id": lead.lead_id,
+                "lead": lead.name,
+                "action": lead.contact_action,
+                "gate_id": gate.gate_id,
+                "status": "throttled",
+                "reason": str(exc)[:200],
+            })
+            continue
+        except Exception as exc:  # noqa: BLE001 — сбой отправки не роняет граф
+            logger.warning("Письмо лиду %s не отправлено: %s", lead.lead_id, exc)
+            log.append({
+                "lead_id": lead.lead_id,
+                "lead": lead.name,
+                "action": lead.contact_action,
+                "gate_id": gate.gate_id,
+                "status": "error",
+                "reason": str(exc)[:200],
+            })
+            continue
+        record["status"] = "error" if record.get("error") else "sent"
+        log.append(record)
+    return log
+
+
+def publish_node(state: FactoryState, deps: GraphDeps) -> dict:
+    """Публикация черновика — только при одобренном гейте PUBLIC_COMMUNICATION.
+
+    Без APPROVED гейта GrowthAgent.publish бросает PermissionDenied; узел
+    перехватывает его и пишет в state причину, не роняя граф.
+    Письма предприятиям (раздел 7.4) отправляются только для лидов, чей
+    `send_to_customer:<lead_id>` есть в unlocks одобренного гейта.
+    """
+    gate_id = state.get("publish_gate_id", "")
+    draft_data = state.get("growth_draft") or {}
+    if not gate_id or not draft_data:
+        return {"published": [], "outreach_log": []}
+
+    gate = deps.gates.load(gate_id)
+    if gate is None:
+        logger.warning("Гейт публикации %s не найден — публикация пропущена", gate_id)
+        return {"published": [], "outreach_log": []}
+
+    settings = deps.llm.settings
+    growth = GrowthAgent(
+        deps.llm,
+        telegram_token=settings.publish_telegram_token,
+        telegram_chat_id=settings.publish_telegram_chat_id,
+        timeout_seconds=settings.publish_timeout_seconds,
+        email_host=settings.publish_email_smtp_host,
+        email_port=settings.publish_email_smtp_port,
+        email_user=settings.publish_email_user,
+        email_password=settings.publish_email_password,
+        email_from=settings.publish_email_from,
+        email_to=settings.publish_email_to,
+    )
+    draft = ContentDraft(**draft_data)
+    try:
+        record = growth.publish(draft, gate)
+    except PermissionDenied as exc:
+        logger.info("Публикация заблокирована гейтом: %s", exc)
+        return {"published": [], "outreach_log": []}
+    published = [record]
+    published.extend(_publish_producthunt(state, deps, gate))
+    return {"published": published, "outreach_log": _publish_outreach(state, deps, gate)}
+
+
+def _phases_from_state(state: FactoryState) -> list[PhasePlan]:
+    """Стадии развития: из pitch (полный deck) или из нишевого тезиса идеи."""
+    pitch = state.get("pitch") or {}
+    raw = pitch.get("phases") or []
+    if not raw:
+        shortlisted = state.get("shortlisted") or []
+        raw = ((shortlisted[0] or {}).get("niche") or {}).get("phases") or []
+    phases: list[PhasePlan] = []
+    for item in raw:
+        try:
+            phases.append(PhasePlan.model_validate(item))
+        except Exception:  # noqa: BLE001 — битая стадия не должна ронять отчёт
+            continue
+    return phases
 
 
 def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Детерминированные метрики -> LLM-интерпретация -> отчёт + гейт KILL_CONTINUE."""
-    metrics = {"dau": 0, "conversion": 0.0, "mrr": 0.0, "retention": 0.0}
+    pid = state.get("project_id") or "pipeline"
+    # Метрики берём из агрегатора, а не из нулей: иначе отчёт всегда пустой,
+    # а рекомендация continue/kill не имеет основания.
+    snapshot = deps.metrics.collect(pid, state.get("deploy_result"))
+    metrics = {
+        "dau": snapshot.dau,
+        "conversion": snapshot.conversion,
+        "mrr": snapshot.mrr,
+        "retention": snapshot.retention,
+    }
     reporter = ReportAgent(deps.llm)
     rec = reporter.recommend(metrics)
-    report = reporter.daily_report(state.get("project_id") or "pipeline", metrics, rec)
+    report = reporter.daily_report(pid, metrics, rec)
+    if not snapshot.has_data:
+        report += (
+            "\n\n> Метрики не собраны (нет metrics.json и успешного деплоя). "
+            "Рекомендация основана на отсутствии данных, а не на нулевом трафике."
+        )
+    # Качество результата: детерминированно из фактов состояния, а не из LLM.
+    # Метрики трафика на запуске нулевые, поэтому «получился ли продукт» видно
+    # только по задачам, покрытию функций идеи, вердикту верификатора и контрактам.
+    deploy = state.get("deploy_result")
+    score = compute_quality_score(
+        idea=(state.get("shortlisted") or [None])[0],
+        graph=state.get("task_graph"),
+        task_runs=(state.get("project_state") or {}).get("tasks") or {},
+        report=state.get("verification_report"),
+        deploy_ok=deploy.get("ok") if isinstance(deploy, dict) else None,
+        escalated=bool(state.get("verification_gate_id") or state.get("plan_escalated")),
+    )
+    report += f"\n\n**Качество результата:** {score.as_line()}"
+    for note in score.notes:
+        report += f"\n> {note}"
     gate = deps.gates.create(
         gate_type=GateType.KILL_CONTINUE,
-        project_id=state.get("project_id") or "pipeline",
+        project_id=pid,
         description="Рекомендация сформирована. Финальное решение continue/kill — за владельцем.",
-        context={"recommendation": rec},
+        context={
+            "recommendation": rec,
+            "metrics": snapshot.as_dict(),
+            "quality_score": score.as_dict(),
+        },
         unlocks=["continue_project"],
     )
+    # Сверка со стадиями развития: отчёт обязан сказать, на какой стадии проект.
+    review = review_phases(_phases_from_state(state), metrics, project_id=pid)
+    report += f"\n\n**Стадии развития:** {review.as_line()}"
+
     deps.notify.notify_gate(gate.gate_id, state.get("project_id", "?"), gate.description)
-    return {"latest_report": report, "kill_continue_gate_id": gate.gate_id}
+    return {
+        "latest_report": report,
+        "kill_continue_gate_id": gate.gate_id,
+        "metrics": snapshot.as_dict(),
+        "quality_score": score.as_dict(),
+        "phase_review": review.model_dump(),
+        # Терминальная фаза: поток дошёл до END и освобождает слот процесса.
+        # Без этого phase остаётся "verification", и квота/потолок считают
+        # завершённый проект активным навсегда.
+        "phase": "done",
+    }
+
+
+# --------------------------------------------------------------------------
+# FEEDBACK LOOP (Фаза 6B): отзывы -> гипотезы -> изменения продукта
+# --------------------------------------------------------------------------
+
+def feedback_node(state: FactoryState, deps: GraphDeps) -> dict:
+    """Пост-запусковая петля: реальные отзывы -> вердикты гипотез -> изменения.
+
+    Инварианты:
+      * без отзывов LLM не вызывается (никакой выдуманной обратной связи);
+      * изменения продукта применяются только после APPROVED гейта
+        `product_change` (human-in-the-loop);
+      * число циклов ограничено `FACTORY_FEEDBACK_MAX_CYCLES`;
+      * потреблённые отзывы не анализируются повторно (`consumed_feedback_ids`).
+    """
+    if not deps.feedback_enabled:
+        return {"phase": "done", "feedback_resume_execution": False}
+
+    pid = state.get("project_id") or "pipeline"
+    gate_id = state.get("feedback_gate_id") or ""
+    cycles = int(state.get("feedback_cycles") or 0)
+
+    if gate_id:
+        gate = deps.gates.load(gate_id)
+        if gate is None:
+            logger.warning("Гейт изменений %s не найден — цикл завершён", gate_id)
+            return {"phase": "done", "feedback_resume_execution": False}
+        if not gate.is_approved():
+            # Ждём решения владельца; повторный вход не пересоздаёт гейт.
+            return {"phase": "feedback", "feedback_resume_execution": False}
+        if not state.get("feedback_applied"):
+            return _apply_feedback_changes(state, deps, pid, gate, cycles)
+        # Предыдущий цикл уже применён: продолжаем анализ новых отзывов.
+
+    report_data = state.get("feedback_report") or {}
+    consumed = set(report_data.get("consumed_feedback_ids") or [])
+    workdir = Path(deps.workdir_root) / pid
+    items = FeedbackStore(workdir).load(exclude_ids=consumed)
+    if not items:
+        logger.info("Новых отзывов нет — петля обратной связи завершена")
+        return {
+            "phase": "done",
+            "feedback_gate_id": "",
+            "feedback_applied": False,
+            "feedback_resume_execution": False,
+        }
+
+    analytics = FeedbackAnalyst(deps.llm).analyze(
+        items,
+        market_analyses=state.get("market_analyses") or [],
+        task_graph=state.get("task_graph"),
+        project_id=pid,
+    )
+    ret: dict = {
+        "feedback_report": analytics.model_dump(),
+        "phase": "feedback",
+        "feedback_applied": False,
+        "feedback_resume_execution": False,
+        "feedback_gate_id": "",
+        "audit_log": [f"feedback analyzed: {analytics.feedback_count} items"],
+    }
+    if not analytics.has_changes() or cycles >= deps.feedback_max_cycles:
+        ret["phase"] = "done"
+        return ret
+
+    gate = deps.gates.create(
+        gate_type=GateType.PRODUCT_CHANGE,
+        project_id=pid,
+        description=(
+            f"Изменить продукт по обратной связи ({analytics.feedback_count} отзывов, "
+            f"предложений: {len(analytics.product_changes)})?"
+        ),
+        context=analytics.to_gate_context(),
+        unlocks=["change_product"],
+    )
+    deps.notify.notify_gate(gate.gate_id, pid, gate.description)
+    ret["feedback_gate_id"] = gate.gate_id
+    ret["audit_log"].append(f"created gate {gate.gate_id} (product_change)")
+    return ret
+
+
+def _apply_feedback_changes(
+    state: FactoryState,
+    deps: GraphDeps,
+    pid: str,
+    gate: Any,
+    cycles: int,
+) -> dict:
+    """APPROVED -> добавить задачи из отчёта в граф и вернуть поток в execution."""
+    try:
+        gate.ensure_approved("change_product")
+    except PermissionDenied:
+        return {"phase": "feedback", "feedback_resume_execution": False}
+
+    report = state.get("feedback_report") or {}
+    graph_data = state.get("task_graph")
+    if not graph_data:
+        return {"phase": "done", "feedback_applied": True, "feedback_resume_execution": False}
+
+    task_graph = TaskGraph.model_validate(graph_data)
+    project_state = (
+        ProjectState.model_validate(state["project_state"])
+        if state.get("project_state")
+        else ProjectState.from_tasks(pid, {})
+    )
+
+    next_num = 1 + max(
+        (int(t.task_id[1:]) for t in task_graph.tasks if t.task_id[1:].isdigit()),
+        default=0,
+    )
+    added: list[str] = []
+    for change in report.get("product_changes") or []:
+        minutes = min(60, max(15, int(change.get("estimated_minutes") or 30)))
+        task = Task(
+            task_id=f"T{next_num}",
+            title=str(change.get("title") or "Изменение по отзыву")[:200],
+            description=str(change.get("description") or "Изменение по обратной связи")[:4000],
+            depends_on=[],
+            acceptance_criteria=list(
+                change.get("acceptance_criteria") or ["изменение реализовано"]
+            ),
+            test_spec=str(change.get("test_spec") or "pytest -q")[:4000],
+            estimated_minutes=minutes,
+            assigned_tier="free",
+        )
+        task_graph.tasks.append(task)
+        project_state.tasks[task.task_id] = TaskRunState(status="pending")
+        added.append(task.task_id)
+        next_num += 1
+
+    if not added:
+        return {"phase": "done", "feedback_applied": True, "feedback_resume_execution": False}
+
+    project_state.last_updated = datetime.now(UTC).isoformat()
+    logger.info("По фидбеку добавлены задачи: %s", ", ".join(added))
+    return {
+        "task_graph": task_graph.model_dump(),
+        "project_state": project_state.model_dump(),
+        "feedback_applied": True,
+        "feedback_cycles": cycles + 1,
+        "feedback_resume_execution": True,
+        "phase": "feedback",
+        "audit_log": [f"feedback changes approved -> tasks {', '.join(added)}"],
+    }
+
+
+# --------------------------------------------------------------------------
+# STRATEGY (Фаза 6C): KPI, A/B-эксперименты, решение scale/iterate/pivot/stop
+# --------------------------------------------------------------------------
+
+def strategy_node(state: FactoryState, deps: GraphDeps) -> dict:
+    """Пересчитать стратегию на реальных метриках, фидбеке и рынке.
+
+    LLM предлагает KPI и эксперименты, но `metrics_snapshot`, `market_score`
+    и `next_action` считаются детерминированно. Снимок сохраняется в
+    `strategy.json` + `strategy_history.jsonl`; при сбое LLM используется
+    детерминированный fallback (поток не падает).
+    """
+    pid = state.get("project_id") or "pipeline"
+    if not deps.strategy_enabled:
+        return {"phase": "done"}
+
+    snapshot = deps.metrics.collect(pid, state.get("deploy_result"))
+    metrics = {
+        "dau": snapshot.dau,
+        "conversion": snapshot.conversion,
+        "mrr": snapshot.mrr,
+        "retention": snapshot.retention,
+    }
+    feedback_report = state.get("feedback_report") or None
+    sentiment = float((feedback_report or {}).get("sentiment_avg") or 0.0)
+
+    market_score = 0.0
+    for raw in state.get("market_analyses") or []:
+        try:
+            market_score = max(market_score, MarketAnalysis.model_validate(raw).market_score())
+        except Exception:  # noqa: BLE001 — старый/битый анализ не должен ронять стратегию
+            continue
+
+    store = StrategyStore(Path(deps.workdir_root) / pid)
+    previous = store.load()
+    cycle = (previous.cycle + 1) if previous else int(state.get("strategy_cycles") or 0) + 1
+
+    try:
+        report = StrategyAgent(deps.llm).build(
+            project_id=pid,
+            metrics=metrics,
+            feedback_report=feedback_report,
+            market_score=market_score,
+            previous=previous,
+            cycle=cycle,
+        )
+    except Exception as exc:  # noqa: BLE001 — стратегия вторична для запуска
+        logger.warning("Стратегия через LLM не построена (%s) — детерминированный fallback", exc)
+        report = StrategyReport.fallback(pid, metrics, sentiment=sentiment, cycle=cycle)
+        report.market_score = round(market_score, 4)
+
+    # Сверка со стадиями pre_seed..C: детерминированно, на тех же метриках.
+    review = review_phases(
+        _phases_from_state(state), metrics, project_id=pid, sentiment=sentiment
+    )
+    report.phase_review = review
+
+    # LLM иногда возвращает target=0 при current=0 — это «нет цели», а не KPI.
+    # Подставляем измеримые цели, чтобы прогресс и next_action были осмысленными.
+    defaults = {"dau": 100.0, "conversion": 0.05, "mrr": 1000.0, "retention": 0.3}
+    for kpi in report.kpis:
+        if abs(kpi.target - kpi.baseline) < 1e-9 and kpi.name in defaults:
+            kpi.target = defaults[kpi.name]
+    report.next_action = report.compute_next_action(sentiment)
+
+    try:
+        store.save(report)
+    except OSError as exc:  # noqa: BLE001
+        logger.warning("strategy.json не сохранён: %s", exc)
+
+    logger.info(
+        "Стратегия %s: action=%s kpi_avg=%.2f sentiment=%.2f",
+        pid, report.next_action, report.kpi_progress_avg(), sentiment,
+    )
+    return {
+        "strategy": report.model_dump(),
+        "phase_review": review.model_dump(),
+        "strategy_cycles": cycle,
+        "phase": "done",
+        "audit_log": [
+            f"strategy cycle {cycle}: {report.next_action}",
+            f"phase review: {review.current_phase or '-'} -> {review.verdict}",
+        ],
+    }
 
 
 # --------------------------------------------------------------------------

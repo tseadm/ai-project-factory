@@ -20,8 +20,8 @@
 src/factory/
 ├── domain/          # Pydantic-модели (Idea, TaskGraph, ProjectState, Gate, Provider)
 ├── llm/             # LLM-клиент: мультипровайдер + mock-режим
-├── services/        # BudgetRouter, RealityFilter, GateRegistry, Notion, Notifier, Git
-├── agents/          # IdeaScout, PlanningCouncil, TaskExecutor, QACouncil, Growth/Report
+├── services/       # BudgetRouter, RealityFilter, GateRegistry, Notion, Notifier, Git, Places, Directories, шаблоны писем, отписка
+├── agents/          # IdeaScout, PlanningCouncil, TaskExecutor, QACouncil, Growth/Report, Prospector
 ├── graph/           # LangGraph: state.py, nodes.py, builder.py (checkpointing)
 ├── web/             # FastAPI REST API + SPA-дашборд (factory web)
 ├── config.py        # pydantic-settings (префикс FACTORY_)
@@ -51,11 +51,26 @@ factory resume --thread my-first-project
 | `factory run --thread X` | новый поток (ideation → … → reporting), стоп на гейтах |
 | `factory resume --thread X` | продолжить после решения гейта (тот же чекпоинт) |
 | `factory status --thread X` | фаза, прогресс, открытые гейты |
+| `factory leads --thread X [--json]` | проспектинг: лиды, черновики писем, журнал отправок, что разрешит гейт |
+| `factory mail-test [--to A] [--probe-only] [--login-only] [--json] [--all]` | живая проверка ящика (или всего пула при `--all`): TCP-проба SMTP, проверка пароля приложения (`--login-only`, письмо не уходит) и одно тестовое письмо себе |
 | `factory gate list` | все гейты |
 | `factory gate decide ID --approve/--reject` | решение владельца |
 | `factory listen --thread X` | интерактивный режим: решения гейтов в консоли |
+| `factory report --thread X [--notify]` | ежедневный отчёт по метрикам без прогона графа (для cron) |
 | `factory demo` | полный прогон (нужен `FACTORY_AUTO_APPROVE_GATES=true`) |
 | `factory web` | веб-дашборд (FastAPI + SPA) на `http://127.0.0.1:8000` |
+| `factory dce-check PROJECT [--rebaseline] [--json]` | приёмка макета гейтами DCE вручную, без графа |
+
+### Ежедневный отчёт по cron
+
+```bash
+# 09:00 каждый день — отчёт в лог и в Telegram владельцу
+0 9 * * * cd /path/to/terminator && .venv/bin/factory report --thread my-project --notify
+```
+
+`report` — read-only: собирает метрики (`metrics.json` → Plausible → `deploy_only`),
+просит `ReportAgent` дать рекомендацию и печатает отчёт. Гейт `KILL_CONTINUE`
+не создаётся — решение остаётся за владельцем.
 
 ## Конфигурация
 
@@ -70,6 +85,33 @@ factory resume --thread my-first-project
 | `FACTORY_CHECKPOINT_DB_PATH` | `data/checkpoints.sqlite3` | чекпоинты LangGraph |
 | `FACTORY_MAX_PARALLEL_PROJECTS` | `2` | bottleneck — квоты free-tier и внимание владельца |
 | `FACTORY_DAILY_LLM_SPEND_LIMIT_USD` | `5.0` | превышение → гейт SPEND_APPROVAL |
+| `FACTORY_REALITY_LIVE_SEARCH` | `true` | живой поиск аналогов (GitHub/HN/ProductHunt) в RealityFilter |
+| `FACTORY_GITHUB_TOKEN` | — | поднимает лимит GitHub Search (иначе 10 запросов/мин без ключа) |
+| `FACTORY_PITCH_ENABLED` | `true` | pitch-документ после гейта идеи |
+| `FACTORY_DESIGN_CONTRACT_ENABLED` | `false` | приёмка макета внешним судьёй DCE (см. ниже); нужен `node` ≥ 22 и бинарь `dce` |
+| `FACTORY_DCE_BIN` | `dce` | путь/имя бинаря Design Contract Enforcer (пусто/`dce` → берётся из PATH) |
+| `FACTORY_DCE_WIDTHS` | `320,768` | ширины вьюпорта для прогона гейтов (CSV) |
+| `FACTORY_DCE_TIMEOUT_SECONDS` | `180` | таймаут одного вызова `dce` |
+| `FACTORY_DCE_REBASELINE` | `false` | `true` → переснять эталон `visual-diff` (после осознанного изменения макета) |
+| `FACTORY_OUTREACH_ENABLED` | `false` | проспектинг: лиды из карт + письма предприятиям под гейтом `public_comm` (см. ниже) |
+| `FACTORY_OUTREACH_CATEGORY` | `shop=florist` | категория предприятий — тег OSM `key=value` |
+| `FACTORY_OUTREACH_CENTER` / `FACTORY_OUTREACH_AREA` | — | центр поиска `lat,lon` или город для геокодинга |
+| `FACTORY_OUTREACH_LIVE_SEARCH` | `false` | живой запрос к OSM и справочникам (2GIS/Yelp); `false` — детерминированная выборка без сети |
+| `FACTORY_OUTREACH_MAX_LEADS` / `FACTORY_OUTREACH_MAX_SENDS` | `5` / `20` | лидов в работу / предохранитель по числу писем за прогон |
+| `FACTORY_OPTOUT_PATH` | `./data/optout.json` | список отказов (адреса и `*@домен`), кому письма не отправляются; битый файл = запрет отправки |
+| `FACTORY_OUTREACH_SENT_PATH` | `./data/outreach_sent.json` | сквозной журнал отправок между проектами; битый файл = запрет отправки |
+| `FACTORY_OUTREACH_COOLDOWN_DAYS` | `30` | сколько дней одному адресату повторно не пишем |
+| `FACTORY_OUTREACH_DAILY_LIMIT` / `FACTORY_OUTREACH_DOMAIN_LIMIT` | `40` / `3` | писем в сутки всего / одному домену |
+| `FACTORY_OUTREACH_SEND_DELAY_SECONDS` | `0` | пауза между реальными письмами (dry-run не ждёт) |
+| `FACTORY_OUTREACH_ENRICH` | `false` | доставать e-mail с сайта предприятия (`mailto`, страница контактов) |
+| `FACTORY_OUTREACH_ENRICH_TIMEOUT_SECONDS` | `8` | таймаут запроса страницы при обогащении |
+| `FACTORY_OUTREACH_TOTAL_TIMEOUT_SECONDS` | `0` | общий бюджет времени на все зеркала Overpass (`0` → `2 × таймаут`) |
+| `FACTORY_OUTREACH_TWOGIS_API_KEY` / `FACTORY_OUTREACH_YELP_API_KEY` | — | второй источник лидов — справочники 2GIS Catalog API и Yelp Fusion; пусто → источник выключен, сеть не трогается |
+| `FACTORY_PUBLISH_EMAIL_SMTP_HOST` / `_PORT` / `_USER` / `_PASSWORD` | — | ящик для реальной отправки (без host/sender письмо не уходит) |
+| `FACTORY_PUBLISH_EMAIL_FROM` / `_FROM_NAME` | — | адрес и имя отправителя в `From:` |
+| `FACTORY_PUBLISH_EMAIL_SMTP_TLS` | `auto` | `auto` (465 → implicit TLS, иначе STARTTLS) / `starttls` / `ssl` / `none` |
+| `FACTORY_PUBLISH_EMAIL_ACCOUNTS_PATH` | `data/mail_accounts.json` | реестр дополнительных ящиков-отправителей (ротация писем); файл лежит в `data/` (gitignored) — в нём пароли приложений |
+| `FACTORY_UNSUBSCRIBE_SECRET` / `FACTORY_UNSUBSCRIBE_BASE_URL` | — | отписка в один клик: секрет подписи токена и внешний адрес фабрики; пусто → в письме только `mailto:` |
 | `FACTORY_<PROVIDER>__*` | — | ключи/модели провайдеров (Ollama, OpenRouter, Gemini, …) |
 
 ## Гейты (human-in-the-loop)
@@ -79,8 +121,9 @@ factory resume --thread my-first-project
 | Гейт | Когда | Что разблокирует |
 |---|---|---|
 | `IDEA_APPROVAL` | после шорт-листа идей | `approve_idea` |
+| `DESIGN_APPROVAL` | после этапа DESIGN (макет) | `approve_design` — старт разработки |
 | `SPEND_APPROVAL` | платная LLM сверх лимита / платный хостинг | `deploy_paid_hosting`, `enable_paid_provider`, … |
-| `PUBLIC_COMMUNICATION` | публикация контента/ответов клиентам | `publish:*` |
+| `PUBLIC_COMMUNICATION` | публикация контента/ответов клиентам | `publish:*`, `send_to_customer:<lead_id>` |
 | `HOSTING_UPGRADE` | порог трафика (раздел 6.1) | `deploy_paid_hosting` |
 | `KILL_CONTINUE` | ежедневный отчёт (раздел 8.3) | `continue_project` |
 | `HUMAN_ESCALATION` | лимит попыток QA (раздел 5.1) | `manual_fix` |
@@ -89,13 +132,379 @@ factory resume --thread my-first-project
 
 Единственная точка enforcement — [`GateRegistry.require()`](src/factory/services/permissions.py:189). Проверяются **три** условия, нарушение любого → `PermissionDenied`:
 
-1. **класс действия ↔ тип гейта.** Денежные действия (реестр `SPEND_ACTIONS` + эвристика по имени: `*paid*`, `*pay*`, `*purchase*`, `*invoice*`, `*billing*`, `*charge*`, `*subscribe*`, `*top_up*`) требуют одобренного `SPEND_APPROVAL`; публикации (`publish:*`, `reply_customer*`, `dm_customer*`) — одобренного `PUBLIC_COMMUNICATION`. Одобренный гейт идеи **не** разблокирует трату, даже если действие добавлено в его `unlocks`.
+1. **класс действия ↔ тип гейта.** Денежные действия (реестр `SPEND_ACTIONS` + эвристика по имени: `*paid*`, `*pay*`, `*purchase*`, `*invoice*`, `*billing*`, `*charge*`, `*subscribe*`, `*top_up*`) требуют одобренного `SPEND_APPROVAL`; публикации и письма клиентам (`publish:*`, `reply_customer*`, `dm_customer*`, `send_to_customer*`) — одобренного `PUBLIC_COMMUNICATION`. Одобренный гейт идеи **не** разблокирует трату, даже если действие добавлено в его `unlocks`.
 2. **статус.** Гейт `APPROVED` и не истёк.
 3. **`unlocks`.** Действие входит в список разрешённых гейтом.
 
 Чтение и черновики (`read_*`, `list_*`, `draft_*`, `preview_*`, `estimate_*`) тратами не считаются. Действие, не распознанное ни реестром, ни эвристикой, отклоняется fail-closed — новая платная интеграция регистрируется в `FACTORY_SPEND_ACTIONS_EXTRA`, а не проходит «по умолчанию». Каждый отказ пишется в аудит (`gate.denied`).
 
-**Авто-одобрение** (`FACTORY_AUTO_APPROVE_GATES=true`) не пробивает обязательные гейты раздела 0: `SPEND_APPROVAL`, `PUBLIC_COMMUNICATION` и `HOSTING_UPGRADE` всегда остаются `pending` до решения владельца (в аудите — `gate.auto_approve_skipped`). При `FACTORY_ENV=prod` флаг не проходит валидацию конфигурации.
+**Авто-одобрение** (`FACTORY_AUTO_APPROVE_GATES=true`) не пробивает обязательные гейты раздела 0: `SPEND_APPROVAL`, `PUBLIC_COMMUNICATION`, `HOSTING_UPGRADE` и `DESIGN_APPROVAL` всегда остаются `pending` до решения владельца (в аудите — `gate.auto_approve_skipped`). При `FACTORY_ENV=prod` флаг не проходит валидацию конфигурации.
+
+## Проспектинг: карты → лиды → письма (под гейтом владельца)
+
+`FACTORY_OUTREACH_ENABLED=true` включает поиск предприятий на карте и персональные
+письма им. «ИИ пишет сам» означает ровно одно: агент делает всю работу до
+отправки, а письмо уходит только после одобрения владельцем гейта
+`PUBLIC_COMMUNICATION`, в котором перечислены адресаты.
+
+1. **Карта** — [`services/places.py`](src/factory/services/places.py): OpenStreetMap
+   (Overpass API + Nominatim), бесплатно и без ключа, поэтому `SPEND_APPROVAL` не
+   нужен. Категория — тег OSM (`FACTORY_OUTREACH_CATEGORY=shop=florist`), район —
+   `FACTORY_OUTREACH_CENTER=lat,lon` или `FACTORY_OUTREACH_AREA=Казань`. Тег
+   проверяется строго (`key=value`), так что подставить что-то в QL-запрос нельзя;
+   сеть изолирована — ошибка или таймаут дают пустой список и запись в лог.
+   Публичный Overpass часто отвечает 502 «at capacity», поэтому адрес перебирается
+   по списку зеркал (`overpass-api.de` → `lz4.overpass-api.de` → `maps.mail.ru`):
+   пока одно не ответило, тот же QL уходит на следующее. Время на весь перебор
+   ограничено общим бюджетом (`FACTORY_OUTREACH_TOTAL_TIMEOUT_SECONDS`, по
+   умолчанию `2 × таймаут`), иначе три мёртвых зеркала стоили бы три таймаута.
+2. **Второй источник — справочники 2GIS и Yelp** —
+   [`services/directories.py`](src/factory/services/directories.py): в OSM у
+   половины предприятий нет ни сайта, ни телефона, а в справочниках они есть.
+   `DirectorySource` опрашивает 2GIS Catalog API 3.0
+   (`FACTORY_OUTREACH_TWOGIS_API_KEY`: название, адрес, телефон, сайт, точка на
+   карте) и Yelp Fusion (`FACTORY_OUTREACH_YELP_API_KEY`: название, адрес,
+   телефон, ссылка на карточку — e-mail там не публикуется, поэтому такие лиды
+   идут с каналом `phone`), добавляет их к найденным на карте и дозаполняет
+   **только пустые** поля уже найденных карточек. Совпадение проверяется по
+   нормализованному названию, поэтому контакты чужого бизнеса не подмешиваются, а
+   атрибуция (`license`, `source_url`) остаётся в карточке. Ключей нет или
+   `FACTORY_OUTREACH_LIVE_SEARCH=false` — источник выключен и
+   сеть не трогается вовсе; любая ошибка справочника даёт пустой список и запись
+   в лог: граф продвижения не роняется из-за чужого API.
+   **Бесплатный демо-ключ 2GIS** (личный кабинет `platform.2gis.ru` →
+   «Create a Demo Key», живёт месяц) отдаёт название, адрес, координаты и
+   `source_url`, но не `contact_groups`: телефон, сайт и e-mail приходят пустыми.
+   Такой лид остаётся без канала связи (`channel_unsupported`) и в отправку не
+   попадает — контакты в ответе требуют платной подписки. Yelp Fusion покрывает
+   США и Канаду и по РФ не работает, но и завести аккаунт разработчика из РФ
+   нельзя: форма требует hCaptcha, а после пройденной капчи сервер отвечает
+   «Sorry, you are not eligible to sign up for Yelp» (отказ по стране/eligibility).
+   С зарубежным IP (VPN) вход через Google проходит до шага «Nice to meet you»,
+   но отправку формы всё равно съедает антибот DataDome
+   (`js.datadome.co/tags.js`, cookie `datadome`): Yelp отвечает
+   «Are you a human? Please complete the bot challenge below» — и в
+   автоматизированном браузере, и в обычном Chrome владельца. Поля токена
+   (`g-recaptcha-response` / `h-captcha-response`) лежат вне `<form>` и
+   заполняются только JS в момент решения, а сам токен живёт ~2 минуты и
+   обнуляется при закрытии окна челленджа. Попытка «Log in» тем же
+   Google-аккаунтом уводит на тот же экран регистрации: аккаунта нет и войти
+   нечем. Ключ Fusion добывается только вручную из обычного браузера с чистым
+   зарубежным (не дата-центровым) IP; без него источник выключен и лиды берутся
+   из OSM и 2GIS.
+3. **Лид** — [`domain/lead.py`](src/factory/domain/lead.py): публичная карточка
+   предприятия, стабильный `lead_id` (`lead-<sha1[:12]>` — ID не «переезжает» при
+   resume), канал связи (`email` / `website_form` / `phone`) и атрибуция
+   (`source_url`, `license=ODbL 1.0`). Лид без канала связи в работу не попадает.
+   Дубли отсекаются и по карточке (название + адрес), и по e-mail — сеть из двух
+   точек в OSM не получит два письма на один адрес; если тега `addr:city` нет,
+   город берётся из `FACTORY_OUTREACH_AREA`.
+4. **Письмо и шаблоны по категориям** —
+   [`agents/prospector.py`](src/factory/agents/prospector.py),
+   [`services/templates.py`](src/factory/services/templates.py): текст по карточке
+   лида (LLM, схема `OutreachMessage`; при сбое — детерминированный шаблон).
+   Каркас письма выбирается по категории предприятия: 13 шаблонов (`florist`,
+   `cafe`, `bakery`, `beauty`, `auto`, `retail`, `services`, `clinic`, `fitness`,
+   `pets`, `hotel`, `craft`, `it`) плюс `default`, с алиасами под OSM-теги
+   (`shop=florist`, `healthcare=dentist`) и под справочники (`florists`,
+   `beautysvc`, `dentists`). Шаблон работает дважды: как рамка промпта для LLM и
+   как фолбэк, который дозаполняет «половину» ответа модели (только тема или
+   только текст). В каждом письме обязательны строка «отписаться», заголовки
+   `List-Unsubscribe` / `List-Unsubscribe-Post` и раскрытие, что текст подготовлен
+   ИИ.
+5. **Обогащение контактов** — [`services/enrichment.py`](src/factory/services/enrichment.py):
+   `FACTORY_OUTREACH_ENRICH=true` включает детерминированный (без LLM) разбор
+   сайта предприятия: сначала `mailto:` на главной, затем страницы контактов
+   (ссылки вида contact/контакты/about и известные пути `/contact`, `/contacts`).
+   Служебные адреса (`noreply@`, `abuse@`, `sentry.io`, `example.com`) отсеиваются,
+   а происхождение адреса видно в карточке: `email_source` = `osm` / `website` /
+   `contact_page`. Сеть изолирована: ошибка скачивания → лид без изменений.
+6. **Разрешение** — `growth_node` кладёт в `unlocks` гейта по одному
+   `send_to_customer:<lead_id>` на адресата; список получателей виден владельцу в
+   `context["leads"]`. Черновик и unlock получают только предприятия с
+   корпоративным e-mail — лиды с `website_form`/`phone` остаются в списке для
+   владельца, но разрешения на них не выдаётся. Гейт human-only: авто-одобрение
+   на него не действует.
+7. **Отправка** — `publish_node` проверяет `GateRegistry.require(gate, действие)` по
+   каждому лиду: без unlock письма нет. Журнал `outreach_log` честный: `sent`
+   (без SMTP — `dry_run=true`, только аудит), `denied`, `suppressed`,
+   `channel_unsupported` (писать некуда), `duplicate` (этому адресату уже писали —
+   общий журнал), `throttled` (исчерпан лимит на сутки или на домен) и `error`;
+   уже отправленные лиды при resume пропускаются.
+8. **Почта, сквозной журнал и троттлинг** — [`services/mail.py`](src/factory/services/mail.py):
+   один SMTP-путь для всех агентов: TLS по порту (465 → implicit, иначе STARTTLS),
+   перебор только 465↔587 и только при сетевой ошибке до DATA, флаг `delivered`
+   (сбой `QUIT` не приводит к повторному письму), `Message-ID`/`Date` и
+   человеческие подсказки в ошибках (пароль приложения, заблокированные облаком
+   порты). TLS-контекст берётся с корневыми сертификатами: если в интерпретаторе
+   их нет (macOS с python.org-сборкой без «Install Certificates.command»), он
+   подставляет бандл `certifi` — иначе письмо падало бы
+   `CERTIFICATE_VERIFY_FAILED` ещё до логина. [`services/sentlog.py`](src/factory/services/sentlog.py) ведёт
+   `data/outreach_sent.json` — сквозной журнал между проектами (по образцу
+   `OptOutStore`: атомарная запись, кэш по mtime, fail-closed на битом файле).
+   Лимиты общие для всех проектов: `FACTORY_OUTREACH_COOLDOWN_DAYS` (одному
+   адресату повторно не пишем), `FACTORY_OUTREACH_DAILY_LIMIT` (всего в сутки),
+   `FACTORY_OUTREACH_DOMAIN_LIMIT` (одному домену) и
+   `FACTORY_OUTREACH_SEND_DELAY_SECONDS` (пауза между письмами — только после
+   реальной отправки, dry-run не ждёт).
+9. **Пул ящиков-отправителей** — [`services/mail.py`](src/factory/services/mail.py):
+   один ящик на холодную рассылку быстро упирается в суточный лимит провайдера и в
+   спам-фильтры, поэтому `MailPool` раздаёт письма нескольким ящикам из реестра
+   `data/mail_accounts.json` (`FACTORY_PUBLISH_EMAIL_ACCOUNTS_PATH`; основной ящик
+   по-прежнему берётся из `FACTORY_PUBLISH_EMAIL_*`). Ящик выбирается по
+   фактической нагрузке за сутки из общего журнала (`count_today_sender`: dry-run и
+   ошибки не считаются), при равенстве — первый в списке, то есть round-robin без
+   отдельного состояния. Журнал `outreach_sent.json` остаётся один на все ящики, и
+   каждая запись помнит `sender` — видно, с какого ящика ушло письмо.
+10. **Список отказов (opt-out)** — [`services/optout.py`](src/factory/services/optout.py):
+   `data/optout.json` (`FACTORY_OPTOUT_PATH`) с отказами по адресу и по домену
+   (`*@shop.ru`). Проверяется при подборе лидов и перед каждой отправкой; файл
+   переживает перезапуск. Битый файл — запрет отправки (fail-closed), а не
+   «отправим на всякий случай».
+11. **Отписка в один клик** — [`services/unsubscribe.py`](src/factory/services/unsubscribe.py)
+    и `GET/POST /api/unsubscribe`: при заданных `FACTORY_UNSUBSCRIBE_SECRET` и
+    `FACTORY_UNSUBSCRIBE_BASE_URL` в письме появляется ссылка
+    `https://<хост>/api/unsubscribe?t=<токен>` в `List-Unsubscribe` и заголовок
+    `List-Unsubscribe-Post: List-Unsubscribe=One-Click` (RFC 8058) — почтовый
+    клиент отписывает адресата одним POST, без браузера и без человека.
+    Токен — `v1.<base64url(email)>.<hex HMAC-SHA256>`: подменить адрес нельзя,
+    секрет в письмо не попадает. `POST` гасит токен в `OptOutStore` — тот же
+    список отказов, что и ручной отказ (fail-closed, переживает перезапуск,
+    идемпотентно); `GET` показывает страницу подтверждения и ничего не меняет
+    (сканеры ссылок в антивирусах не отпишут клиента). Эндпоинт публичный: он вне
+    проверки API-ключа, потому что почтовому клиенту неоткуда взять Bearer.
+12. **Видимость** — контекст гейта, `factory leads --thread X [--json]`,
+   `GET /api/outreach/{project}` (лиды, черновики, журнал, гейты
+   `send_to_customer`, счётчики, список отказов и общий журнал `sent_log`); те же
+   поля есть в `GET /api/threads/{id}`, а в веб-дашборде — раздел «Проспектинг».
+
+```bash
+FACTORY_OUTREACH_ENABLED=true
+FACTORY_OUTREACH_CATEGORY=amenity=cafe
+FACTORY_OUTREACH_AREA=Казань
+FACTORY_OUTREACH_LIVE_SEARCH=true          # живой запрос к OSM и 2GIS/Yelp
+FACTORY_PUBLISH_EMAIL_SMTP_HOST=smtp.example.com
+FACTORY_PUBLISH_EMAIL_SMTP_PORT=587
+FACTORY_PUBLISH_EMAIL_USER=owner@example.com
+FACTORY_PUBLISH_EMAIL_PASSWORD=<пароль приложения>
+FACTORY_PUBLISH_EMAIL_FROM=owner@example.com
+FACTORY_UNSUBSCRIBE_SECRET=<openssl rand -hex 32>   # ссылка отписки в List-Unsubscribe
+FACTORY_UNSUBSCRIBE_BASE_URL=https://factory.example.com
+factory mail-test --probe-only             # долетает ли SMTP, без письма
+factory mail-test --all --login-only       # пускает ли сервер пароль приложения (AUTH, без письма)
+factory mail-test --to owner@example.com   # одно живое письмо себе
+factory mail-test --all --probe-only       # SMTP каждого ящика из пула
+factory run
+factory leads                              # лиды, черновики писем, журнал отправок
+factory gate list                          # найти public_comm со списком адресатов
+factory gate decide <gate_id> --approve    # разрешение = одно решение владельца
+factory resume
+```
+
+Ответившему «отпишитесь» достаточно добавить адрес в список отказов — письма
+этому адресату (или всему домену `*@shop.ru`) больше не уйдут:
+
+```bash
+python -c "from factory.services.optout import OptOutStore; \
+OptOutStore('data/optout.json').suppress('owner@shop.ru', source='ответ на письмо')"
+```
+
+### Несколько ящиков-отправителей
+
+Ротация включается одним файлом `data/mail_accounts.json` (путь —
+`FACTORY_PUBLISH_EMAIL_ACCOUNTS_PATH`): основной ящик остаётся в `.env`, остальные
+перечисляются в реестре. Пароли приложений лежат только здесь — `data/` в
+`.gitignore`, поэтому в репозиторий они не попадают. Поля `host`/`port`/`sender`
+можно опустить — тогда берутся значения по умолчанию (порт 587) и адрес из
+`user`/`from`; `sender_name` — имя в `From:`. Флаг `"enabled": false` выводит
+ящик из ротации, не удаляя запись: так его выключают, пока нет пароля приложения
+(проверить логин — `factory mail-test --all --login-only`).
+
+```json
+{
+  "version": 1,
+  "accounts": [
+    {"host": "smtp.yandex.ru", "port": 465, "user": "gafur.adm09adm@yandex.ru",
+     "from": "gafur.adm09adm@yandex.ru", "password": "<пароль приложения>",
+     "sender_name": "Владелец"},
+    {"host": "smtp.gmail.com", "port": 587, "user": "gafur.adm.main@gmail.com",
+     "from": "gafur.adm.main@gmail.com", "password": "<пароль приложения>"},
+    {"host": "smtp.gmail.com", "port": 587, "user": "gafur.adm09adm@gmail.com",
+     "from": "gafur.adm09adm@gmail.com", "password": "<пароль приложения>"},
+    {"host": "smtp.gmail.com", "port": 587, "user": "amirkad62@gmail.com",
+     "from": "amirkad62@gmail.com", "password": "<пароль приложения>"}
+  ]
+}
+```
+
+Gmail и Яндекс принимают только **пароль приложения** (обычный пароль аккаунта
+отклоняется; у Gmail он выдаётся при включённой двухфакторной аутентификации).
+Проверка всего пула одной командой:
+
+```bash
+factory mail-test --all --probe-only            # долетает ли SMTP у каждого ящика
+factory mail-test --all --login-only            # пароль приложения принят (AUTH + NOOP)
+factory mail-test --all --to owner@example.com  # живое письмо с каждого ящика
+```
+
+Живой пробник поиска (ручной, не тест) — геокодинг города, запрос к Overpass через
+зеркала, карточки с контактами и атрибуцией, проверка кэша по QL:
+
+```bash
+python scripts/_outreach_live_probe.py Казань --category shop=florist --limit 5 --radius-m 4000
+```
+
+## Этапы DESIGN и VERIFICATION
+
+Граф расширен двумя этапами вокруг разработки:
+
+```
+ideation → [IDEA_APPROVAL] → pitch → design → [DESIGN_APPROVAL] → planning → execution → qa → verification → reporting
+```
+
+**DESIGN** ([`agents/designer.py`](src/factory/agents/designer.py)) — до написания кода создаёт макет: `design.json` (DesignSpec: экраны, токены, компоненты), `figma.json` (Figma-совместимый документ) и `design-preview.html` (статичный превью). Утверждённый макет передаётся исполнителю как контекст задачи.
+
+**VERIFICATION** ([`agents/verifier.py`](src/factory/agents/verifier.py)) — независимый агент, который **обязан** использовать другую модель, чем исполнитель (раздел 5.3). Проверяет:
+
+1. CI-прогон (`pytest`); «no tests ran» — не провал, а `info`-находка;
+2. соответствие макету — вердикт гейтов DCE, а без него — критерии `conformance_criteria` (теги, токены); даёт `design_conformance_pct`;
+3. соответствие исходной идее (SpecAudit);
+4. полноту задач по `state.json`.
+
+Вердикт детерминирован: `critical`/`error` → `failed`, только `warning`/`info` → `passed`. При `failed` деплой блокируется. Отчёт сохраняется в `verification_report.json` и доступен в веб-интерфейсе.
+
+## Приёмка макета: Design Contract Enforcer (DCE)
+
+Самоотчёт «макет соответствует» ничего не стоит: `conformance_criteria` пишет тот же
+LLM, что рисовал макет, а grep по файлам путает `<h1>` в шапке сайта с заголовком
+экрана. Поэтому макет судит **внешний детерминированный судья** —
+[`services/design_contract.py`](src/factory/services/design_contract.py), обёртка над
+`dce` (проект `aidesign`): десять чистых гейтов — `forbidden`, `contrast`, `spacing`,
+`type`, `content`, `overflow`, `alignment`, `a11y`, `visual-diff`, `states`.
+
+Включение: `FACTORY_DESIGN_CONTRACT_ENABLED=true` + `dce` в `PATH`:
+
+```bash
+npm i -g --prefix ~/.npm-global @design-contract-enforcer/cli    # сам CLI (нужен node >= 22)
+cp scripts/dce.sh ~/.local/bin/dce && chmod +x ~/.local/bin/dce  # обёртка: находит node 22
+```
+
+Обёртка [`scripts/dce.sh`](scripts/dce.sh) нужна из-за шебанга `#!/usr/bin/env node`:
+в PATH может стоять 21-й node, а в нём нет `node:sqlite` — CLI падает с
+`ERR_UNKNOWN_BUILTIN_MODULE`. Обёртка сама находит `node` ≥ 22 и берёт CLI оттуда,
+где он свежее: сначала из собранного монорепо aidesign (`DCE_AIDESIGN_DIR`), иначе
+из npm-копии (`~/.npm-global`, переопределяется `DCE_NPM_PREFIX`) — то есть работает
+и на машине без aidesign. `FACTORY_DCE_BIN` при этом не нужен. По умолчанию приёмка
+выключена — 441 тест и CI работают без node и headless-браузера.
+
+Что происходит на этапе DESIGN:
+
+1. **Контракт из макета, без LLM.** `build_contract()` превращает `DesignSpec`
+   в `tokens.json` и `rules.json` ровно в той форме, которую принимает схема DCE:
+   все семь групп (`version`, `color`, `space`, `fontSize`, `radius`, `shadow`,
+   `breakpoint`), цвета — вложенными ролями `color.<группа>.<имя>` (`text.primary`,
+   `accent.on`, `border.subtle`), размеры — объектами DTCG (`{"$value": "16px"}`).
+   Имена ролей и ступеней диктуют React-примитивы DCE (`--color-accent-on`,
+   `--space-sm`, `--shadow-sm`): своей шкалой их не заменить. Палитра приводится
+   к читаемым по WCAG AA парам (4.5 — текст, 3.0 — рамки и разделители), и каждое
+   такое исправление попадает в `notes` → `build_issues` отчёта, как и токены
+   макета, которым в контракте места нет (`font`).
+2. **Спека экрана из макета.** `build_artifact_spec()` даёт `artifact.spec`
+   (`Box`/`Stack`/`Card`/`Heading`/`Text`/`Divider`), только компоненты и пропсы
+   контракта, без инлайн-стилей. Значения пропсов-токенов идут **без префикса
+   группы** (`tone: "text.primary"`, `padding: "md"`, `size: "lg"`):
+   `validateSpec` приписывает `tokenGroup` сам, а гейт `contrast` читает пропс как
+   `color.<значение>`. Текст обрезается до `content.maxLength` и чистится от
+   пробелов по краям: гейт `content` бракует и «TODO», и `"  текст  "`.
+3. **Прогон судьи.** `dce baseline --manifest … --contract …` снимает эталон
+   **один раз**, дальше каждый прогон идёт только `dce screens --contract …
+   --manifest … --out …` и сравнивает актуальную спеку с этим эталоном. Эталон
+   заморожен намеренно: переснимай его каждый прогон — и `visual-diff` сравнивал бы
+   спеку саму с собой. Изменился макет — гейт покажет процент расхождения пикселей
+   (`--rebaseline` / `FACTORY_DCE_REBASELINE=true` принимает изменение и переснимает
+   эталон). Файлы входа/выхода — `design-contract/` в каталоге проекта
+   (`tokens.json`, `rules.json`, `specs/`, `manifest.json`, `baseline/`,
+   `report.json`, `shots/`).
+4. **Вердикт** ([`domain/design_contract.py`](src/factory/domain/design_contract.py))
+   ложится в `state["design_contract"]`, в аудит (`design contract: pass|fail|error`),
+   в контекст гейта `DESIGN_APPROVAL` и в отчёт верификатора.
+
+`requiredStates` объявляет шесть состояний. `empty`, `long-text` и `rtl` harness DCE
+выводит из спеки, `overflow` закрывает гейт на ширине 320px, а `loading` и `error`
+требуют авторского варианта в `spec.states` — `build_artifact_spec()` кладёт их сам
+(`Box` с двумя строками ожидания и `Box` с заголовком, причиной и кнопкой
+«Повторить»). Дерево варианта обязано отличаться от основной спеки и от соседнего
+состояния: одинаковое дерево DCE отвергает как «состояние не описано», а
+объявленное состояние без варианта даёт гейту `states` `error`, а не проверку.
+
+Живой прогон (`dce` из PATH, node ≥ 22 + headless Chrome): макет из Design-агента
+проходит 10 гейтов из 10 и все шесть состояний (`empty`, `overflow`, `long-text`,
+`rtl`, `loading`, `error`). Повторный прогон берёт эталон из прошлого прогона;
+правка текста экрана краснит `visual-diff` (6.55% пикселей на 320px, 0.29% на
+768px), `--rebaseline` принимает новую версию макета. Макет с плейсхолдером «TODO»
+в заголовке краснеет (`content` + `states`, 80% гейтов, дефекты с JSON Pointer) —
+судья `pass` не штампует.
+
+| Вердикт | Значение | Что делает фабрика |
+|---|---|---|
+| `pass` | все гейты зелёные | `design_conformance_pct` = доля пройденных гейтов |
+| `fail` | есть нарушения контракта | вердикт в `DESIGN_APPROVAL`, `error`-находки в верификаторе |
+| `error` | проверка не состоялась (нет эталона/браузера/правила) | `warning` + запись в `errors`; это **не** зелёный |
+| `skipped` | флаг выключен или `dce` не найден | предупреждение в верификаторе, дальше работает прежняя эвристика |
+
+Гейты DCE **не** останавливают граф: красный вердикт — это данные для человека на
+гейте `DESIGN_APPROVAL`, а не запрет на разработку. `dce run`/`dce eval` (LLM внутри
+цикла автора) фабрика не вызывает: все расходы на LLM идут через `BudgetRouter`.
+
+Ручная приёмка макета проекта (без графа) — команда `dce-check`: берёт
+`design.json` из каталога проекта, печатает гейты, состояния и дефекты; код
+возврата 0 — `pass`, 1 — `fail`/`error`, 2 — нет макета или `dce`:
+
+```bash
+factory dce-check my-project
+factory dce-check my-project --rebaseline   # принять изменившийся макет
+factory dce-check my-project --json         # отчёт целиком в JSON (для CI)
+
+# фейковый судья для тестов/отладки — пишет отчёт в --out
+pytest tests/test_design_contract.py -q
+```
+
+## Нишевая стратегия, живой поиск аналогов и pitch
+
+**Скауты с разной «оптикой»** ([`agents/ideation.py`](src/factory/agents/ideation.py)): `grok` ищет узкую боль, `gpt` — рыночную неэффективность и издержки, `claude` — инфраструктурный слой. Идеи с одинаковым нормализованным title отсекаются (дедупликация до попадания в шорт-лист).
+
+**Бюджет на идеацию.** Каждый скаут проходит через `BudgetRouter.assign()`: квоты free-tier расходуются так же, как в исполнении. Если нужна платная модель, скаут **не вызывается** — создаётся гейт `SPEND_APPROVAL`, а при resume уже существующий гейт переиспользуется (без дублей).
+
+**Живой RealityFilter** ([`services/reality_filter.py`](src/factory/services/reality_filter.py)): вместо эвристик — запросы к GitHub Search (`"фраза" in:name,description`), HN Algolia (`nbHits`) и Product Hunt (`topics(query:)`, только с токеном; посты в API v2 текстом не ищутся). Ответы кэшируются (`FACTORY_REALITY_CACHE_TTL_SECONDS`), любая сетевая ошибка изолирована: идея проверяется эвристиками, пайплайн не падает. Число аналогов >= `FACTORY_DUP_THRESHOLD` → идея отсеивается.
+
+**Нишевый тезис в самой идее** ([`domain/idea.py`](src/factory/domain/idea.py)): `Idea.niche` — `NicheThesis`:
+
+| Блок | Что требует фабрика |
+|---|---|
+| Рвы (`moats`) | 2+ естественных преимущества: данные, сеть, бренд, издержки, дистрибуция, интеграции + почему они держатся |
+| Масштабируемость | `moats_hold_scaling`, `scaling_barrier` — рвы не исчезают при росте |
+| Рынок | `market_width` (сколько сегментов/каналов) и `market_depth` (частота использования) |
+| Издержки | `cost_advantage`, `cost_gap_pct` — на сколько дешевле конкурентов |
+| Вытеснение | `displacement_plan` — как выдавливаем конкурентов ценой |
+| Платформа | `platform_layer`, `platform_lock_in` — становимся нижним слоем для всех, кто заходит в нишу после нас |
+| Аудитория | `audience`: сегмент, размер, достижимые каналы, доля платящих |
+| Фазы | `phases` pre_seed → seed → a → b → c: цель, `must_do`, KPI, капитал |
+
+Детерминированная оценка: `niche_score()` (рвы 30 %, фазы 15 %, издержки 15 %, масштабируемость/платформа 20 %, рынок/вытеснение 20 %), а ранжирование идёт по `opportunity_score = rank_score * (0.5 + niche_score)`: идея без проработанной ниши теряет половину веса.
+
+**Pitch-документ** ([`agents/pitch.py`](src/factory/agents/pitch.py)): поток `ideation → [IDEA_APPROVAL] → pitch → design → …`. После одобрения идеи и **до** макета создаётся `pitch.json` + `pitch.md` в каталоге проекта: проблема, решение, аудитория, TAM/SAM/SOM, рвы, бизнес-модель, go-to-market, таблица фаз с капиталом, запрос денег, риски и слайды. Фазы в deck сливаются с `Idea.niche.phases` (ниша — источник правды по лестнице pre_seed→C). Если модель недоступна, deck собирается детерминированно из `Idea.niche` — презентация не блокирует разработку продукта.
+
+**Сверка со стадиями после запуска** ([`domain/phase_review.py`](src/factory/domain/phase_review.py)): аналитика не заканчивается отчётом. `reporting_node` и `strategy_node` каждый цикл заново сверяют живые метрики (Plausible/Stripe/`metrics.json`) с KPI текущей стадии:
+
+| Вердикт | Условие | Что делает фабрика |
+|---|---|---|
+| `no_phases` | в состоянии нет фаз | пишет «фазы не заданы», ранжирование без изменений |
+| `behind` | метрики нет, KPI не сопоставлен, негативный sentiment | `iterate` — задачи в execution |
+| `on_track` | KPI не выполнен, но данные есть | продолжает стадию |
+| `ready_to_advance` | все KPI текущей стадии выполнены | `next_phase` указывает следующую, гейт `KILL_CONTINUE` видит `phase_review` |
+| `completed` | пройдены все стадии, KPI C выполнен | фиксирует завершение лестницы |
+
+KPI-строка парсится детерминированно (`mrr|arr|revenue`, `dau|users`, `conversion|cr`, `retention`; суффиксы `k/m`, `%` → доля). Стадию нельзя «объявить пройденной» из LLM: вердикт считает код, а `phase_review` попадает в `state`, в `StrategyReport.to_gate_context()` и в текст отчёта.
 
 ## Веб-интерфейс
 
@@ -106,16 +515,21 @@ factory web --host 127.0.0.1 --port 8000
 # → http://127.0.0.1:8000
 ```
 
-Возможности:
+Возможности («Control Room», тёмная/светлая тема):
 
-| Вкладка | Что можно делать |
+| Раздел | Что можно делать |
 |---|---|
-| Потоки | запуск нового потока, resume, детали (задачи, файлы, идеи, отчёт, аудит-лог), деплой |
-| Гейты | список всех гейтов, approve/reject с комментарием |
-| Сигналы | свежие тренды Hacker News / GitHub / Product Hunt |
-| Конфигурация | публичная часть настроек (без секретов) |
+| Overview | KPI-карточки, запуск потока (sync или async с job-поллингом), поиск/фильтры потоков, автообновление |
+| Gates | все гейты, approve/reject с комментарием |
+| Signals | свежие тренды Hacker News / GitHub / Product Hunt |
+| Metrics | латентность и коды ответов по эндпоинтам |
+| Settings | tenant_id, API-ключ, admin-токен (хранятся только в `localStorage`), перечитывание конфигурации |
 
-REST API: `/api/health`, `/api/config`, `/api/threads`, `/api/threads/<id>`, `/api/threads/run`, `/api/threads/resume`, `/api/gates`, `/api/gates/<id>/decide`, `/api/signals`, `/api/deploy`, `/api/marketing/<project>`. Интерактивная документация — `/docs` (Swagger UI).
+Клик по потоку открывает панель с вкладками: сводка и прогресс, рынок и ERRC
+(Голубой океан), задачи, гейты, артефакты (файлы, маркетинг-кит, публикация),
+аудит-лог; оттуда же resume и деплой.
+
+REST API: `/api/health`, `/api/config`, `/api/threads`, `/api/threads/<id>`, `/api/threads/run`, `/api/threads/resume`, `/api/gates`, `/api/gates/<id>/decide`, `/api/signals`, `/api/deploy`, `/api/marketing/<project>`, `/api/unsubscribe` (публичная отписка в один клик — вне проверки API-ключа). Интерактивная документация — `/docs` (Swagger UI).
 
 ## Тесты
 
@@ -123,16 +537,265 @@ REST API: `/api/health`, `/api/config`, `/api/threads`, `/api/threads/<id>`, `/a
 pytest
 ```
 
-Покрыто: модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика).
+Тесты герметичны: [`tests/conftest.py`](tests/conftest.py) на время сессии отключает чтение `.env`, поэтому значения приходят только из `os.environ`, который выставляют сами тесты. Рабочие ключи 2GIS/Yelp и включённый живой поиск в `.env` владельца на прогон не влияют.
+
+Покрыто (552 теста): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике).
 
 ## Дорожная карта (из спецификации)
 
 - [x] **Фаза 0** — LangGraph + checkpointing, Notion-интеграция (snapshot-режим), гейты
 - [x] **Фаза 1** — Idea Scout (JSON), дедупликация, Planning Council (граф задач)
 - [x] **Фаза 2 (фундамент)** — Budget Router, исполнители с `state.json`, QA-совет
-- [ ] Фаза 3 — реальный хостинг, агрегатор метрик, ежедневные отчёты
-- [ ] Фаза 4 — Growth-слой (публикация через гейт)
-- [ ] Фаза 5 — multi-tenant SaaS (после 2–3 успешных проектов)
+- [x] **Фаза 2.5 (e2e-валидация)** — сквозной прогон на реальном проекте
+  (`data/projects/real-e2e-01`): 21/21 `test_spec` зелёные, независимый
+  верификатор с `_relax_grep_quotes` (кавычки JS-ключей, хеши Vite,
+  `psql $DATABASE_URL`, кириллица в PDF)
+- [x] **Фаза 3 (фундамент)** — `Deployer` (Netlify/Vercel, dry-run без токена),
+  `MetricsAggregator` (metrics.json → Plausible → deploy_only → none),
+  ежедневный отчёт с явной пометкой «метрики не собраны»
+- [x] **Фаза 3 (git push)** — `GitService.push()` + `FACTORY_GIT_REMOTE_URL`:
+  код пушится в remote до деплоя, чтобы хостинг собирал запушенный коммит;
+  ошибки push не роняют граф (`state.git_push.error`)
+- [x] **Фаза 3 (Vercel REST)** — сбор файлов с учётом `.gitignore`, лимитов
+  (100 файлов / 5 МБ) и пропуском бинарников; убран ложный `teamId=project_id`
+- [x] **Фаза 3 (Notion upsert)** — `sync_task_graph` и `update_task_statuses`
+  больше не создают дубли: Project ищется по имени, задачи обновляются через
+  `PATCH /v1/pages/{id}` вместо повторного `POST`
+- [x] **Фаза 3 (реальный трафик)** — Plausible Stats API: `FACTORY_PLAUSIBLE_API_KEY`
+  + `_SITE_ID` → DAU и конверсия `/signup`; ошибки сети изолированы (фолбэк,
+  исключение наружу не выходит)
+- [x] **Фаза 4 (фундамент)** — Growth-слой: `growth_node` создаёт гейт
+  `PUBLIC_COMMUNICATION`, `publish_node` публикует только при APPROVED
+  (иначе `PermissionDenied`), аудит-запись в `state.published`
+- [x] **Фаза 4 (Telegram)** — реальный коннектор публикации: `FACTORY_PUBLISH_TELEGRAM_TOKEN`
+  + `_CHAT_ID` → `sendMessage` после APPROVED гейта; ошибки сети не роняют граф
+- [x] **Фаза 4 (email)** — SMTP-коннектор: `FACTORY_PUBLISH_EMAIL_SMTP_HOST/_PORT/_USER/`
+  `_PASSWORD/_FROM/_TO` → `send_message` (`publish:email`) после APPROVED гейта;
+  STARTTLS для 587, SSL для 465; ошибки SMTP уходят в `published[].error`
+  (уходят в `published[].error`), AI-раскрытие дописывается в текст
+- [x] **Фаза 3 (cron-отчёты)** — `factory report --thread X [--notify]`:
+  read-only снимок метрик + рекомендация `ReportAgent`, гейт не создаётся
+- [x] **Фаза 3 (Stripe)** — `FACTORY_STRIPE_API_KEY` → MRR (нормализация
+  day/week/month/year) и retention (доля активных подписок за 30 дней);
+  комбинируется с Plausible в одном снимке, ошибки изолированы
+- [x] **Фаза 3 (пагинация)** — Stripe (`has_more`/`starting_after`) и Notion
+  (`has_more`/`next_cursor`): >100 подписок и >100 задач больше не теряются;
+  частичный сбой второй страницы сохраняет уже собранное
+- [x] **Фаза 3 (кэш метрик)** — `FACTORY_METRICS_CACHE_TTL_SECONDS`:
+  TTL-кэш живых метрик для веб-дашборда; `metrics.json` главнее кэша,
+  `none`/`error` не кэшируются, есть `invalidate_cache()`
+- [x] **Фаза 5 (изоляция тенантов)** — `FACTORY_TENANT_ID`: `workdir_root`,
+  `gates_dir`, `checkpoint_db_path` сдвигаются в `data/tenants/<slug>/`;
+  slug валидируется (`[a-z0-9_-]`, ≤64), путь за пределы `data/tenants` невозможен
+- [x] **Фаза 5 (настройки на тенанта)** — `get_tenant_settings(slug)` с кэшем
+  по slug + `create_factory_graph(tenant_id)`: один процесс обслуживает
+  несколько тенантов, у каждого свои хранилища
+- [x] **Фаза 5 (резолв тенанта в HTTP)** — заголовок `X-Tenant-Id`:
+  `settings_for(request)` / `graph_for(request)` во всех эндпоинтах;
+  невалидный slug → 400, потоки и гейты тенантов не пересекаются
+- [x] **Фаза 5 (auth тенантов)** — `FACTORY_TENANT_API_KEYS="slug:key,..."`:
+  `X-Tenant-Id` требует `Authorization: Bearer <key>`; чужой ключ → 401,
+  незарегистрированный тенант → 403, сравнение через `hmac.compare_digest`
+- [x] **Фаза 5 (персист бюджета LLM)** — счётчики трат пишутся в
+  `llm_usage.json` рядом с `workdir_root` (на тенанта): дневной лимит
+  переживает рестарт, чужая дата обнуляет счётчики
+- [x] **Фаза 5 (квота проектов)** — `FACTORY_MAX_PROJECTS_PER_TENANT`:
+  превышение → 429, повторный запуск существующего потока квоту не тратит,
+  квоты тенантов независимы
+- [x] **Фаза 10 (Blue Ocean)** — ERRC-анализ в `MarketAnalysis`:
+  Eliminate (от чего отказаться), Reduce (что снизить ниже стандарта),
+  Raise (что поднять выше), Create (что создать нового); детерминированная
+  оценка и приоритет голубого океана в шорт-листе и гейте идеи
+- [x] **Фаза 11 (DCE)** — приёмка макета внешним детерминированным судьёй
+  (`aidesign`): контракт и спека собираются из `DesignSpec` без LLM, включая
+  авторские состояния `loading`/`error`; `dce baseline` (эталон visual-diff
+  заморожен, переснять — `--rebaseline` / `FACTORY_DCE_REBASELINE=true`) +
+  `dce screens` гоняют десять гейтов и шесть состояний, вердикт идёт в
+  `state.design_contract`, гейт `DESIGN_APPROVAL` и отчёт верификатора; ручная
+  приёмка — `factory dce-check PROJECT [--rebaseline] [--json]`; `dce run`/`dce
+  eval` не вызываются. Живой прогон: 10/10 гейтов и 6/6 состояний, повторный
+  прогон переиспользует эталон, правка макета краснит `visual-diff` (6.55%
+  пикселей на 320px), заглушка `TODO` — 80% и `fail`
+- [x] **Фаза 9 (качество кода)** — исполнитель **и QA** работают в files-режиме
+  (полное содержимое файлов вместо unified-diff); валидация HTML/JSON/Python/JS/CSS
+  до записи; `test_spec` как объективная приёмка каждой задачи; каскад патчей
+  (`--3way`, `fuzz`); fallback-модель для кодинга; верификатор сам валидирует
+  артефакты; планировщик генерирует продуктовые задачи и shell-only `test_spec`
+- [x] **Фаза 7 (swarm-lite)** — рой там, где арбитр объективен:
+  ансамбль анализа рынка (`services/swarm.py`: медиана чисел, объединение
+  рвов/гипотез, ничья → watch), **турнир QA-патчей** (победитель — зелёные
+  тесты, неудачные откатываются), **кворум верификаторов** (finding только
+  большинством, вердикт детерминирован), деградация до 1 агента, отдельная
+  квота `FACTORY_SWARM_BUDGET_CALLS`, метаданные в `state.swarm`
+- [x] **Фаза 6C (стратегия и аналитика)** — `StrategyReport` (KPI, A/B-эксперименты,
+  решения), детерминированный `next_action` (scale/iterate/pivot/stop),
+  `strategy.json` + история периодов, `GET /api/strategy/{project}`,
+  флаг `FACTORY_STRATEGY_ENABLED`
+- [x] **Фаза 6B (петля обратной связи)** — `feedback.jsonl` + `POST /api/feedback`,
+  `FeedbackAnalyst` (боли, запросы, вердикты гипотез, изменения продукта),
+  гейт `product_change` (human-only), изменения добавляются задачами и поток
+  возвращается в `execution`; лимит `FACTORY_FEEDBACK_MAX_CYCLES`
+- [x] **Фаза 6A (анализ рынка)** — `MarketAnalysis` + `MarketAnalyst`:
+  персона, ширина/глубина рынка, TAM/SAM/SOM, конкуренты и рвы, спрос,
+  инвестиционный потенциал, гипотезы; детерминированный market score;
+  market-контекст в гейте `idea_approval` (`FACTORY_MARKET_ANALYSIS_*`)
+- [x] **Фаза 5 (ротация ключей)** — `POST /api/admin/reload-settings` +
+  `X-Admin-Token` (`FACTORY_ADMIN_TOKEN`): сброс кэша настроек тенантов
+  без рестарта; пустой токен -> 403, неверный -> 401 (`hmac.compare_digest`)
+- [x] **Фаза 4+ (Product Hunt)** — токен берётся на
+  [producthunt.com/v2/oauth/applications](https://www.producthunt.com/v2/oauth/applications)
+  (создать приложение → API Key) или через `client_credentials`
+  (`POST https://api.producthunt.com/v2/oauth/token`); кладётся в
+  `FACTORY_PRODUCTHUNT_TOKEN`. Токен нужен только для проверки `viewer`
+  и чтения трендов — создать пост он всё равно не может.
+  `FACTORY_PRODUCTHUNT_PUBLISH_ENABLED=true`
+  добавляет гейту `public_comm` unlock `publish:producthunt`;
+  [`services/producthunt.py`](src/factory/services/producthunt.py:1) собирает
+  launch-пакет с лимитами PH (name ≤40 / tagline ≤60 / description ≤260),
+  пишет `producthunt.json` + `producthunt.md`, проверяет токен GraphQL-запросом
+  `viewer` и отдаёт ссылку на форму `posts/new`. У API v2 **нет** mutation
+  создания поста, поэтому Submit — единственный ручной шаг владельца
+  (статусы `manual_required` / `token_verified` / `token_invalid`)
+- [x] **Фаза 12 (проспектинг)** — «ИИ пишет сам, но только с разрешения владельца»:
+  [`PlacesSource`](src/factory/services/places.py) (OSM Overpass + Nominatim, без
+  ключа и без `SPEND_APPROVAL`, строгий `TAG_RE`, кэш по QL, изоляция сети) →
+  [`Lead`](src/factory/domain/lead.py) (стабильный `lead-<sha1>`, канал связи,
+  атрибуция ODbL) → [`Prospector`](src/factory/agents/prospector.py) (персональное
+  письмо, обязательные opt-out + `List-Unsubscribe` + раскрытие ИИ) → гейт
+  `PUBLIC_COMMUNICATION` с `unlocks=[send_to_customer:<lead_id>]` на адресата →
+  `_publish_outreach` в `publish_node` (по каждому лиду `GateRegistry.require`,
+  отказ — записью `denied` в `outreach_log`, resume письма не дублирует). Плюс
+  [`OptOutStore`](src/factory/services/optout.py) (отказ по адресу и домену,
+  fail-closed на битом файле), честные статусы журнала `suppressed` /
+  `channel_unsupported`, видимость — `factory leads`, `GET /api/outreach/{project}`,
+  перебор зеркал Overpass (официальный API отвечает 502 «at capacity»), дедуп по
+  e-mail и живой пробник [`scripts/_outreach_live_probe.py`](scripts/_outreach_live_probe.py)
+  (прогон в Казани: 6 реальных лидов через зеркало `maps.mail.ru`)
+- [x] **Фаза 12+ (проспектинг до продакшена)** — [`services/mail.py`](src/factory/services/mail.py)
+  (один SMTP-путь: TLS по порту, фолбэк 465↔587, флаг `delivered`, `Message-ID`,
+  `probe_smtp`), [`services/sentlog.py`](src/factory/services/sentlog.py) (сквозной
+  журнал отправок `data/outreach_sent.json` между проектами, fail-closed),
+  троттлинг (пауза между письмами, кулдаун адресата, лимиты в сутки и на домен,
+  статусы `duplicate`/`throttled`), [`services/enrichment.py`](src/factory/services/enrichment.py)
+  (e-mail с сайта: `mailto` + страницы контактов, `email_source`), общий бюджет
+  времени на зеркала Overpass, раздел «Проспектинг» в SPA и живая проверка ящика
+  `factory mail-test`
+- [x] **Фаза 12++ (справочники, шаблоны, ротация ящиков, отписка в один клик)** —
+  второй источник лидов [`services/directories.py`](src/factory/services/directories.py)
+  (2GIS Catalog API + Yelp Fusion, обогащение только пустых полей, совпадение по
+  названию, без ключей источник выключен, ошибки изолированы),
+  [`services/templates.py`](src/factory/services/templates.py) (13 категорийных
+  шаблонов письма: рамка промпта для LLM и детерминированный фолбэк),
+  `MailPool` в [`services/mail.py`](src/factory/services/mail.py) (ротация ящиков из
+  `data/mail_accounts.json` по фактической нагрузке за сутки, `sender` в каждой
+  записи общего журнала), [`services/unsubscribe.py`](src/factory/services/unsubscribe.py)
+  + `GET/POST /api/unsubscribe` (подписанный токен в `List-Unsubscribe`,
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click`, эндпоинт вне API-ключа,
+  `OptOutStore.suppress()` по токену), `factory mail-test --all`
+
+## API для разработчиков
+
+Запуск:
+
+```bash
+export FACTORY_TENANT_API_KEYS="acme:$(openssl rand -hex 16)"
+export FACTORY_REQUIRE_API_KEY=true
+export FACTORY_CORS_ORIGINS="https://your-app.example"
+factory web --host 0.0.0.0 --port 8000
+```
+
+Для реальных провайдеров держите секреты в `.env.real` (он в `.gitignore`),
+а не в `.env`: `.env` автоподхватывается тестами и ломает изоляцию.
+Запуск: `set -a; . ./.env.real; set +a; factory web`.
+
+Каждый вызов (кроме `GET /api/health`):
+
+```bash
+curl -s http://localhost:8000/api/threads \
+  -H "X-Tenant-Id: acme" \
+  -H "Authorization: Bearer $KEY"
+
+curl -s -X POST http://localhost:8000/api/threads/run \
+  -H "X-Tenant-Id: acme" -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"thread_id": "demo", "brief": "нишевый SaaS для логистики"}'
+
+curl -s http://localhost:8000/api/gates?status=pending \
+  -H "X-Tenant-Id: acme" -H "Authorization: Bearer $KEY"
+```
+
+- `GET /openapi.json` / `GET /docs` — OpenAPI 1.0.0 со схемой `BearerAuth`;
+  клиенты можно генерировать через `openapi-generator`.
+- Без `FACTORY_REQUIRE_API_KEY` сервер остаётся открытым для локальной
+  разработки; при `true` любой `/api/*` без пары `X-Tenant-Id` + ключ получает
+  401, а без настроенных ключей — 503 (fail-closed).
+- CORS отвечает только на перечисленные Origin; preflight `OPTIONS` поддержан.
+- Решения по гейтам принимаются только через `POST /api/gates/{id}/decide` —
+  внешний клиент не может обойти human-in-the-loop.
+
+### Ключи, лимиты и версии
+
+```bash
+# slug:key:scopes — read, write, gates:decide
+export FACTORY_TENANT_API_KEYS="ro:$(openssl rand -hex 12):read,ci:$(openssl rand -hex 12):read|write,owner:$(openssl rand -hex 12):read|write|gates:decide"
+export FACTORY_API_RATE_LIMIT_RPS=5
+export FACTORY_API_DAILY_QUOTA=1000
+```
+
+- `/api/v1/...` — алиас на `/api/...`; контракт: `/api/v1/openapi.json`.
+- 429 при превышении лимита, заголовки `X-RateLimit-*` и `Retry-After`.
+- `read`-ключ не может запускать потоки и решать гейты; `gates:decide` — только
+  решение гейтов, а не запуск.
+
+### Асинхронные задания
+
+```bash
+curl -s -X POST http://localhost:8000/api/threads/run-async \
+  -H "X-Tenant-Id: ci" -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"thread_id": "batch-1", "brief": "SaaS для логистики",
+       "webhook_url": "https://hooks.example.com/factory"}'
+# -> 202 {"job_id": "...", "status_url": "/api/jobs/...", "events_url": ".../events"}
+
+curl -s http://localhost:8000/api/jobs/<job_id> \
+  -H "X-Tenant-Id: ci" -H "Authorization: Bearer $KEY"
+
+curl -N http://localhost:8000/api/jobs/<job_id>/events \
+  -H "X-Tenant-Id: ci" -H "Authorization: Bearer $KEY"   # SSE
+```
+
+Webhook получает `{job_id, thread_id, status, error, finished_at}`; приватные
+и локальные адреса отклоняются (базовая SSRF-защита).
+
+### Метрики и логи
+
+- `GET /api/metrics` — `total_requests`, коды ответов, count/avg/p95/max по
+  `METHOD path` (in-memory, окно 500).
+- Каждый ответ содержит `X-Request-Id`; в лог пишется JSON `api_request`
+  с method/path/status/duration_ms.
+
+### Прод-обвязка (TLS, reverse proxy)
+
+```nginx
+server {
+  listen 443 ssl http2;
+  server_name factory.example.com;
+  ssl_certificate     /etc/letsencrypt/live/factory.example.com/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/factory.example.com/privkey.pem;
+
+  location / {
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 3600s;   # длинные run/resume
+  }
+}
+```
+
+Запуск: `uvicorn factory.web.app:app --host 127.0.0.1 --port 8000 --proxy-headers`.
+Rate limit in-memory считается на процесс — при нескольких воркерах нужен
+Redis или sticky-routing на ingress.
 
 ## Безопасность
 
