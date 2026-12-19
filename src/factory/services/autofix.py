@@ -138,5 +138,9 @@ def fix_tasks_from_report(
             ),
             estimated_minutes=FIX_MINUTES,
             assigned_tier="free",
+            # Помечаем, кого чиним: контрактный анализ плана (plan_contracts)
+            # обязан игнорировать такие задачи — их test_spec намеренно
+            # повторяет проверку цели (инцидент real-10: 10 фантомных разрывов).
+            fixes=original.task_id if original else "",
         ))
     return out

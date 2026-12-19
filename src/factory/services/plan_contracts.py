@@ -28,6 +28,9 @@ FILE_REF = re.compile(
     r"(?:py|js|mjs|cjs|ts|tsx|jsx|html|css|scss|json|ya?ml|toml|sql|md|txt|cfg|ini|sh|env)\b"
 )
 
+# Заголовок задачи-авто-фикса: так называет их autofix.fix_tasks_from_report().
+_FIX_TITLE = re.compile(r"^Авто-фикс\s*\(раунд\s*\d+\)", re.IGNORECASE)
+
 _SKIP_DIRS = frozenset({
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__",
     ".pytest_cache", ".ruff_cache", "dist", "build",
@@ -47,6 +50,23 @@ def _paths_in(text: str) -> set[str]:
 def task_files(task: Task) -> set[str]:
     """Файлы, которые задача упоминает в своей объективной проверке (test_spec)."""
     return _paths_in(task.test_spec)
+
+
+def is_fix_task(task: Task) -> bool:
+    """Задача-авто-фикс (не из плана) — контрактов плана не образует.
+
+    Инцидент real-10: восемь задач-фиксов унаследовали `test_spec` задачи,
+    которую чинят («python -m pytest -q tests/test_auth.py»), но остались с
+    `depends_on=[]` — и каждая давала «разрыв контракта» с этой же задачей
+    (10 фантомных разрывов, contracts 0.62). Ребро `depends_on` здесь не
+    только бессмысленно (фикс правит ровно её файл), но и смертельно: цель
+    фикса обычно в статусе `failed`, а `Task.is_ready()` признаёт только
+    `done` — планировщик встал бы намертво. Графы, сохранённые до появления
+    поля `Task.fixes`, узнаём по заголовку.
+    """
+    if (getattr(task, "fixes", "") or "").strip():
+        return True
+    return bool(_FIX_TITLE.match((task.title or "").strip()))
 
 
 def _ancestors(graph: TaskGraph) -> dict[str, set[str]]:
@@ -76,6 +96,8 @@ def dependency_gaps(graph: TaskGraph | None) -> list[tuple[str, str, str]]:
 
     Владелец файла — первая по порядку задача плана, упомянувшая его в
     test_spec: именно она создаёт файл, остальные его проверяют/используют.
+    Задачи-авто-фиксы (`is_fix_task`) в анализ не входят: ни как потребители,
+    ни как владельцы файлов — они чинят уже написанное, а не строят продукт.
     """
     if graph is None:
         return []
@@ -83,6 +105,8 @@ def dependency_gaps(graph: TaskGraph | None) -> list[tuple[str, str, str]]:
     gaps: list[tuple[str, str, str]] = []
     deps = _ancestors(graph)
     for task in graph.tasks:
+        if is_fix_task(task):
+            continue
         for path in sorted(task_files(task)):
             owner = first_owner.get(path)
             if owner is None:

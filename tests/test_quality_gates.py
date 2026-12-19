@@ -989,6 +989,57 @@ def test_independent_files_are_not_contracts():
     assert dependency_gaps(graph) == []
 
 
+def test_autofix_task_is_not_a_contract_gap():
+    """real-10: фикс наследует test_spec цели — это не «разрыв контракта».
+
+    Такие задачи давали 10 фантомных разрывов (contracts 0.62), хотя ребро
+    `depends_on` тут поставило бы планировщик в тупик: цель фикса в статусе
+    `failed`, а `Task.is_ready()` признаёт только `done`.
+    """
+    graph = _cgraph(
+        _ctask("T1", "python -m pytest -q tests/test_auth.py"),
+        _ctask("T2", "python -m pytest -q tests/test_notifier.py", ["T1"]),
+    )
+    report = VerificationReport(
+        project_id="p1",
+        verdict="failed",
+        findings=[Finding(
+            area="functional",
+            severity="critical",
+            title="Критерий приёмки не выполнен",
+            task_id="T1",
+        )],
+    )
+    fixes = fix_tasks_from_report(graph, report, round_no=1)
+    assert [f.fixes for f in fixes] == ["T1"]
+    graph.tasks.extend(fixes)
+
+    assert dependency_gaps(graph) == []
+    assert contract_feedback(graph) == ""
+
+
+def test_legacy_autofix_title_is_not_a_contract_gap():
+    """Графы, сохранённые до поля Task.fixes, узнаём по заголовку задачи."""
+    fix = _ctask("T3", "python -m pytest -q tests/test_auth.py")
+    fix.title = "Авто-фикс (раунд 2): Критерий приёмки не выполнен"
+    graph = _cgraph(_ctask("T1", "python -m pytest -q tests/test_auth.py"), fix)
+
+    assert dependency_gaps(graph) == []
+
+
+def test_fix_task_does_not_own_files_for_the_plan():
+    """Фикс не становится «владельцем» файла: план за него не должен платить."""
+    fix = _ctask("T3", "python -m pytest -q tests/test_new.py")
+    fix.fixes = "T1"
+    graph = _cgraph(
+        _ctask("T1", "test -f app/db.py"),
+        fix,
+        _ctask("T4", "python -m pytest -q tests/test_new.py"),
+    )
+
+    assert dependency_gaps(graph) == []
+
+
 def test_declared_contract_file_must_exist(tmp_path):
     graph = _cgraph(
         _ctask("T1", "test -f app/db.py"),

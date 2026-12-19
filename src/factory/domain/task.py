@@ -33,6 +33,9 @@ class Task(FactoryModel):
     )
     estimated_minutes: int = Field(ge=15, le=60, description="15-60 минут работы исполнителя")
     assigned_tier: str = Field(default="free", pattern=r"^(free|paid)$")
+    # Задача-авто-фикс (создана по находке верификатора, а не планом):
+    # task_id задачи, которую она чинит. Пусто = задача плана.
+    fixes: str = ""
 
     # Поля состояния исполнения (заполняются Executor / QA)
     status: str = Field(
