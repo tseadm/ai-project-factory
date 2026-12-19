@@ -32,6 +32,17 @@ class StructuredOutputError(LLMError):
     """Модель вернула невалидный/неструктурированный ответ."""
 
 
+class TruncatedOutputError(StructuredOutputError):
+    """Ответ модели упёрся в лимит вывода и обрезан на середине JSON.
+
+    Инцидент real-10: `deepseek-chat` (max_tokens=8192) физически не
+    укладывает полное содержимое нескольких файлов — `finish_reason=length`,
+    JSON рвётся, все три попытки просят то же самое и задача падает без кода.
+    Отличаем этот случай от «модель не умеет JSON»: лечится уменьшением
+    ответа (компактный diff), а не повтором того же запроса.
+    """
+
+
 # Признаки того, что провайдер сам по себе непригоден прямо сейчас: доступ
 # запрещён или кончились деньги. Ждать и ретраить бессмысленно — только
 # переключаться на другого (инцидент real-9: Aliyun "Arrearage", openrouter 403).
@@ -299,9 +310,12 @@ class LLMClient:
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
         ]
+        original = list(messages)
         last_err: Exception | None = None
+        truncated = False
         for attempt in range(max_retries + 1):
             resp = self.chat(messages, provider=provider, temperature=temperature, json_mode=True)
+            truncated = self._finish_reason(resp) == "length"
             try:
                 data = self._extract_json(resp.content)
                 if not isinstance(data, dict):
@@ -320,20 +334,40 @@ class LLMClient:
                     max_retries + 1,
                     exc,
                 )
-                messages = messages[:1] + [
+                # Ретрай ОБЯЗАН нести исходный промпт: прежняя версия оставляла
+                # только system + «ответ не прошёл валидацию», модель без задачи
+                # отвечала пустотой (real-10: «JSON не найден: char 0»), и все
+                # попытки сгорали зря.
+                hint = (
+                    "Ответ обрезан лимитом вывода модели (finish_reason=length). "
+                    "Верни КОРОТКИЙ валидный JSON: только самое необходимое, без "
+                    "повторов, комментариев и пояснений."
+                    if truncated
+                    else (
+                        "Верни исправленный JSON строго по схеме, "
+                        "соблюдая все ограничения длины и не добавляя лишних полей."
+                    )
+                )
+                messages = original + [
                     {
                         "role": "user",
-                        "content": (
-                            f"Предыдущий ответ не прошёл валидацию: {exc}\n"
-                            "Верни исправленный JSON строго по схеме, "
-                            "соблюдая все ограничения длины и не добавляя лишних полей."
-                        ),
+                        "content": f"Предыдущий ответ не прошёл валидацию: {exc}\n{hint}",
                     }
                 ]
-        raise StructuredOutputError(
+        error_cls = TruncatedOutputError if truncated else StructuredOutputError
+        raise error_cls(
             f"Провайдер {resp.provider}: не удалось распарсить/валидировать JSON после "
             f"{max_retries + 1} попыток: {last_err}"
+            + (" (ответ обрезан лимитом max_tokens)" if truncated else "")
         ) from last_err
+
+    @staticmethod
+    def _finish_reason(resp: LLMResponse) -> str:
+        """Причина остановки генерации (`length` = упёрлись в max_tokens)."""
+        choices = (resp.raw or {}).get("choices") or []
+        if not choices:
+            return ""
+        return str(choices[0].get("finish_reason") or "")
 
     # ------------------------------------------------------------------ usage
 

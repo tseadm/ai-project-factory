@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from factory.agents.executor import TaskExecutor
+from factory.agents.executor import DiffSchema, FilesPatch, TaskExecutor
 from factory.agents.ideation import IdeaScoutAgent
 from factory.agents.planner import PlanningCouncil
 from factory.agents.verifier import IndependentVerifier, SpecAudit
@@ -27,7 +27,12 @@ from factory.domain.llm import ProviderUsage, today_str
 from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.task import Task, TaskGraph
 from factory.domain.verification import Finding, VerificationReport
-from factory.llm import LLMClient
+from factory.llm import (
+    LLMClient,
+    LLMResponse,
+    StructuredOutputError,
+    TruncatedOutputError,
+)
 from factory.services import project_check
 from factory.services.autofix import (
     MAX_FIX_TASKS,
@@ -390,6 +395,102 @@ def test_real_assertion_failure_is_not_retried(monkeypatch, tmp_path):
 
     assert len(calls) == 1, "настоящий красный тест не перезапускаем"
     assert not result.ok
+
+
+# ------------------- обрезанный ответ модели (real-10, T3, L12)
+
+
+def _llm(tmp_path: Path) -> LLMClient:
+    settings = Settings(
+        env="test",
+        llm_backend="mock",
+        gates_dir=str(tmp_path / "gates"),
+        workdir_root=str(tmp_path / "projects"),
+        checkpoint_db_path=str(tmp_path / "ckpt.sqlite3"),
+    )
+    settings.ensure_dirs()
+    return LLMClient(settings)
+
+
+def test_complete_json_retry_keeps_the_original_prompt(monkeypatch, tmp_path):
+    """real-10: ретрай уходил БЕЗ исходного промпта — модель отвечала пустотой.
+
+    Прежний код собирал `messages = messages[:1] + [feedback]`, то есть
+    выбрасывал задачу и оставлял «твой ответ не прошёл валидацию». Модель
+    возвращала пустой content, все три попытки сгорали (`char 0`).
+    """
+    llm = _llm(tmp_path)
+    seen: list[list[dict[str, str]]] = []
+
+    def fake_chat(messages, provider=None, temperature=None, json_mode=False):  # noqa: ANN001, ANN202
+        seen.append(list(messages))
+        return LLMResponse(content="это не json", provider="deepseek", model="deepseek-chat")
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    with pytest.raises(StructuredOutputError):
+        llm.complete_json("ИСХОДНАЯ ЗАДАЧА: сделать форму заявки", schema=FilesPatch,
+                          max_retries=1)
+
+    assert len(seen) == 2
+    retry_text = " ".join(m["content"] for m in seen[1])
+    assert "ИСХОДНАЯ ЗАДАЧА" in retry_text, "ретрай обязан нести исходный промпт"
+    assert "не прошёл валидацию" in seen[1][-1]["content"]
+
+
+def test_truncated_answer_raises_truncated_error(monkeypatch, tmp_path):
+    """`finish_reason=length` — это не «модель не умеет JSON», а обрезанный ответ."""
+    llm = _llm(tmp_path)
+    seen: list[str] = []
+
+    def fake_chat(messages, provider=None, temperature=None, json_mode=False):  # noqa: ANN001, ANN202
+        seen.append(messages[-1]["content"])
+        return LLMResponse(
+            content='{"files": [{"path": "app.py", "content": "VALUE = 1',
+            provider="deepseek",
+            model="deepseek-chat",
+            raw={"choices": [{"finish_reason": "length"}]},
+        )
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    with pytest.raises(TruncatedOutputError):
+        llm.complete_json("ЗАДАЧА", schema=FilesPatch, max_retries=2)
+
+    assert len(seen) == 3, "три попытки, затем честная ошибка обрезки"
+    assert "лимит" in seen[1], "повтор просит короткий ответ, а не то же самое"
+
+
+def test_executor_falls_back_to_diff_when_files_answer_truncated(monkeypatch, tmp_path):
+    """real-10 T3: полные файлы не влезают в 8192 токена — идём компактным diff."""
+    root = _project(tmp_path)
+    (root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    GitService(root).init()
+    executor = _executor(root, tmp_path)
+    diff = (
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1,2 @@\n"
+        "-VALUE = 1\n"
+        "+VALUE = 1\n"
+        "+VALUE2 = 2\n"
+    )
+    calls: list[type] = []
+
+    def fake(prompt, *, schema, provider=None, temperature=0.2):  # noqa: ANN001, ANN202
+        calls.append(schema)
+        if schema is FilesPatch:
+            raise TruncatedOutputError("ответ обрезан лимитом max_tokens")
+        return DiffSchema(diff=diff)
+
+    monkeypatch.setattr(executor.llm, "complete_json", fake)
+
+    result = executor.execute(_task("test -f app.py"))
+
+    assert result.ok, result.message
+    assert calls[0] is FilesPatch
+    assert calls[1] is DiffSchema, "после обрезки — режим unified diff"
+    assert "VALUE2 = 2" in (root / "app.py").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------- гигиена git

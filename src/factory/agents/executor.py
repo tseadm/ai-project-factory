@@ -16,7 +16,7 @@ from factory.agents.base import Agent
 from factory.domain.design import DesignSpec
 from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.task import Task
-from factory.llm import LLMClient
+from factory.llm import LLMClient, TruncatedOutputError
 from factory.services.budget_router import Assignment, BudgetRouter
 from factory.services.code_validation import (
     first_python_error_line,
@@ -267,6 +267,23 @@ class TaskExecutor(Agent):
                 )
                 return ExecutorResult(task, ok=True, run_state=run, message="готово")
 
+            except TruncatedOutputError as exc:
+                # real-10: deepseek (max_tokens=8192) не укладывает ПОЛНОЕ
+                # содержимое нескольких файлов — ответ обрезан, JSON рвётся, и
+                # все попытки просят то же самое. Компактный unified diff в
+                # разы короче полного файла и влезает в лимит.
+                last_err = str(exc)
+                run.error_log = f"llm: {last_err}"
+                self.log(
+                    f"{task.task_id}: ответ обрезан лимитом ({provider}) — "
+                    f"перехожу на unified diff"
+                )
+                if write_mode != "diff":
+                    write_mode = "diff"
+                    prompt = self._build_prompt(task, write_mode="diff")
+                else:
+                    providers = self._healthy(providers)
+                continue
             except (GitError, ValueError) as exc:
                 last_err = str(exc)
                 self.log(
