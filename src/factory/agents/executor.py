@@ -135,6 +135,34 @@ class TaskExecutor(Agent):
         alive = [p for p in providers if is_healthy(p)]
         return alive or providers[:1]
 
+    def revalidate(self, tasks: list[Task]) -> list[str]:
+        """Перепроверить незавершённые задачи: зелёный test_spec = задача сделана.
+
+        Инцидент real-10 (resume9): дерево продукта стало полностью зелёным
+        (64 теста), но в state.json восемь задач остались `failed` с прошлых
+        раундов. Верификатор читает state.json, а не дерево, поэтому объявлял
+        «Задача T3 не завершена» и фабрика эскалировала владельцу. Перепроверка
+        снимает расхождение детерминированно, без единого вызова LLM.
+        """
+        revived: list[str] = []
+        for task in tasks:
+            run = self.state.tasks.get(task.task_id)
+            if run is None or run.status == "done":
+                continue
+            spec = (task.test_spec or "").strip()
+            if not spec or spec_problems(spec):
+                continue
+            rc, _out = self._run_test_spec(spec)
+            if rc != 0:
+                continue
+            run.status = "done"
+            run.test_result = "pass"
+            run.error_log = ""
+            run.notes = "test_spec пройден при перепроверке дерева"
+            revived.append(task.task_id)
+            self.log(f"{task.task_id}: test_spec уже зелёный — задача закрыта без LLM")
+        return revived
+
     def execute(self, task: Task) -> ExecutorResult:
         assignment: Assignment = self.router.assign(task.assigned_tier, task_id=task.task_id)
         run = TaskRunState(status="assigned")

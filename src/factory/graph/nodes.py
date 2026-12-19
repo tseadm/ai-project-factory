@@ -663,6 +663,28 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
         max_patch_attempts=deps.max_retries,
         spend_approved=spend_approved,
     )
+    # Дерево могло «догнать» проваленные задачи: последующие задачи и авто-фиксы
+    # дописали код, и test_spec снова зелёный. Перепроверка закрывает такие
+    # задачи без LLM, иначе верификатор читает устаревший state.json и
+    # эскалирует владельцу «Задача T3 не завершена» (real-10, resume9).
+    revived = executor.revalidate(graph.tasks)
+    if revived:
+        ps.compute_progress()
+        ps.save(workdir / "state.json")
+        (workdir / "README.md").write_text(
+            f"# {graph.project_id}\n\n**Прогресс:** {ps.overall_progress_pct}%\n\n"
+            + "\n".join(
+                f"- {tid}: {r.status} ({r.test_result})" for tid, r in ps.tasks.items()
+            ),
+            encoding="utf-8",
+        )
+        git.commit_all(STATE_COMMIT_MSG, paths=STATE_COMMIT_PATHS)
+        logger.info("Перепроверка test_spec закрыла задачи: %s", ", ".join(revived))
+        return {
+            "project_state": ps.model_dump(),
+            "phase": "execution",
+            "audit_log": [f"revalidated: {', '.join(revived)}"],
+        }
     result = executor.execute(task)
 
     # Задача заблокирована бюджетом: создаём SPEND_APPROVAL и останавливаем поток.

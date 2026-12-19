@@ -359,6 +359,71 @@ def test_failing_test_spec_is_a_task_failure(tmp_path):
     assert "test_spec не проходит" in failure
 
 
+# ------------------- перепроверка закрытых деревом задач (real-10, L15)
+
+
+def test_revalidate_closes_failed_task_with_green_spec(tmp_path):
+    """Дерево догнало задачу: зелёный test_spec закрывает `failed` без LLM.
+
+    Инцидент real-10 (resume9): 64 теста зелёные, а в state.json восемь задач
+    остались `failed` — верификатор читал state.json и эскалировал владельцу.
+    """
+    root = _project(tmp_path)
+    tests_dir = root / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_ok.py").write_text(
+        "def test_ok():\n    assert 1 == 1\n", encoding="utf-8"
+    )
+    git = GitService(root)
+    git.init()
+    executor = _executor(root, tmp_path)
+    executor.state.tasks["T1"].status = "failed"
+    executor.state.tasks["T1"].test_result = "fail"
+    executor.state.tasks["T1"].error_log = "CI проекта красный"
+
+    revived = executor.revalidate([_task("python -m pytest -q tests/test_ok.py")])
+
+    assert revived == ["T1"]
+    run = executor.state.tasks["T1"]
+    assert run.status == "done"
+    assert run.test_result == "pass"
+    assert run.error_log == ""
+
+
+def test_revalidate_keeps_failed_task_when_spec_is_still_red(tmp_path):
+    """Красный test_spec — задача остаётся `failed`, работу делает LLM."""
+    root = _project(tmp_path)
+    tests_dir = root / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_bad.py").write_text(
+        "def test_bad():\n    assert 1 == 2\n", encoding="utf-8"
+    )
+    git = GitService(root)
+    git.init()
+    executor = _executor(root, tmp_path)
+    executor.state.tasks["T1"].status = "failed"
+
+    revived = executor.revalidate([_task("python -m pytest -q tests/test_bad.py")])
+
+    assert revived == []
+    assert executor.state.tasks["T1"].status == "failed"
+
+
+def test_revalidate_skips_prose_spec(tmp_path):
+    """Неисполняемый test_spec ничего не доказывает — задача не закрывается."""
+    root = _project(tmp_path)
+    (root / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    git = GitService(root)
+    git.init()
+    executor = _executor(root, tmp_path)
+    executor.state.tasks["T1"].status = "failed"
+
+    revived = executor.revalidate([_task("Проверить, что app.py содержит VALUE")])
+
+    assert revived == []
+    assert executor.state.tasks["T1"].status == "failed"
+
+
 # ------------------------------------- ретрай исполнителя (real-10, L11)
 
 
