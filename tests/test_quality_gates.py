@@ -229,6 +229,61 @@ def test_env_issue_is_not_a_regression():
     assert res.ok  # нет каталога — не повод валить задачу
 
 
+def test_failed_test_ids_are_extracted_from_pytest_output():
+    out = (
+        "tests/test_a.py::test_one FAILED\n"
+        "FAILED tests/test_dashboard_stats.py::test_invalid_api_key - assert 404 == 401\n"
+        "FAILED tests/test_voice_parser.py::test_command - sqlite3.OperationalError\n"
+        "ERROR tests/test_crm.py::test_roundtrip - AttributeError\n"
+        "1 failed, 2 passed in 0.51s\n"
+    )
+    ids = project_check.failed_test_ids(out)
+
+    assert ids == (
+        "tests/test_crm.py::test_roundtrip",
+        "tests/test_dashboard_stats.py::test_invalid_api_key",
+        "tests/test_voice_parser.py::test_command",
+    )
+
+
+def test_same_failing_tests_are_not_a_regression_despite_other_log_tail():
+    """real-10: T3 трижды объявлялась регрессией на чужой поломке api_keys.name.
+
+    Подпись бралась из первых строк обрезанного хвоста лога, поэтому одна и
+    та же красная сюита давала разные подписи -> ложная регрессия.
+    """
+    failed = (
+        "tests/test_dashboard_stats.py::test_a",
+        "tests/test_voice_parser.py::test_b",
+    )
+    baseline = ProjectCheckResult(
+        ok=False, kind="pytest", command="pytest -q", returncode=1,
+        detail="E   sqlite3.OperationalError: table api_keys has no column named name",
+        failed=failed,
+    )
+    after = ProjectCheckResult(
+        ok=False, kind="pytest", command="pytest -q", returncode=1,
+        detail="tests/test_voice_parser.py:70: in _seed_employee_and_key",
+        failed=failed,
+    )
+
+    assert baseline.signature() == after.signature()
+    assert not is_regression(after, baseline)
+
+
+def test_new_failing_test_is_still_a_regression():
+    baseline = ProjectCheckResult(
+        ok=False, kind="pytest", command="pytest -q", returncode=1,
+        failed=("tests/test_a.py::test_one",),
+    )
+    after = ProjectCheckResult(
+        ok=False, kind="pytest", command="pytest -q", returncode=1,
+        failed=("tests/test_a.py::test_one", "tests/test_b.py::test_broken"),
+    )
+
+    assert is_regression(after, baseline)
+
+
 # ---------------------------------------------------------------- исполнитель
 
 

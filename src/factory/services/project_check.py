@@ -65,6 +65,17 @@ _MISSING_MODULE = re.compile(r"No module named ['\"]([\w.]+)['\"]")
 MAX_PY_FILES = 800
 
 
+# Строки итога pytest: `FAILED tests/x.py::test_y - ...` / `ERROR tests/x.py::test_y`.
+_FAILED_TEST_RE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
+
+
+def failed_test_ids(output: str) -> tuple[str, ...]:
+    """Идентификаторы упавших тестов из вывода pytest (без причин и времени)."""
+    return tuple(sorted({
+        m.group(1) for m in map(_FAILED_TEST_RE.match, output.splitlines()) if m
+    }))
+
+
 @dataclass
 class ProjectCheckResult:
     """Итог одной проверки (или всего CI, если все зелёные)."""
@@ -75,9 +86,19 @@ class ProjectCheckResult:
     returncode: int = 0
     detail: str = ""
     env_issue: bool = False
+    failed: tuple[str, ...] = ()
 
     def signature(self) -> str:
-        """Короткая подпись состояния: по ней отличаем регрессию от «как было»."""
+        """Короткая подпись состояния: по ней отличаем регрессию от «как было».
+
+        Подпись строится по МНОЖЕСТВУ упавших тестов, а не по первым строкам
+        вывода: `detail` — обрезанный по символам хвост лога, его начало
+        зависит от длины вывода, и одна и та же красная сюита давала разные
+        подписи. На real-10 из-за этого T3 трижды объявлялась регрессией на
+        чужой поломке (`table api_keys has no column named name`).
+        """
+        if self.failed:
+            return f"{self.kind}|{self.returncode}|{'|'.join(self.failed)[:400]}"
         head = " / ".join(self.detail.strip().splitlines()[:3])
         return f"{self.kind}|{self.returncode}|{head[:300]}"
 
@@ -301,6 +322,7 @@ def _run_pytest_once(
     return ProjectCheckResult(
         ok=False, kind="pytest", command=command, returncode=proc.returncode,
         detail=out[-1500:],
+        failed=failed_test_ids(out),
     )
 
 
