@@ -273,3 +273,45 @@ def test_router_leaves_planning_after_cleared_escalation(graph_env):
         assert g._route_after_planning({"plan_escalated": "совет не выдал план"}) == "end"
     finally:
         g.close()
+
+
+def test_approved_escalation_restarts_autofix_budget(graph_env):
+    """Одобренный HUMAN_ESCALATION снимает гейт и обнуляет раунды авто-фикса.
+
+    Инцидент real-10: владелец одобрил гейт эскалации верификации, а поток всё
+    равно уходил в `end` — `verification_gate_id` оставался в состоянии, бюджет
+    авто-фикса был исчерпан, и одобрение не давало машине ни одного шанса.
+    """
+    from factory.graph.builder import create_factory_graph
+    from factory.services.permissions import GateType
+
+    g = create_factory_graph()
+    try:
+        g.gates.auto_approve = False  # гейт эскалации ждёт решения владельца
+        gate = g.gates.create(
+            gate_type=GateType.HUMAN_ESCALATION,
+            project_id="p-esc",
+            description="Независимая верификация не пройдена за 2 попытки",
+            unlocks=["manual_fix"],
+        )
+        config = {"configurable": {"thread_id": "t-esc"}}
+        g.graph.update_state(config, {
+            "verification_gate_id": gate.gate_id,
+            "autofix_rounds": 2,
+            "verification_attempts": 1,
+            "phase": "verification",
+        })
+
+        pending = g._resume_after_escalation(config, g.get_state("t-esc"))
+        assert pending["verification_gate_id"] == gate.gate_id, "pending-гейт не снимается"
+
+        g.gates.decide(gate.gate_id, approved=True, comment="продолжаем")
+        out = g._resume_after_escalation(config, g.get_state("t-esc"))
+        assert out["verification_gate_id"] == ""
+        assert out["autofix_rounds"] == 0, "новый цикл авто-фикса"
+        assert out["verification_attempts"] == 0
+        fresh = g.get_state("t-esc")
+        assert fresh["verification_gate_id"] == ""
+        assert fresh["autofix_rounds"] == 0
+    finally:
+        g.close()

@@ -460,6 +460,7 @@ class FactoryGraph:
                             publish_gate_id,
                         )
                         return self.get_state(thread_id)
+            st = self._resume_after_escalation(config, st)
             if st.get("phase") == "monitoring":
                 return st
             gate_id = st.get("kill_continue_gate_id") or ""
@@ -480,6 +481,31 @@ class FactoryGraph:
                 return self.get_state(thread_id)
         out = self.graph.invoke(initial or {}, config=config)
         return out
+
+    def _resume_after_escalation(self, config: dict, st: dict) -> dict:
+        """Одобренная эскалация верификации = «продолжаем»: вернуть бюджет авто-фикса.
+
+        Инцидент real-10: гейт HUMAN_ESCALATION одобрен, но `verification_gate_id`
+        остаётся в состоянии, `_route_after_verification` снова уводит поток в
+        `end`, а `autofix_rounds` уже исчерпан — машина не может ни починить
+        продукт, ни пройти верификацию. Решение владельца «продолжаем» должно
+        выдавать новый цикл авто-фикса, иначе одобрение гейта не имеет эффекта.
+        """
+        gate_id = st.get("verification_gate_id") or ""
+        if not gate_id:
+            return st
+        gate = self.gates.load(gate_id)
+        if gate is None or not gate.is_approved():
+            return st
+        reset = {
+            "verification_gate_id": "",
+            "autofix_rounds": 0,
+            "verification_attempts": 0,
+            "qa_escalated_to_owner": False,
+        }
+        self.graph.update_state(config, reset)
+        logger.info("Эскалация %s одобрена — выдан новый цикл авто-фикса", gate_id)
+        return {**st, **reset}
 
     def get_state(self, thread_id: str) -> dict:
         config = {"configurable": {"thread_id": thread_id}}
