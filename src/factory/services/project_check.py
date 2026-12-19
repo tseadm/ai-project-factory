@@ -40,6 +40,16 @@ SKIP_DIRS = frozenset({
 # повторное определение, забытый импорт), но не спорят о стиле.
 RUFF_SELECT = "E9,F63,F7,F82,F811,F821,F822,F823"
 
+# Признаки транзиентного (не детерминированного) провала pytest: окружение
+# или файловая система, а не сгенерированный код. Инцидент real-10 (T17):
+# `sqlite3.OperationalError: disk I/O error` в чужом тесте объявил регрессию и
+# откатил валидный патч — задача упала, а её тест-файл исчез вместе с откатом.
+TRANSIENT_MARKERS = (
+    "disk i/o error",
+    "database is locked",
+    "unable to open database file",
+)
+
 # Признаки того, что провал — про окружение, а не про сгенерированный код.
 ENV_MARKERS = (
     "command not found",
@@ -228,8 +238,32 @@ def _check_ruff(workdir: Path, timeout: float) -> ProjectCheckResult:
     )
 
 
+def _is_transient_pytest(detail: str) -> bool:
+    """Похож ли провал pytest на транзиентный сбой окружения."""
+    low = detail.lower()
+    return any(marker in low for marker in TRANSIENT_MARKERS)
+
+
 def _check_pytest(workdir: Path, timeout: float) -> ProjectCheckResult:
+    """Провал pytest с транзиентной ошибкой перепроверяется один раз.
+
+    Один и тот же набор тестов на одном и том же коде: если «disk I/O error»
+    не повторился — это был сбой окружения, и объявлять регрессию нельзя.
+    """
     command = "pytest -q"
+    result = _run_pytest_once(workdir, timeout, command)
+    if result.ok or not _is_transient_pytest(result.detail):
+        return result
+    logger.warning(
+        "pytest упал транзиентно (%s) — перезапускаю один раз",
+        result.detail[-200:].replace("\n", " "),
+    )
+    return _run_pytest_once(workdir, timeout, command)
+
+
+def _run_pytest_once(
+    workdir: Path, timeout: float, command: str,
+) -> ProjectCheckResult:
     args = [
         sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short",
     ]

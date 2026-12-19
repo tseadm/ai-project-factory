@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 
 from pydantic import BaseModel
@@ -42,6 +43,17 @@ logger = logging.getLogger("factory.agents.executor")
 
 # Предел на проектный CI (синтаксис + линт + pytest) после задачи.
 PROJECT_CI_TIMEOUT = 180.0
+
+# Сколько символов прошлой (откаченной) попытки возвращать в промпт ретрая.
+# Инцидент real-10: после `git.rollback()` модель видела пустой репозиторий и
+# сочиняла те же файлы заново — с той же ошибкой, а иногда возвращала пустой
+# `files[]` (T3). Прошлый ответ отдаём ей обратно: она правит, а не сочиняет.
+MAX_PREVIOUS_CHARS = 6000
+MAX_PREVIOUS_FILE_CHARS = 1500
+MAX_SYMBOLS_PER_FILE = 15
+
+# Объявления верхнего уровня в Python-файле (для подсказки про ImportError).
+_SYMBOL_RE = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)", re.M)
 
 
 class DiffSchema(BaseModel):
@@ -147,6 +159,8 @@ class TaskExecutor(Agent):
         # Патч/файл от LLM часто битый. Ретраим с точной ошибкой (git apply
         # или синтаксис), чтобы модель видела, что именно сломано.
         last_err = ""
+        # Файлы последней откаченной попытки: их текст уходит в промпт ретрая.
+        previous: dict[str, str] = {}
         attempt = 0
         # Синтаксис Python лечится отдельным коротким запросом (только битые
         # файлы), поэтому на такой дефект даётся одна дополнительная попытка.
@@ -156,9 +170,9 @@ class TaskExecutor(Agent):
             attempt += 1
             try:
                 if write_mode == "files":
-                    files_prompt = prompt if attempt == 1 else self._retry_files_prompt(
-                        prompt,
-                        last_err,
+                    files_prompt = (
+                        prompt if attempt == 1
+                        else self._retry_files_prompt(prompt, last_err, previous)
                     )
                     response = self.llm.complete_json(
                         files_prompt, schema=FilesPatch, provider=provider,
@@ -210,6 +224,9 @@ class TaskExecutor(Agent):
                         run.error_log = failure
                         # Битый код не остаётся в рабочей копии: следующая задача
                         # и деплой видят только то, что прошло проверки.
+                        # Но текст попытки запоминаем — иначе ретрай начинается
+                        # с нуля и повторяет ту же ошибку (real-10: T3, T14).
+                        previous = dict(files)
                         self.git.rollback()
                         if attempt < self.max_patch_attempts:
                             continue
@@ -445,8 +462,6 @@ class TaskExecutor(Agent):
     @staticmethod
     def _required_paths(spec: str) -> set[str]:
         """Пути, которые test_spec явно проверяет (test -f / grep по файлу)."""
-        import re
-
         paths: set[str] = set()
         for m in re.finditer(r"test\s+-f\s+([^\s;&|]+)", spec):
             paths.add(m.group(1))
@@ -485,11 +500,73 @@ class TaskExecutor(Agent):
             return -1, f"test_spec не запустился: {exc}"
 
     @staticmethod
-    def _retry_files_prompt(base_prompt: str, error: str) -> str:
+    def _top_level_symbols(content: str) -> list[str]:
+        """Имена, объявленные в файле на верхнем уровне (def/class)."""
+        return list(dict.fromkeys(_SYMBOL_RE.findall(content)))
+
+    @staticmethod
+    def _symbols_block(previous: dict[str, str]) -> str:
+        """Что реально объявлено в присланных модулях — против ImportError.
+
+        Инцидент real-10 (T14): сгенерированный тест импортировал имя, которого
+        в сгенерированном модуле нет (`ImportError while importing test module`),
+        и задача падала три попытки подряд. Список объявленных имён — дешёвая
+        детерминированная подсказка, которая ломает этот круг.
+        """
+        lines: list[str] = []
+        for path, content in sorted(previous.items()):
+            if not path.endswith(".py"):
+                continue
+            names = TaskExecutor._top_level_symbols(content)
+            if names:
+                lines.append(f"{path}: {', '.join(names[:MAX_SYMBOLS_PER_FILE])}")
+        if not lines:
+            return ""
         return (
-            f"{base_prompt}\n\n"
-            "=== ПРЕДЫДУЩИЙ ОТВЕТ НЕ ПРИНЯТ ===\n"
-            f"{error[:2000]}\n\n"
+            "=== ЧТО ОБЪЯВЛЕНО В ТВОИХ ФАЙЛАХ ===\n"
+            + "\n".join(lines)
+            + "\nЕсли твой тест импортирует имя, которого здесь нет "
+            "(ImportError/ModuleNotFoundError) — модуль и тест разошлись: приведи "
+            "их к одному виду так, чтобы тест ПРОХОДИЛ на твоём коде."
+        )
+
+    @staticmethod
+    def _previous_attempt_block(previous: dict[str, str]) -> str:
+        """Текст прошлой (откаченной) попытки, урезанный по бюджету символов."""
+        if not previous:
+            return ""
+        parts = [
+            "=== ТВОЯ ПРЕДЫДУЩАЯ ПОПЫТКА (откачена, на диске этих файлов нет) ===",
+            "Ниже — что ты вернул в прошлый раз. Возьми эти файлы за основу и "
+            "исправь причину ошибки; верни ПОЛНОЕ содержимое файлов, нужных "
+            "задаче (откат стёр их с диска).",
+        ]
+        budget = MAX_PREVIOUS_CHARS
+        for path, content in sorted(previous.items()):
+            if budget <= 0:
+                parts.append("(остальные файлы прошлой попытки опущены — лимит)")
+                break
+            body = content[: min(MAX_PREVIOUS_FILE_CHARS, budget)]
+            parts.append(f"\n--- {path} ---\n{body}")
+            budget -= len(body)
+        return "\n".join(parts)
+
+    @staticmethod
+    def _retry_files_prompt(
+        base_prompt: str, error: str, previous: dict[str, str] | None = None,
+    ) -> str:
+        prev = previous or {}
+        blocks = [
+            f"{base_prompt}\n\n=== ПРЕДЫДУЩИЙ ОТВЕТ НЕ ПРИНЯТ ===\n{error[:2000]}",
+        ]
+        symbols = TaskExecutor._symbols_block(prev)
+        if symbols:
+            blocks.append(symbols)
+        attempt_block = TaskExecutor._previous_attempt_block(prev)
+        if attempt_block:
+            blocks.append(attempt_block)
+        blocks.append(
             "Исправь и верни JSON FilesPatch заново: полное содержимое файлов, "
             "валидный HTML/Python/JS, без обрезанных строк и без TODO."
         )
+        return "\n\n".join(blocks)

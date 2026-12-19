@@ -286,6 +286,32 @@ def test_deploy_failure_and_escalation_subtract():
     assert any("эскалация" in p for p in dirty.penalties)
 
 
+def test_contract_gaps_are_a_note_not_a_phantom_penalty():
+    """real-10: «разрывов контрактов (-4)» печаталось в штрафах, но не вычиталось.
+
+    Разрыв уже уменьшает компонент `contracts` (вес 0.15), поэтому объявлять
+    его отдельным штрафом нельзя: отчёт врал про арифметику.
+    """
+    owner = Task(
+        task_id="T1",
+        title="Схема БД",
+        description="часть продукта",
+        acceptance_criteria=["готово"],
+        test_spec="test -f app/db.py",
+        estimated_minutes=30,
+    )
+    consumer = owner.model_copy(update={"task_id": "T2", "title": "API"})
+    score = compute_quality_score(
+        idea=_covered_idea(),
+        graph=_graph(owner, consumer),
+        task_runs={"T1": {"status": "done"}, "T2": {"status": "done"}},
+        report=_report(verdict="passed"),
+    )
+    assert score.components["contracts"] == 0.5
+    assert not any("разрывов контрактов" in p for p in score.penalties)
+    assert any("разрывов контрактов 1" in n for n in score.notes)
+
+
 def test_uncovered_idea_feature_is_named_in_notes():
     score = compute_quality_score(
         idea=_idea(["Голосовые заметки", "Напоминания по расписанию"]),

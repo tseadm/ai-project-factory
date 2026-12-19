@@ -186,8 +186,12 @@ def compute_quality_score(
     if missing_features:
         notes.append("функции идеи без задач: " + ", ".join(missing_features[:5]))
     if gap_count:
-        lost = 100 * WEIGHTS["contracts"] * (1 - contracts)
-        penalties.append(f"разрывов контрактов {gap_count} (-{lost:.0f})")
+        # Разрывы контрактов уже учтены компонентом `contracts` (вес 0.15):
+        # отдельного штрафа нет, иначе один дефект вычитался бы дважды.
+        notes.append(
+            f"разрывов контрактов {gap_count} — контракты {contracts * 100:.0f}% "
+            f"(учтено компонентом с весом {WEIGHTS['contracts']})"
+        )
     if deploy_ok is False:
         total -= DEPLOY_PENALTY
         penalties.append(f"деплой не удался (-{DEPLOY_PENALTY:.0f})")

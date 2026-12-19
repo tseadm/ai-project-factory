@@ -28,6 +28,7 @@ from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.task import Task, TaskGraph
 from factory.domain.verification import Finding, VerificationReport
 from factory.llm import LLMClient
+from factory.services import project_check
 from factory.services.autofix import (
     MAX_FIX_TASKS,
     fix_tasks_from_report,
@@ -48,6 +49,7 @@ from factory.services.plan_coverage import (
     uncovered_features,
 )
 from factory.services.project_check import (
+    ProjectCheckResult,
     detect_checks,
     is_regression,
     run_project_checks,
@@ -295,6 +297,99 @@ def test_failing_test_spec_is_a_task_failure(tmp_path):
 
     failure, _notes = executor._verify_written(_task("test -f missing.html"), baseline)
     assert "test_spec не проходит" in failure
+
+
+# ------------------------------------- ретрай исполнителя (real-10, L11)
+
+
+def test_retry_prompt_returns_previous_attempt_files():
+    """real-10: после отката ретрай начинался с нуля и повторял ту же ошибку.
+
+    T3 вернула `files: []`, T14 — тест, импортирующий несуществующее имя.
+    Прошлый ответ обязан возвращаться в промпт: модель правит, а не сочиняет.
+    """
+    prompt = TaskExecutor._retry_files_prompt(
+        "БАЗА",
+        "test_spec не проходит: ImportError",
+        {"app/notifier.py": "def send_alert(text):\n    return text\n"},
+    )
+    assert "ТВОЯ ПРЕДЫДУЩАЯ ПОПЫТКА" in prompt
+    assert "--- app/notifier.py ---" in prompt
+    assert "def send_alert(text)" in prompt
+
+
+def test_retry_prompt_lists_declared_symbols_for_import_error():
+    """Тест и модуль от одной модели расходятся в именах — подсказка детерминированна."""
+    prompt = TaskExecutor._retry_files_prompt(
+        "БАЗА",
+        "ImportError while importing test module tests/test_notifier.py",
+        {
+            "app/notifier.py": "class Notifier:\n    pass\n\ndef send_alert():\n    pass\n",
+            "tests/test_notifier.py": "from app.notifier import TelegramNotifier\n",
+        },
+    )
+    assert "ЧТО ОБЪЯВЛЕНО В ТВОИХ ФАЙЛАХ" in prompt
+    assert "app/notifier.py: Notifier, send_alert" in prompt
+    assert "ImportError" in prompt
+
+
+def test_retry_prompt_without_previous_attempt_is_unchanged():
+    prompt = TaskExecutor._retry_files_prompt("БАЗА", "ошибка")
+    assert "ПРЕДЫДУЩИЙ ОТВЕТ НЕ ПРИНЯТ" in prompt
+    assert "ТВОЯ ПРЕДЫДУЩАЯ ПОПЫТКА" not in prompt
+    assert "ЧТО ОБЪЯВЛЕНО В ТВОИХ ФАЙЛАХ" not in prompt
+
+
+def test_previous_attempt_block_respects_char_budget():
+    """Промпт ретрая не должен разрастаться: у слабой модели это лишние токены."""
+    big = "x" * 5000
+    block = TaskExecutor._previous_attempt_block({f"f{i}.py": big for i in range(10)})
+    assert "ТВОЯ ПРЕДЫДУЩАЯ ПОПЫТКА" in block
+    assert len(block) < 9000, "бюджет прошлой попытки ограничен"
+
+
+# --------------------------- транзиентный красный CI (real-10, T17, L11)
+
+
+def test_transient_disk_io_error_is_retried_once(monkeypatch, tmp_path):
+    """`sqlite3.OperationalError: disk I/O error` — сбой окружения, не регрессия."""
+    calls: list[str] = []
+
+    def fake(workdir, timeout, command):  # noqa: ANN001, ANN202
+        calls.append(command)
+        if len(calls) == 1:
+            return ProjectCheckResult(
+                ok=False, kind="pytest", command=command, returncode=1,
+                detail="E   sqlite3.OperationalError: disk I/O error",
+            )
+        return ProjectCheckResult(
+            ok=True, kind="pytest", command=command, detail="29 passed",
+        )
+
+    monkeypatch.setattr(project_check, "_run_pytest_once", fake)
+
+    result = project_check._check_pytest(tmp_path, 10.0)
+
+    assert len(calls) == 2, "транзиентный провал перепроверяется один раз"
+    assert result.ok, "валидная задача не должна падать из-за disk I/O error"
+
+
+def test_real_assertion_failure_is_not_retried(monkeypatch, tmp_path):
+    calls: list[str] = []
+
+    def fake(workdir, timeout, command):  # noqa: ANN001, ANN202
+        calls.append(command)
+        return ProjectCheckResult(
+            ok=False, kind="pytest", command=command, returncode=1,
+            detail="tests/test_voice_parser.py:55: AssertionError",
+        )
+
+    monkeypatch.setattr(project_check, "_run_pytest_once", fake)
+
+    result = project_check._check_pytest(tmp_path, 10.0)
+
+    assert len(calls) == 1, "настоящий красный тест не перезапускаем"
+    assert not result.ok
 
 
 # ---------------------------------------------------------------- гигиена git
