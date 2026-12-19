@@ -36,6 +36,7 @@ from factory.services.project_check import detect_checks, run_project_checks
 from factory.services.test_spec import (
     harden_test_spec,
     relax_design_literals,
+    shell_env,
     spec_problems,
 )
 
@@ -337,7 +338,7 @@ class IndependentVerifier(Agent):
         command = harden_test_spec(command)
         try:
             r = subprocess.run(
-                command, cwd=self.workdir, shell=True,
+                command, cwd=self.workdir, shell=True, env=shell_env(),
                 capture_output=True, text=True, timeout=600,
             )
             return r.returncode, (r.stdout + r.stderr)[-4000:]
@@ -357,7 +358,7 @@ class IndependentVerifier(Agent):
             args[0] = sys.executable  # на macOS/venv `python` может отсутствовать
         try:
             r = subprocess.run(
-                args, cwd=self.workdir,
+                args, cwd=self.workdir, env=shell_env(),
                 capture_output=True, text=True, timeout=600,
             )
         except subprocess.TimeoutExpired as exc:

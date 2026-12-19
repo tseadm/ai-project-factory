@@ -22,7 +22,7 @@ from factory.domain.state import ProjectState
 from factory.domain.task import Task
 from factory.llm import LLMClient, StructuredOutputError
 from factory.services.code_validation import format_errors, validate_many
-from factory.services.test_spec import harden_test_spec, is_executable_spec
+from factory.services.test_spec import harden_test_spec, is_executable_spec, shell_env
 
 logger = logging.getLogger("factory.agents.qa")
 
@@ -144,6 +144,7 @@ class QACouncil:
                 harden_test_spec(spec),
                 shell=True,
                 cwd=self.workdir,
+                env=shell_env(),
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -165,6 +166,7 @@ class QACouncil:
             r = subprocess.run(
                 args,
                 cwd=self.workdir,
+                env=shell_env(),
                 capture_output=True,
                 text=True,
                 timeout=600,

@@ -28,6 +28,7 @@ from factory.domain.llm import ProviderConfig
 from factory.domain.task import Task, TaskGraph
 from factory.llm import LLMClient, LLMError
 from factory.services.code_validation import validate_many
+from factory.services.plan_contracts import contract_feedback
 
 # --------------------------------------------------------------- планировщик
 
@@ -133,8 +134,15 @@ def test_plan_with_uncovered_features_is_escalated_not_accepted():
     assert "не про каркас фабрики" in note
 
 
-def test_plan_with_broken_contracts_is_escalated():
-    """T2 проверяет файл, который создаёт T1, но от T1 не зависит — план не принят."""
+def test_plan_with_missing_dependency_is_repaired_not_escalated():
+    """T2 проверяет файл, который создаёт T1, но от T1 не зависит.
+
+    Раньше такой план уходил в эскалацию: LLM-архитектор три раунда не мог
+    дописать одно ребро (real-10: совет остановил поток с 3 незакрытыми
+    зависимостями и годным покрытием продукта). Порядок задач выводится из
+    плана детерминированно (кто первый создал файл), поэтому ребро достраивается
+    само, а эскалация остаётся для того, что починить нельзя (цикл).
+    """
     plan = TaskGraph(
         architecture_summary="FastAPI + SQLite",
         tech_stack=["python"],
@@ -159,9 +167,11 @@ def test_plan_with_broken_contracts_is_escalated():
 
     graph, note = council.plan(_idea(["Голосовые заметки", "Напоминания по расписанию"]))
 
-    assert graph is None
-    assert "T1" in note and "T2" in note
-    assert "НАРУШЕНЫ КОНТРАКТЫ" in note
+    assert graph is not None, f"чинибельный контракт не повод останавливать поток: {note}"
+    by_id = graph.task_map()
+    assert by_id["T2"].depends_on == ["T1"], "ребро T2 <- T1 достроено по файлу"
+    assert contract_feedback(graph) == "", "после починки контракты чисты"
+    assert graph.validate_dependencies() == []
 
 
 def test_plan_with_clean_gates_still_accepts_conditional_consensus():

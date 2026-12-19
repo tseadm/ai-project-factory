@@ -18,7 +18,9 @@ style.css содержит...»): исполнять такое бессмысл
 
 from __future__ import annotations
 
+import os
 import re
+import sys
 from pathlib import Path
 
 _GREP_WITH_PATTERN = re.compile(
@@ -49,6 +51,23 @@ def harden_test_spec(command: str) -> str:
         return command
     command = _GREP_WITH_PATTERN.sub(r"\1 \2 -- ", command)
     return _PYTHON_WORD.sub("python3", command)
+
+
+def shell_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """env для `test_spec`/CI: каталог интерпретатора фабрики — первым в PATH.
+
+    Инцидент real-10: `harden_test_spec` переписывает `python` в `python3`, а на
+    машине владельца `python3` — это homebrew 3.15 БЕЗ pytest (`python` был
+    miniforge 3.12 с pytest). Любой `python3 -m pytest` в песочнице падал
+    `No module named pytest`, и все задачи считались проваленными при верном
+    коде. Фабрика гарантирует, что первым в PATH стоит ЕЁ интерпретатор —
+    с установленными зависимостями.
+    """
+    env = dict(os.environ if base is None else base)
+    bin_dir = str(Path(sys.executable).parent)
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p and p != bin_dir]
+    env["PATH"] = os.pathsep.join([bin_dir, *parts])
+    return env
 
 
 def _relax_pattern(pattern: str) -> str:

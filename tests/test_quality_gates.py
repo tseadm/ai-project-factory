@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,7 +52,7 @@ from factory.services.project_check import (
     is_regression,
     run_project_checks,
 )
-from factory.services.test_spec import is_executable_spec, spec_problems
+from factory.services.test_spec import is_executable_spec, shell_env, spec_problems
 
 # ---------------------------------------------------------------- test_spec
 
@@ -73,6 +75,25 @@ def test_package_install_is_rejected():
 
 def test_multiline_spec_is_rejected():
     assert not is_executable_spec("test -f index.html\ngrep -q x app.js")
+
+
+def test_shell_env_puts_factory_interpreter_first():
+    """real-10: `python3` в PATH — homebrew 3.15 без pytest, фабрика — 3.12 с ним.
+
+    `harden_test_spec` переписывает `python` в `python3`, поэтому каталог
+    интерпретатора фабрики обязан быть первым в PATH у test_spec/CI: иначе
+    `python3 -m pytest` падает "No module named pytest" при верном коде.
+    """
+    env = shell_env({"PATH": "/usr/bin:/opt/homebrew/bin"})
+    assert Path(env["PATH"].split(os.pathsep)[0]) == Path(sys.executable).parent
+
+
+def test_shell_env_does_not_duplicate_interpreter_dir():
+    bin_dir = str(Path(sys.executable).parent)
+    env = shell_env({"PATH": os.pathsep.join([bin_dir, "/usr/bin", bin_dir])})
+    parts = env["PATH"].split(os.pathsep)
+    assert parts[0] == bin_dir
+    assert parts.count(bin_dir) == 1
 
 
 @pytest.mark.parametrize(

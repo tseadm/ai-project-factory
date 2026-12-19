@@ -95,6 +95,46 @@ def dependency_gaps(graph: TaskGraph | None) -> list[tuple[str, str, str]]:
     return gaps
 
 
+def repair_dependencies(
+    graph: TaskGraph | None, max_passes: int = 4,
+) -> tuple[TaskGraph | None, list[str]]:
+    """Достроить `depends_on` по файловым контрактам (детерминированно).
+
+    LLM-архитектор стабильно забывает зависимость: задача проверяет
+    `app/main.py`, который создаёт другая задача, и падает при исполнении
+    (real-10: совет три раунда не смог дописать три ребра и ушёл в эскалацию,
+    хотя план был годный). Порядок здесь выводится из факта «кто первый создал
+    файл», а не из мнения модели; ребро, замыкающее цикл, не добавляется.
+
+    Возвращает (исправленный граф, список добавленных рёбер для аудита).
+    """
+    if graph is None:
+        return None, []
+    out = graph.model_copy(deep=True)
+    added: list[str] = []
+    for _ in range(max_passes):
+        gaps = dependency_gaps(out)
+        if not gaps:
+            break
+        deps = _ancestors(out)
+        tasks = {t.task_id: t for t in out.tasks}
+        fixed = False
+        for consumer, owner, path in gaps:
+            if owner in deps.get(consumer, set()):
+                continue
+            if consumer in deps.get(owner, set()):
+                continue  # ребро замкнуло бы цикл — план станет невалидным
+            task = tasks.get(consumer)
+            if task is None or owner in task.depends_on:
+                continue
+            task.depends_on = [*task.depends_on, owner]
+            added.append(f"{consumer} <- {owner} ({path})")
+            fixed = True
+        if not fixed:
+            break
+    return out, added
+
+
 def contract_feedback(graph: TaskGraph | None) -> str:
     """Текст замечаний по контрактам (пусто = замечаний нет)."""
     gaps = dependency_gaps(graph)

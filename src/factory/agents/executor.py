@@ -34,6 +34,7 @@ from factory.services.test_spec import (
     harden_test_spec,
     is_executable_spec,
     relax_design_literals,
+    shell_env,
     spec_problems,
 )
 
@@ -466,7 +467,7 @@ class TaskExecutor(Agent):
         spec = harden_test_spec(spec)
         try:
             r = subprocess.run(
-                spec, shell=True, cwd=self.git.workdir,
+                spec, shell=True, cwd=self.git.workdir, env=shell_env(),
                 capture_output=True, text=True, timeout=180,
             )
             if r.returncode != 0:
@@ -474,7 +475,7 @@ class TaskExecutor(Agent):
                 relaxed = relax_design_literals(spec)
                 if relaxed != spec:
                     r2 = subprocess.run(
-                        relaxed, shell=True, cwd=self.git.workdir,
+                        relaxed, shell=True, cwd=self.git.workdir, env=shell_env(),
                         capture_output=True, text=True, timeout=180,
                     )
                     if r2.returncode == 0:

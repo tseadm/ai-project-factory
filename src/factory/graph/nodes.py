@@ -568,6 +568,11 @@ def planning_node(state: FactoryState, deps: GraphDeps) -> dict:
     return {
         "task_graph": graph.model_dump(),
         "notion_ref": notion_ref,
+        # Сброс эскалации: иначе `plan_escalated` из прошлой попытки остаётся в
+        # состоянии, и _route_after_planning навсегда уводит поток в end даже
+        # после того, как совет выдал годный план (real-10: resume после
+        # эскалации не мог продолжить разработку).
+        "plan_escalated": "",
         "phase": "planning",
         "audit_log": ["plan approved -> tasks synced to Notion"],
     }

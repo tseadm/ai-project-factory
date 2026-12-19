@@ -13,8 +13,8 @@ from factory.domain.design import DesignSpec
 from factory.domain.idea import Idea
 from factory.domain.task import TaskGraph
 from factory.llm import LLMClient
-from factory.services.plan_contracts import contract_feedback
-from factory.services.plan_coverage import coverage_feedback
+from factory.services.plan_contracts import contract_feedback, repair_dependencies
+from factory.services.plan_coverage import coverage_feedback, uncovered_features
 from factory.services.test_spec import ALLOWED_COMMANDS, spec_problems
 
 logger = logging.getLogger("factory.agents.planner")
@@ -45,6 +45,11 @@ class PlanningCouncil:
 
         current: TaskGraph | None = None
         critic_feedback = ""
+        # Лучший черновик за раунды: правка критики иногда «улучшает» план до
+        # состояния, где половина функций идеи потеряна (real-10: раунд 1 покрывал
+        # 4 из 5 функций, раунд 3 — ни одной). Худший раунд не должен затирать лучший.
+        best: TaskGraph | None = None
+        best_rank: tuple[int, int] | None = None
 
         for rnd in range(1, self.max_rounds + 1):
             # 1. Архитектор пишет план (первая итерация) или правит с учётом критики
@@ -54,15 +59,31 @@ class PlanningCouncil:
                     prompt, schema=TaskGraph, provider=self.provider, temperature=0.1,
                 )
                 draft.project_id = idea.idea_id  # проект наследует id идеи
+                # Забытые depends_on достраиваем сами: файл создаёт та задача,
+                # что упомянула его первой, — это факт плана, а не мнение LLM.
+                draft, repaired = repair_dependencies(draft)
+                if repaired:
+                    logger.info(
+                        "Раунд %d: достроены зависимости по контрактам: %.200s",
+                        rnd, "; ".join(repaired),
+                    )
                 errors = draft.validate_dependencies()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Раунд %d: архитектор не дал валидный план: %s", rnd, exc)
+                if best is not None:
+                    break  # уже есть черновик лучше — не теряем его из-за сбоя раунда
                 return None, f"архитектор не дал валидный план: {exc}"
 
             if errors:
                 logger.warning("Раунд %d: граф зависимостей невалиден: %s", rnd, errors)
                 critic_feedback = "; ".join(errors)
                 continue
+
+            # Детерминированная оценка черновика: непокрытые функции идеи и
+            # порванные контракты. Меньше — лучше; при равенстве берём свежий.
+            rank = self._blocker_rank(idea, draft)
+            if best_rank is None or rank <= best_rank:
+                best, best_rank = draft, rank
 
             # 2. Критик ищет дыры
             critic_feedback = self._criticize(critic_agent, idea, draft)
@@ -83,8 +104,9 @@ class PlanningCouncil:
         # задач не покрывал НИ ОДНОЙ из 6 функций идеи (архитектор расписал каркас
         # самой фабрики — TaskGraph/Scheduler/Executor/TestRunner/CLI), и пайплайн
         # всё равно ушёл в исполнение. Теперь такой план — эскалация.
-        if current is not None:
-            blockers = self._hard_blockers(idea, current)
+        draft = best if best is not None else current
+        if draft is not None:
+            blockers = self._hard_blockers(idea, draft)
             if blockers:
                 logger.warning(
                     "Раунд %d: план не прошёл детерминированные гейты: %.300s",
@@ -97,7 +119,7 @@ class PlanningCouncil:
                     "(TaskGraph, Scheduler, Executor, TestRunner, оркестратор, CLI — "
                     "это инфраструктура фабрики). Замечания:\n" + blockers
                 )
-            final = self._finalize(finalizer_agent, idea, current)
+            final = self._finalize(finalizer_agent, idea, draft)
             return final, f"условный консенсус после {self.max_rounds} раундов критики"
 
         return None, (
@@ -198,6 +220,12 @@ class PlanningCouncil:
             base += (
                 f"\nПредыдущая версия:\n{current.model_dump_json(indent=2)}\n"
                 f"Критика, которую нужно учесть:\n{feedback}\n"
+                "ПРАВИЛО ПРАВКИ (обязательно): верни предыдущую версию КАК ЕСТЬ, "
+                "исправив ТОЛЬКО перечисленное в критике. Не переписывай план с нуля "
+                "и не удаляй задачи, о которых в критике ничего не сказано: удалённая "
+                "задача = потерянная функция продукта (за это план заворачивают). "
+                "Новые задачи добавляй только под непокрытые функции из критики и "
+                "называй функцию в title/description/acceptance_criteria дословно.\n"
             )
         return base
 
@@ -232,6 +260,12 @@ class PlanningCouncil:
     def _contract_feedback(draft: TaskGraph) -> str:
         """Задачи используют файлы друг друга без зависимости (детерминированно)."""
         return contract_feedback(draft)
+
+    def _blocker_rank(self, idea: Idea, draft: TaskGraph) -> tuple[int, int]:
+        """(непокрытые функции идеи, порванные контракты) — меньше значит лучше."""
+        contracts = contract_feedback(draft)
+        gaps = sum(1 for line in contracts.splitlines() if line.strip().startswith("- "))
+        return len(uncovered_features(idea, draft)), gaps
 
     def _hard_blockers(self, idea: Idea, draft: TaskGraph) -> str:
         """Детерминированные блокеры плана: функции идеи и контракты задач.
@@ -290,6 +324,15 @@ class PlanningCouncil:
                 prompt, schema=TaskGraph, provider=self.provider, temperature=0.1,
             )
             out.project_id = idea.idea_id
+            # Финализатор — тот же LLM: он тоже забывает depends_on и умеет
+            # «улучшить» план до потери функций. Починка контрактов и сверка
+            # покрытия обязательны и здесь, иначе consensus-путь отдаёт испорченный граф.
+            out, _ = repair_dependencies(out)
+            if self._blocker_rank(idea, out) > self._blocker_rank(idea, draft):
+                logger.warning(
+                    "Финализатор ухудшил план (функции идеи/контракты) — берём черновик"
+                )
+                return draft
             return out
         except Exception as exc:  # noqa: BLE001
             logger.warning("Финализатор не ответил, берём черновик: %s", exc)
