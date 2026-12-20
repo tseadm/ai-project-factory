@@ -545,7 +545,7 @@ def planning_node(state: FactoryState, deps: GraphDeps) -> dict:
         # а не «поехали исполнять что попало». Гейт эскалации фиксирует причину,
         # чтобы владелец увидел её в `factory gate list` и переписал бриф.
         project_id = idea.idea_id or state.get("project_id") or "pipeline"
-        gate = deps.gates.create(
+        gate = deps.gates.create_or_reopen(
             gate_type=GateType.HUMAN_ESCALATION,
             project_id=project_id,
             description="Планировщик не выдал план, покрывающий продукт: " + note[:600],
@@ -825,7 +825,9 @@ def qa_node(state: FactoryState, deps: GraphDeps) -> dict:
         ps.tasks[tid].test_result = "pass" if res.passed else "fail"
         if res.escalated_to_owner:
             escalated = True
-            gate = deps.gates.create(
+            # Один гейт эскалации на проект (L18): иначе каждый провал QA
+            # плодил владельцу новый файл в data/real/gates.
+            gate = deps.gates.create_or_reopen(
                 gate_type=GateType.HUMAN_ESCALATION,
                 project_id=graph.project_id,
                 description=res.escalation_reason,
@@ -1017,7 +1019,10 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
     if report.verdict != "passed" and (
         attempt >= deps.verifier_max_attempts or not autofix_available
     ):
-        gate = deps.gates.create(
+        # Один гейт эскалации на проект (L18): real-10 породил 81 файл в
+        # data/real/gates, потому что каждый цикл верификации создавал новый
+        # HUMAN_ESCALATION. Владелец не мог понять, какое решение актуально.
+        gate = deps.gates.create_or_reopen(
             gate_type=GateType.HUMAN_ESCALATION,
             project_id=graph.project_id,
             description=(

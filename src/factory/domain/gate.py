@@ -81,6 +81,10 @@ class Gate(FactoryModel):
         description="Данные, на основе которых владелец решает",
     )
     decision: GateDecision | None = None
+    # Аудит повторных эскалаций (L18): гейт живёт один на (проект, тип),
+    # поэтому прошлые решения владельца копятся здесь, а не в новых файлах.
+    history: list[GateDecision] = Field(default_factory=list)
+    escalations: int = Field(default=0, ge=0)
     # Действия, которые гейт разблокирует (имена protected-функций/нод)
     unlocks: list[str] = Field(default_factory=list)
 
@@ -116,6 +120,36 @@ class Gate(FactoryModel):
             decided_by=decided_by,
             comment=comment,
         )
+
+    def reopen(
+        self,
+        description: str,
+        context: dict | None = None,
+        unlocks: list[str] | None = None,
+        timeout_hours: int = 72,
+    ) -> None:
+        """Переоткрыть решённый гейт под новую эскалацию (дедуп, L18).
+
+        Инцидент real-10: каждый цикл верификации после провала создавал
+        владельцу НОВЫЙ HUMAN_ESCALATION — 81 файл в data/real/gates, и понять,
+        какое решение ещё актуально, было нельзя. Гейт один на (проект, тип):
+        прошлое решение уходит в `history`, `escalations` показывает, сколько
+        раз поток возвращался к владельцу.
+        """
+        if self.decision is not None:
+            self.history = [*self.history, self.decision]
+        now = datetime.now(UTC)
+        self.decision = None
+        self.status = GateStatus.PENDING
+        self.description = description
+        if context is not None:
+            self.context = context
+        if unlocks:
+            self.unlocks = list(dict.fromkeys([*self.unlocks, *unlocks]))
+        self.escalations = self.escalations + 1
+        self.created_at = now.isoformat()
+        if self.expires_at:
+            self.expires_at = (now + timedelta(hours=timeout_hours)).isoformat()
 
     def ensure_approved(self, action: str) -> None:
         """Вызывается перед protected-действием. Гарантия на уровне кода.

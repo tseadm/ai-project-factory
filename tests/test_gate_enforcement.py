@@ -225,3 +225,64 @@ class TestAutoApproveSafety:
         s.auto_approve_gates = True
         with pytest.raises(RuntimeError, match="human-in-the-loop"):
             GateRegistry(s)
+
+
+class TestEscalationDedup:
+    """Один гейт эскалации на (проект, тип) вместо файла на каждый цикл (L18).
+
+    Инцидент real-10: 81 файл в data/real/gates, десятки из них — повторные
+    HUMAN_ESCALATION одного проекта. Владелец не мог понять, какое решение ещё
+    актуально, а `factory gate list` тонул в дублях.
+    """
+
+    def test_pending_escalation_is_reused(self, tmp_path):
+        reg = GateRegistry(_settings(tmp_path, auto_approve_gates=False))
+
+        first = reg.create_or_reopen(GateType.HUMAN_ESCALATION, "p-esc", "верификация 1")
+        second = reg.create_or_reopen(GateType.HUMAN_ESCALATION, "p-esc", "верификация 2")
+
+        assert second.gate_id == first.gate_id, "второй файл гейта не создаётся"
+        assert len(reg.list_gates(project_id="p-esc")) == 1
+        assert second.status == GateStatus.PENDING
+        assert second.description == "верификация 2", "причина обновляется на свежую"
+        assert second.escalations == 0, "решения ещё не было — переоткрывать нечего"
+
+    def test_decided_escalation_is_reopened_not_duplicated(self, tmp_path):
+        reg = GateRegistry(_settings(tmp_path, auto_approve_gates=False))
+        first = reg.create_or_reopen(GateType.HUMAN_ESCALATION, "p-esc", "верификация 1")
+        reg.decide(first.gate_id, approved=True, decided_by="owner", comment="продолжаем")
+
+        again = reg.create_or_reopen(GateType.HUMAN_ESCALATION, "p-esc", "верификация 2")
+
+        assert again.gate_id == first.gate_id, "тот же файл, а не новый гейт"
+        assert len(reg.list_gates(project_id="p-esc")) == 1
+        assert again.status == GateStatus.PENDING, "владелец обязан решить заново"
+        assert again.decision is None
+        assert again.escalations == 1
+        assert [d.decision for d in again.history] == ["approved"], "прошлое решение в аудите"
+        assert again.description == "верификация 2"
+        # Решение по переоткрытому гейту снова работает и не теряет историю.
+        decided = reg.decide(again.gate_id, approved=True, decided_by="owner", comment="ещё раз")
+        assert decided.is_approved()
+        assert [d.decision for d in decided.history] == ["approved"]
+        assert decided.decision is not None and decided.decision.comment == "ещё раз"
+
+    def test_other_gate_types_stay_separate(self, tmp_path):
+        reg = GateRegistry(_settings(tmp_path, auto_approve_gates=False))
+        esc = reg.create_or_reopen(GateType.HUMAN_ESCALATION, "p-esc", "нужен человек")
+        idea = reg.create_or_reopen(GateType.IDEA_APPROVAL, "p-esc", "идея")
+
+        assert esc.gate_id != idea.gate_id, "дедуп только внутри типа гейта"
+        assert len(reg.list_gates(project_id="p-esc")) == 2
+
+    def test_reopen_does_not_grant_permission_by_itself(self, tmp_path):
+        """Переоткрытие — не одобрение: protected-действие по-прежнему закрыто."""
+        reg = GateRegistry(_settings(tmp_path, auto_approve_gates=False))
+        gate = reg.create_or_reopen(
+            GateType.HUMAN_ESCALATION, "p-esc", "верификация 1", unlocks=["manual_fix"],
+        )
+        reg.decide(gate.gate_id, approved=True, decided_by="owner")
+        reopened = reg.create_or_reopen(GateType.HUMAN_ESCALATION, "p-esc", "верификация 2")
+
+        with pytest.raises(PermissionDenied):
+            reg.require(reopened, "manual_fix")

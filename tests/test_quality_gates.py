@@ -1303,3 +1303,40 @@ def test_verification_escalates_when_autofix_rounds_exhausted(graph_env):
         assert "autofix_rounds" not in out
     finally:
         g.close()
+
+
+def test_repeated_verification_escalation_reuses_one_gate(graph_env):
+    """Два цикла верификации подряд не плодят HUMAN_ESCALATION-гейты (L18).
+
+    Инцидент real-10: 81 файл в data/real/gates — по гейту на каждый цикл
+    верификации. Владелец видел десятки «ждут решения» по одному проекту и не
+    понимал, какое решение актуально.
+    """
+    from factory.graph.builder import create_factory_graph
+    from factory.graph.nodes import verification_node
+
+    g = create_factory_graph()
+    try:
+        pid = "autofix4"
+        (Path(g.settings.workdir_root) / pid).mkdir(parents=True, exist_ok=True)
+        graph = _cgraph(_ctask("T1", "test -f app/db.py"))
+        state = _verification_state(
+            graph, pid, autofix_rounds=g.settings.autofix_max_rounds,
+        )
+        first = verification_node(state, g.deps)
+        second = verification_node(state, g.deps)
+
+        assert first["verification_gate_id"], "раунды кончились — нужен человек"
+        assert first["verification_gate_id"] == second["verification_gate_id"], (
+            "повторная эскалация переоткрывает тот же гейт, а не создаёт новый"
+        )
+        gates = [
+            item for item in g.deps.gates.list_gates(project_id=graph.project_id)
+            if item.gate_type.value == "human_escalation"
+        ]
+        assert len(gates) == 1, "на проект — один гейт эскалации"
+        assert gates[0].escalations == 1, "повтор зафиксирован в аудите гейта"
+        files = list(Path(g.settings.gates_dir).glob("*.json"))
+        assert len(files) == 1, f"на диске один файл гейта, а не {len(files)}"
+    finally:
+        g.close()

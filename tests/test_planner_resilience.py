@@ -238,7 +238,10 @@ def _stub_deps(llm: _SeqLLM) -> SimpleNamespace:
     return SimpleNamespace(
         llm=llm,
         notion=SimpleNamespace(sync_task_graph=lambda graph: "notion:mock"),
-        gates=SimpleNamespace(create=lambda **kw: SimpleNamespace(gate_id="gate-1")),
+        gates=SimpleNamespace(
+            create=lambda **kw: SimpleNamespace(gate_id="gate-1"),
+            create_or_reopen=lambda **kw: SimpleNamespace(gate_id="gate-1"),
+        ),
         notify=SimpleNamespace(notify_gate=lambda *a, **k: None),
     )
 

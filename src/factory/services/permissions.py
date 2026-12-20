@@ -160,17 +160,7 @@ class GateRegistry:
         # аудит-трейл решения владельца.
         if self._path(gate.gate_id).exists():
             gate.gate_id = f"{gate.gate_id}-{uuid4().hex[:4]}"
-        if self.auto_approve and gate.gate_type not in HUMAN_ONLY_GATES:
-            gate.approve(decided_by="auto_approve (dev/demo)")
-        elif self.auto_approve:
-            logger.warning(
-                "Авто-одобрение НЕ применено к гейту %s (%s): обязательный human-гейт раздела 0",
-                gate.gate_id, gate.gate_type.value,
-            )
-            logger.info("AUDIT %s", audit_json(
-                "gate.auto_approve_skipped",
-                gate_id=gate.gate_id, type=gate.gate_type.value, reason="human_only_gate",
-            ))
+        self._auto_approve(gate)
         self.save(gate)
         logger.info("Гейт создан: %s (%s) project=%s status=%s",
                     gate.gate_id, gate.gate_type.value, project_id, gate.status.value)
@@ -183,6 +173,84 @@ class GateRegistry:
                 project_id=project_id,
             ),
         )
+        return gate
+
+    def _auto_approve(self, gate: Gate) -> None:
+        """Авто-одобрение (ТОЛЬКО dev/demo) — обязательные гейты раздела 0 не пробивает."""
+        if not self.auto_approve:
+            return
+        if gate.gate_type not in HUMAN_ONLY_GATES:
+            gate.approve(decided_by="auto_approve (dev/demo)")
+            return
+        logger.warning(
+            "Авто-одобрение НЕ применено к гейту %s (%s): обязательный human-гейт раздела 0",
+            gate.gate_id, gate.gate_type.value,
+        )
+        logger.info("AUDIT %s", audit_json(
+            "gate.auto_approve_skipped",
+            gate_id=gate.gate_id, type=gate.gate_type.value, reason="human_only_gate",
+        ))
+
+    def create_or_reopen(
+        self,
+        gate_type: GateType,
+        project_id: str,
+        description: str,
+        context: dict | None = None,
+        unlocks: list[str] | None = None,
+        timeout_hours: int | None = None,
+    ) -> Gate:
+        """Эскалация владельцу: один гейт на (проект, тип) вместо файла на цикл.
+
+        Инцидент real-10: 81 файл в data/real/gates, десятки из них — повторные
+        HUMAN_ESCALATION одного проекта. Владелец не понимал, какое решение ещё
+        актуально, а `factory gate list` тонул в дублях.
+
+        * гейт ждёт решения -> тот же файл, обновляем причину и контекст;
+        * гейт уже решён     -> переоткрываем (решение уходит в history);
+        * гейта ещё нет      -> создаём как обычно.
+        """
+        timeout = timeout_hours or self.default_timeout_hours
+        existing = [
+            g for g in self.list_gates(project_id=project_id)
+            if g.gate_type == gate_type
+        ]
+        if not existing:
+            return self.create(
+                gate_type=gate_type,
+                project_id=project_id,
+                description=description,
+                context=context,
+                unlocks=unlocks,
+                timeout_hours=timeout,
+            )
+        gate = max(existing, key=lambda g: (g.escalations, g.created_at))
+        if gate.status == GateStatus.PENDING:
+            gate.description = description
+            if context is not None:
+                gate.context = context
+            if unlocks:
+                gate.unlocks = list(dict.fromkeys([*gate.unlocks, *unlocks]))
+            self.save(gate)
+            logger.info(
+                "Гейт %s (%s) уже ждёт решения — переиспользую, новый файл не создаю",
+                gate.gate_id, gate.gate_type.value,
+            )
+            return gate
+        gate.reopen(description, context=context, unlocks=unlocks, timeout_hours=timeout)
+        self._auto_approve(gate)
+        self.save(gate)
+        logger.info(
+            "Гейт %s (%s) переоткрыт (эскалация #%d) — владелец решает заново",
+            gate.gate_id, gate.gate_type.value, gate.escalations,
+        )
+        logger.info("AUDIT %s", audit_json(
+            "gate.reopened",
+            gate_id=gate.gate_id,
+            type=gate.gate_type.value,
+            project_id=project_id,
+            escalations=gate.escalations,
+        ))
         return gate
 
     # ------------------------------------------------------------------ decide
