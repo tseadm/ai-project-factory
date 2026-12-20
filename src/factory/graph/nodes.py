@@ -101,6 +101,7 @@ class GraphDeps:
         verifier_provider: str = "",
         verifier_max_attempts: int = 2,
         autofix_max_rounds: int = 2,
+        escalation_auto_rounds: int = 1,
         metrics: Any = None,
         market_analysis_enabled: bool = True,
         market_analysis_top_n: int = 3,
@@ -140,6 +141,8 @@ class GraphDeps:
         self.metrics = metrics or MetricsAggregator(workdir_root)
         self.verifier_max_attempts = verifier_max_attempts
         self.autofix_max_rounds = autofix_max_rounds
+        # Сколько раз одобренная эскалация выдаёт новый раунд авто-фикса (L30).
+        self.escalation_auto_rounds = escalation_auto_rounds
         self.market_analysis_enabled = market_analysis_enabled
         self.market_analysis_top_n = market_analysis_top_n
         self.feedback_enabled = feedback_enabled
@@ -1011,37 +1014,47 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
 
     # Авто-фикс вместо эскалации: блокирующие находки -> задачи-фиксы, поток
     # возвращается в execution. Человека зовём, только если раунды кончились.
-    rounds = int(state.get("autofix_rounds", 0))
-    autofix_available = rounds < deps.autofix_max_rounds
-    if report.verdict != "passed" and autofix_available:
+    def _apply_autofix(round_no: int) -> bool:
+        """Вернуть в очередь незавершённые задачи + задачи-фиксы (L30).
+
+        True, если в граф реально что-то добавили: без этого «выдать новый
+        раунд» было бы сбросом счётчиков в пустоту.
+        """
         # Незавершённые задачи возвращаем в очередь как есть: у них есть
         # описание, критерии и настоящий test_spec. Новая задача «Авто-фикс:
         # Задача T9 не завершена» с `test -d .` ничего создать не могла (real-9).
         revive = revive_targets(report)
-        fix_tasks = fix_tasks_from_report(graph, report, rounds + 1)
-        if fix_tasks or revive:
-            graph.tasks.extend(fix_tasks)
-            stored_ps = state.get("project_state") or {}
-            ps_fix = (
-                ProjectState.model_validate(stored_ps)
-                if stored_ps
-                else _init_project_state(graph_data=graph.model_dump())
-            )
-            for tid in revive:
-                ps_fix.tasks[tid] = TaskRunState(status="pending")
-            for fix_task in fix_tasks:
-                ps_fix.tasks[fix_task.task_id] = TaskRunState(status="pending")
-            ps_fix.compute_progress()
-            ret["task_graph"] = graph.model_dump()
-            ret["project_state"] = ps_fix.model_dump()
+        fix_tasks = fix_tasks_from_report(graph, report, round_no)
+        if not fix_tasks and not revive:
+            return False
+        graph.tasks.extend(fix_tasks)
+        stored_ps = state.get("project_state") or {}
+        ps_fix = (
+            ProjectState.model_validate(stored_ps)
+            if stored_ps
+            else _init_project_state(graph_data=graph.model_dump())
+        )
+        for tid in revive:
+            ps_fix.tasks[tid] = TaskRunState(status="pending")
+        for fix_task in fix_tasks:
+            ps_fix.tasks[fix_task.task_id] = TaskRunState(status="pending")
+        ps_fix.compute_progress()
+        ret["task_graph"] = graph.model_dump()
+        ret["project_state"] = ps_fix.model_dump()
+        ret["audit_log"].append(
+            f"autofix round {round_no}: "
+            + (f"revive {', '.join(revive)}; " if revive else "")
+            + ", ".join(t.task_id for t in fix_tasks)
+        )
+        return True
+
+    rounds = int(state.get("autofix_rounds", 0))
+    autofix_available = rounds < deps.autofix_max_rounds
+    if report.verdict != "passed" and autofix_available:
+        if _apply_autofix(rounds + 1):
             ret["autofix_rounds"] = rounds + 1
             # свежий бюджет попыток верификации на новый раунд авто-фикса
             ret["verification_attempts"] = 0
-            ret["audit_log"].append(
-                f"autofix round {rounds + 1}: "
-                + (f"revive {', '.join(revive)}; " if revive else "")
-                + ", ".join(t.task_id for t in fix_tasks)
-            )
             return ret
 
     if report.verdict != "passed" and (
@@ -1061,6 +1074,22 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
             unlocks=["manual_fix"],
         )
         deps.notify.notify_gate(gate.gate_id, graph.project_id, gate.description)
+        # Решение по эскалации уже есть (auto-approve в dev/demo или владелец
+        # одобрил раньше) — останавливать поток не за чем: выдаём новый раунд
+        # авто-фикса. Живой прогон real-11 (L30): гейт эскалации одобрен, а
+        # поток встал на end и 20 блокирующих находок остались непочиненными.
+        # Ограничитель `escalation_auto_rounds` не даёт крутиться вечно.
+        granted = int(state.get("escalation_rounds", 0))
+        if gate.is_approved() and granted < int(getattr(deps, "escalation_auto_rounds", 0)):
+            _apply_autofix(rounds + granted + 1)
+            ret["escalation_rounds"] = granted + 1
+            ret["autofix_rounds"] = 0
+            ret["verification_attempts"] = 0
+            ret["verification_report"]["verdict"] = "escalated"
+            ret["audit_log"].append(
+                f"escalation {gate.gate_id} approved -> autofix round {granted + 1}"
+            )
+            return ret
         ret["verification_gate_id"] = gate.gate_id
         ret["verification_report"]["verdict"] = "escalated"
         ret["audit_log"].append(f"created gate {gate.gate_id} (human_escalation)")

@@ -146,6 +146,7 @@ class FactoryGraph:
             metrics=self.metrics,
             verifier_max_attempts=self.settings.verifier_max_attempts,
             autofix_max_rounds=self.settings.autofix_max_rounds,
+            escalation_auto_rounds=self.settings.escalation_auto_rounds,
             market_analysis_enabled=self.settings.market_analysis_enabled,
             market_analysis_top_n=self.settings.market_analysis_top_n,
             feedback_enabled=self.settings.feedback_enabled,
@@ -609,6 +610,8 @@ class FactoryGraph:
             "autofix_rounds": 0,
             "verification_attempts": 0,
             "qa_escalated_to_owner": False,
+            # Явное решение владельца (resume) — новый бюджет эскалаций (L30).
+            "escalation_rounds": 0,
         }
         self.graph.update_state(config, reset)
         logger.info("Эскалация %s одобрена — выдан новый цикл авто-фикса", gate_id)

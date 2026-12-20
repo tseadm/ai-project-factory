@@ -82,6 +82,9 @@ class FactoryState(MessagesState):
     # Раунды авто-фикса (lever 7): провал верификации -> задачи-фиксы.
     # Человека зовём (HUMAN_ESCALATION), только когда раунды кончились.
     autofix_rounds: int = 0
+    # Сколько раз уже одобренная эскалация выдала новый раунд авто-фикса (L30).
+    # Ограничитель: без него «решение есть -> продолжай» крутилось бы вечно.
+    escalation_rounds: int = 0
 
     # ---- OPS / GROWTH / REPORT ----
     hosting_upgrade_gate_id: str = ""

@@ -1290,6 +1290,10 @@ def test_verification_escalates_when_autofix_rounds_exhausted(graph_env):
 
     g = create_factory_graph()
     try:
+        # L30: авто-раунд по УЖЕ ОДОБРЕННОЙ эскалации проверяется отдельно
+        # (tests/test_escalation_continue.py). Здесь важна ветка остановки:
+        # бюджет авто-раундов 0 -> гейт остаётся в состоянии, поток стоит.
+        g.deps.escalation_auto_rounds = 0
         pid = "autofix2"
         (Path(g.settings.workdir_root) / pid).mkdir(parents=True, exist_ok=True)
         graph = _cgraph(_ctask("T1", "test -f app/db.py"))
@@ -1317,6 +1321,7 @@ def test_repeated_verification_escalation_reuses_one_gate(graph_env):
 
     g = create_factory_graph()
     try:
+        g.deps.escalation_auto_rounds = 0  # см. L30 в тесте выше
         pid = "autofix4"
         (Path(g.settings.workdir_root) / pid).mkdir(parents=True, exist_ok=True)
         graph = _cgraph(_ctask("T1", "test -f app/db.py"))
