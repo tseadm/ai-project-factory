@@ -242,6 +242,31 @@ def gate_decide(
         g.close()
 
 
+@gate_app.command("compact")
+def gate_compact(
+    project_id: str = typer.Option("", "--project", "-p", help="Только этот проект"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Показать, что будет перенесено, и ничего не менять"
+    ),
+) -> None:
+    """Схлопнуть дубли гейтов: один файл на (проект, тип), остальные — в archive/ (L22)."""
+    g = _graph()
+    try:
+        report = g.gates.compact(project_id=project_id or None, dry_run=dry_run)
+        verb = "будет перенесено" if dry_run else "перенесено"
+        console.print(
+            f"[green]Гейтов оставлено: {report['kept']}; {verb} в archive/: "
+            f"{report['archived']} (решений сохранено в history: "
+            f"{report['decisions_merged']})[/green]"
+        )
+        for gate_id in report["archived_ids"][:20]:
+            console.print(f"  archive <- {gate_id}")
+        if len(report["archived_ids"]) > 20:
+            console.print(f"  … ещё {len(report['archived_ids']) - 20}")
+    finally:
+        g.close()
+
+
 # ------------------------------------------------------------------ demo
 
 @app.command()

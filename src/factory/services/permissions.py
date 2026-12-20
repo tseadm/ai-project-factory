@@ -15,6 +15,7 @@ import json
 import logging
 import re
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -252,6 +253,92 @@ class GateRegistry:
             escalations=gate.escalations,
         ))
         return gate
+
+    # ------------------------------------------------------------------ compact
+
+    @staticmethod
+    def _canonical_key(gate: Gate) -> tuple:
+        """Кого из дублей оставить главным: разрешение > решение > история.
+
+        Последний элемент — `gate_id`: он уникален, поэтому выбор канонического
+        гейта детерминирован даже для полностью одинаковых pending-дублей
+        (иначе результат зависит от порядка обхода каталога).
+        """
+        approved = 1 if (gate.status == GateStatus.APPROVED and not gate.is_expired()) else 0
+        decided = 1 if gate.decision is not None else 0
+        return (approved, decided, gate.escalations, gate.created_at, gate.gate_id)
+
+    def compact(self, project_id: str | None = None, dry_run: bool = False) -> dict:
+        """Схлопнуть дубли гейтов: один файл на (проект, тип), остальные — в archive/.
+
+        Инцидент real-10: до дедупа (L18/L20) каждый цикл создавал новый гейт — в
+        data/real/gates накопилось 93 файла, из них 92 дубля. Новый код дублей не
+        плодит, но старые надо убрать из рабочего каталога: иначе `factory gate
+        list` тонет в них, а решения владельца теряются среди одинаковых описаний.
+
+        Канонический гейт выбирается детерминированно (действующее APPROVED-разрешение
+        важнее свежего pending — иначе владелец молча терял бы доступ). Решения
+        дублей НЕ выбрасываются: их `decision` переносится в `history` канонического.
+        Файлы дублей не удаляются, а переносятся в `<gates_dir>/archive/`, и каждая
+        архивация пишется строкой в `archive/index.jsonl` (аудит-трейл).
+        """
+        groups: dict[tuple[str, str], list[Gate]] = {}
+        for gate in self.list_gates(project_id=project_id):
+            groups.setdefault((gate.project_id, gate.gate_type.value), []).append(gate)
+        archive_dir = self._dir / "archive"
+        archived: list[str] = []
+        kept: list[str] = []
+        merged = 0
+        now = datetime.now(UTC)
+        for _key, gates in sorted(groups.items()):
+            gates.sort(key=self._canonical_key, reverse=True)
+            canonical, duplicates = gates[0], gates[1:]
+            kept.append(canonical.gate_id)
+            if not duplicates:
+                continue
+            group_merged = False
+            for dup in duplicates:
+                if dup.decision is not None:
+                    canonical.history = [*canonical.history, dup.decision]
+                    merged += 1
+                    group_merged = True
+                archived.append(dup.gate_id)
+                if dry_run:
+                    continue
+                source = self._path(dup.gate_id)
+                if source.exists():
+                    archive_dir.mkdir(parents=True, exist_ok=True)
+                    source.replace(archive_dir / source.name)
+                with (archive_dir / "index.jsonl").open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(
+                        {
+                            "archived_at": now.isoformat(),
+                            "gate_id": dup.gate_id,
+                            "type": dup.gate_type.value,
+                            "project_id": dup.project_id,
+                            "status": dup.status.value,
+                            "kept_gate_id": canonical.gate_id,
+                            "decision": dup.decision.decision if dup.decision else "",
+                        },
+                        ensure_ascii=False,
+                    ) + "\n")
+            if not dry_run and group_merged:
+                self.save(canonical)
+        if archived and not dry_run:
+            logger.info("AUDIT %s", audit_json(
+                "gate.compacted",
+                kept=len(kept),
+                archived=len(archived),
+                decisions_merged=merged,
+            ))
+        return {
+            "kept": len(kept),
+            "archived": len(archived),
+            "decisions_merged": merged,
+            "kept_ids": kept,
+            "archived_ids": archived,
+            "dry_run": dry_run,
+        }
 
     # ------------------------------------------------------------------ decide
 
