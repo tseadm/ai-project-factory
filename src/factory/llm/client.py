@@ -11,15 +11,22 @@ import json
 import logging
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from pydantic import BaseModel
 
 from factory.config import Settings
 from factory.domain.llm import ProviderConfig, ProviderUsage, Tier, today_str
+from factory.llm.pricing import PRICE_SOURCE_UNKNOWN, Price, resolve_price
+
+if TYPE_CHECKING:
+    from factory.services.economics import ProjectSpend
 
 logger = logging.getLogger("factory.llm")
 
@@ -66,6 +73,27 @@ def _is_fatal_provider_error(status_code: int, text: str = "") -> bool:
     return any(marker in low for marker in _FATAL_MARKERS)
 
 
+# Поток, которому засчитывается расход. Выставляется через bind_project()
+# (FactoryGraph.run) — ContextVar, потому что LLMClient один на процесс и
+# потоки могут идти в разных тредах.
+_PROJECT: ContextVar[str] = ContextVar("factory_llm_project", default="")
+
+
+@contextmanager
+def bind_project(project_id: str) -> Iterator[None]:
+    """Все вызовы LLM внутри блока засчитываются потоку project_id."""
+    token = _PROJECT.set(str(project_id or ""))
+    try:
+        yield
+    finally:
+        _PROJECT.reset(token)
+
+
+def current_project() -> str:
+    """Поток, которому сейчас засчитывается расход ('' -> ничей)."""
+    return _PROJECT.get()
+
+
 @dataclass
 class LLMResponse:
     content: str
@@ -93,6 +121,7 @@ class LLMClient:
         self._load_providers()
         # провайдер -> ProviderUsage (в памяти + персист в llm_usage.json)
         self._usage: dict[str, ProviderUsage] = {}
+        self._prices: dict[str, Price] = {}
         self._restore_usage()
         # провайдер -> monotonic-время, до которого он считается нездоровым
         self._unhealthy: dict[str, float] = {}
@@ -230,6 +259,8 @@ class LLMClient:
                 enabled=bool(key) if is_real else True,  # mock: провайдеры "доступны"
                 tier=Tier(tier),
                 cost_per_1m_input_usd=cost,
+                # Цена выхода: у моделей он в 3–4 раза дороже входа.
+                cost_per_1m_output_usd=getattr(section, "cost_per_1m_output_usd", 0.0),
                 free_daily_requests_limit=req_limit,
                 free_daily_tokens_limit=tok_limit,
                 max_tokens=getattr(section, "max_tokens", 8192),
@@ -402,6 +433,51 @@ class LLMClient:
             6,
         )
 
+    def price_for(self, name: str) -> Price:
+        """Цена провайдера в деньгах: конфиг → прайс модели → free → unknown."""
+        cached = self._prices.get(name)
+        if cached is not None:
+            return cached
+        cfg = self.provider_config(name)
+        price = resolve_price(
+            cfg.model,
+            tier=str(cfg.tier),
+            input_usd=cfg.cost_per_1m_input_usd,
+            output_usd=getattr(cfg, "cost_per_1m_output_usd", 0.0),
+        )
+        self._prices[name] = price
+        return price
+
+    # ------------------------------------------------------------ экономика
+
+    @property
+    def data_root(self) -> Path | None:
+        """Каталог данных фабрики (`<workdir_root>/..`), где лежат файлы расхода."""
+        root = getattr(self.settings, "workdir_root", None)
+        if not root:
+            return None
+        return Path(root).parent
+
+    def _spend_ledger(self):
+        """Накопитель расхода по потокам.
+
+        Импорт локальный: `factory.services` тянет `budget_router`, который сам
+        импортирует LLMClient — на уровне модуля это был бы цикл.
+        """
+        root = self.data_root
+        if root is None:
+            return None
+        from factory.services.economics import SpendLedger
+
+        return SpendLedger(root)
+
+    def spend_for_project(self, project_id: str) -> ProjectSpend | None:
+        """Сколько денег стоил LLM для потока (None -> вызовов не было)."""
+        ledger = self._spend_ledger()
+        if ledger is None or not project_id:
+            return None
+        return ledger.for_project(project_id)
+
     # ------------------------------------------------------------------ real
 
     def _real_chat(
@@ -483,20 +559,41 @@ class LLMClient:
         # если ответ ушёл в reasoning_content или отфильтрован. Пустая строка
         # даёт понятную ошибку парсинга вместо AttributeError 'NoneType'.
         content = message.get("content") or message.get("reasoning_content") or ""
-        usage = data.get("usage", {})
-        in_tokens = int(usage.get("prompt_tokens", 0) or 0)
-        self._record(cfg, tokens=in_tokens, cost=in_tokens / 1_000_000 * cfg.cost_per_1m_input_usd)
+        usage = data.get("usage", {}) or {}
+        price = self.price_for(cfg.name)
+        prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+        # Выход модели тоже деньги (и обычно дороже входа) — раньше он не
+        # считался вообще, поэтому расход был занижен.
+        completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+        cost = price.cost(prompt_tokens, completion_tokens)
+        self._record(
+            cfg,
+            tokens=prompt_tokens + completion_tokens,
+            cost=cost,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            price_source=price.source,
+        )
         self.mark_healthy(cfg.name)
         return LLMResponse(
             content=content,
             provider=cfg.name,
             model=cfg.model,
             usage=usage,
-            cost_usd=in_tokens / 1_000_000 * cfg.cost_per_1m_input_usd,
+            cost_usd=cost,
             raw=data,
         )
 
-    def _record(self, cfg: ProviderConfig, tokens: int, cost: float) -> None:
+    def _record(
+        self,
+        cfg: ProviderConfig,
+        tokens: int = 0,
+        cost: float = 0.0,
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        price_source: str = "",
+    ) -> None:
         day = today_str()
         u = self._usage.setdefault(cfg.name, ProviderUsage(provider=cfg.name, date=day))
         if u.date != day:
@@ -504,20 +601,38 @@ class LLMClient:
             self._usage[cfg.name] = u
         u.requests_used += 1
         u.tokens_used += tokens
+        u.prompt_tokens += prompt_tokens
+        u.completion_tokens += completion_tokens
         u.est_cost_usd = round(u.est_cost_usd + cost, 6)
+        if price_source:
+            u.price_source = price_source
         self._persist_usage()
+        # Юнит-экономика потока: если расход привязан к потоку (bind_project).
+        project_id = current_project()
+        if project_id:
+            ledger = self._spend_ledger()
+            if ledger is not None:
+                ledger.add(
+                    project_id,
+                    provider=cfg.name,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost,
+                    priced=price_source != PRICE_SOURCE_UNKNOWN,
+                    day=day,
+                )
 
     # ------------------------------------------------------------------ persist
 
     def _usage_path(self) -> Path | None:
-        """Файл счётчиков: <workdir_root>/../llm_usage.json (на тенанта).
+        """Файл счётчиков: <data_root>/llm_usage.json (на тенанта).
 
         None -> персистентность выключена (нет workdir_root).
         """
-        root = getattr(self.settings, "workdir_root", None)
-        if not root:
+        root = self.data_root
+        if root is None:
             return None
-        return Path(root).parent / "llm_usage.json"
+        return root / "llm_usage.json"
 
     def _persist_usage(self) -> None:
         """Сохранить счётчики на диск, чтобы лимит пережил рестарт процесса.
@@ -536,7 +651,10 @@ class LLMClient:
                     name: {
                         "requests_used": u.requests_used,
                         "tokens_used": u.tokens_used,
+                        "prompt_tokens": u.prompt_tokens,
+                        "completion_tokens": u.completion_tokens,
                         "est_cost_usd": u.est_cost_usd,
+                        "price_source": u.price_source,
                     }
                     for name, u in self._usage.items()
                 },
@@ -563,7 +681,10 @@ class LLMClient:
                 date=today_str(),
                 requests_used=int(raw.get("requests_used") or 0),
                 tokens_used=int(raw.get("tokens_used") or 0),
+                prompt_tokens=int(raw.get("prompt_tokens") or 0),
+                completion_tokens=int(raw.get("completion_tokens") or 0),
                 est_cost_usd=float(raw.get("est_cost_usd") or 0.0),
+                price_source=str(raw.get("price_source") or ""),
             )
 
     # ------------------------------------------------------------------ mock

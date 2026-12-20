@@ -33,7 +33,7 @@ from factory.graph.nodes import (
     verification_node,
 )
 from factory.graph.state import FactoryState
-from factory.llm import LLMClient
+from factory.llm import LLMClient, bind_project
 from factory.services.budget_router import BudgetRouter
 from factory.services.deployer import Deployer
 from factory.services.metrics import MetricsAggregator
@@ -437,7 +437,21 @@ class FactoryGraph:
         Отложенная публикация: если цикл уже завершился, а владелец одобрил
         гейт PUBLIC_COMMUNICATION позже, resume выполняет publish_node и
         записывает результат в state — иначе одобрение «повисало» без эффекта.
+
+        Расход LLM за весь прогон засчитывается потоку (юнит-экономика L27):
+        без привязки деньги растворялись в дневном счётчике провайдеров, и
+        «сколько стоил этот продукт» посчитать было нельзя.
         """
+        project_id = (
+            (initial or {}).get("project_id")
+            or self.get_state(thread_id).get("project_id")
+            or thread_id
+        )
+        with bind_project(str(project_id)):
+            return self._run(thread_id, initial)
+
+    def _run(self, thread_id: str, initial: dict | None = None) -> dict:
+        """Тело прогона (без привязки расхода к потоку)."""
         config = {"configurable": {"thread_id": thread_id}}
         if not initial:
             st = self.get_state(thread_id)

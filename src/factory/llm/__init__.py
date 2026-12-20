@@ -6,12 +6,19 @@ from factory.llm.client import (
     LLMResponse,
     StructuredOutputError,
     TruncatedOutputError,
+    bind_project,
+    current_project,
 )
+from factory.llm.pricing import Price, resolve_price
 
 __all__ = [
     "LLMClient",
     "LLMError",
     "LLMResponse",
+    "Price",
     "StructuredOutputError",
     "TruncatedOutputError",
+    "bind_project",
+    "current_project",
+    "resolve_price",
 ]

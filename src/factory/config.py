@@ -29,7 +29,10 @@ class ProviderSettings(BaseSettings):
     supports_temperature: bool = True
     enabled: bool = False
     tier: str = "free"  # free | paid
+    # Цена в деньгах (USD за 1M токенов). Ноль = «не задано» — тогда берётся
+    # публичный прайс модели (llm/pricing.py), иначе расход считался нулевым.
     cost_per_1m_input_usd: float = 0.0
+    cost_per_1m_output_usd: float = 0.0
     free_daily_requests_limit: int = 0
     free_daily_tokens_limit: int = 0
 

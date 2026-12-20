@@ -41,6 +41,7 @@ from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
 from factory.services.deployer import Deployer
 from factory.services.directories import DirectorySource
+from factory.services.economics import spend_line as economics_spend_line
 from factory.services.enrichment import LeadEnricher
 from factory.services.feedback import FeedbackStore
 from factory.services.git_service import GitService, mask_credentials
@@ -1594,7 +1595,10 @@ def _phases_from_state(state: FactoryState) -> list[PhasePlan]:
     raw = pitch.get("phases") or []
     if not raw:
         shortlisted = state.get("shortlisted") or []
-        raw = ((shortlisted[0] or {}).get("niche") or {}).get("phases") or []
+        # Пустой shortlisted — это не повод падать: reporting_node вызывается и
+        # на состоянии без идеи (докрутка после эскалации), где стадий просто нет.
+        first = shortlisted[0] if shortlisted else {}
+        raw = ((first or {}).get("niche") or {}).get("phases") or []
     phases: list[PhasePlan] = []
     for item in raw:
         try:
@@ -1647,6 +1651,14 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     report += f"\n\n**Качество результата:** {score.as_line()}"
     for note in score.notes:
         report += f"\n> {note}"
+    # Экономика (L27): расход на LLM в деньгах и окупаемость против MRR.
+    # Раньше денежной оценки не было вовсе (est_cost_usd: 0.0), и «сколько
+    # стоил этот продукт» посчитать было нельзя.
+    get_spend = getattr(deps.llm, "spend_for_project", None)
+    spend = get_spend(pid) if callable(get_spend) else None
+    spend_dict = spend.as_dict() if spend is not None else None
+    if spend is not None:
+        report += f"\n\n{economics_spend_line(spend, mrr_usd=snapshot.mrr)}"
     # Один гейт continue/kill на проект (L20): каждый цикл отчёта раньше создавал
     # новый файл — у real-10 их накопилось 7, и владелец не видел, какое решение
     # актуально. Теперь: pending -> обновляем причину, решённый -> переоткрываем.
@@ -1659,6 +1671,7 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
             "metrics": snapshot.as_dict(),
             "quality_score": score.as_dict(),
             "observation": window.as_dict(),
+            "economics": spend_dict,
         },
         unlocks=["continue_project"],
     )
@@ -1672,6 +1685,7 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
         "kill_continue_gate_id": gate.gate_id,
         "metrics": snapshot.as_dict(),
         "quality_score": score.as_dict(),
+        "llm_spend": spend_dict,
         "phase_review": review.model_dump(),
         # Отчёт — последняя точка, где состояние видит владелец: снимаем ошибки
         # задач, которые уже done (L21, иначе «T3: CI проекта красный» висит

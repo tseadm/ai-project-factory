@@ -461,6 +461,13 @@ def report(
                 "\n\n> Метрики не собраны (нет metrics.json, Plausible и успешного деплоя). "
                 "Рекомендация основана на отсутствии данных."
             )
+        # Экономика (L27): тот же расчёт, что в reporting_node, — расход на LLM
+        # в деньгах и окупаемость против MRR потока.
+        from factory.services.economics import spend_line
+
+        spend = g.llm.spend_for_project(pid)
+        if spend is not None:
+            text += f"\n\n{spend_line(spend, mrr_usd=snapshot.mrr)}"
 
         console.print(text)
         console.print(f"[dim]source={snapshot.source}[/dim]")
@@ -472,6 +479,94 @@ def report(
             ).notify(text)
     finally:
         g.close()
+
+
+# ------------------------------------------------------------------ cost
+
+
+@app.command()
+def cost(
+    project_id: str = typer.Option("", "--project", "-p", help="Поток (по умолчанию все)"),
+    json_output: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Сколько денег стоил LLM: сегодня и по потокам (юнит-экономика, L27).
+
+    Читает llm_usage.json (дневной счётчик провайдеров) и llm_spend.json
+    (накопительно по потокам). Ничего не запускает и денег не тратит.
+    """
+    import json as _json
+
+    from factory.config import get_settings
+    from factory.services.economics import SpendLedger, read_daily_usage, requests_word
+
+    s = get_settings()
+    root = Path(s.workdir_root).parent
+    ledger = SpendLedger(root)
+    if project_id:
+        spend = ledger.for_project(project_id)
+        if spend is None:
+            console.print(f"[yellow]По потоку {project_id} расходов LLM не записано[/yellow]")
+            raise typer.Exit(code=1)
+        if json_output:
+            console.print_json(_json.dumps(spend.as_dict(), ensure_ascii=False))
+            return
+        console.print(f"[bold]Поток {project_id}:[/bold]")
+        console.print(f"  запросов: {spend.requests}")
+        console.print(
+            f"  токенов: {spend.tokens} (вход {spend.prompt_tokens}, "
+            f"выход {spend.completion_tokens})"
+        )
+        console.print(f"  расход: ${spend.est_cost_usd:.4f}")
+        if not spend.cost_known:
+            console.print(
+                f"  [yellow]{spend.unpriced_requests} вызовов без известной цены — "
+                "сумма является оценкой снизу[/yellow]"
+            )
+        console.print(f"  период: {spend.first_date} … {spend.last_date}")
+        for name, prov in sorted(spend.by_provider.items()):
+            n = int(prov.get("requests") or 0)
+            console.print(
+                f"  {name}: {n} {requests_word(n)}, "
+                f"{prov.get('tokens', 0)} токенов, "
+                f"${float(prov.get('est_cost_usd') or 0.0):.4f}"
+            )
+        return
+
+    daily = read_daily_usage(root)
+    projects = ledger.all()
+    if json_output:
+        console.print_json(
+            _json.dumps(
+                {"daily": daily, "projects": [p.as_dict() for p in projects]},
+                ensure_ascii=False,
+            )
+        )
+        return
+
+    console.print(f"[bold]Расход LLM за {daily.get('date') or '—'}:[/bold]")
+    providers = daily.get("providers") or {}
+    if not providers:
+        console.print("  (нет записей: вызовов LLM сегодня не было)")
+    for name, raw in sorted(providers.items()):
+        source = raw.get("price_source") or "—"
+        n = int(raw.get("requests_used") or 0)
+        console.print(
+            f"  {name}: {n} {requests_word(n)}, "
+            f"{raw.get('tokens_used', 0)} токенов "
+            f"(вход {raw.get('prompt_tokens', 0)}, выход {raw.get('completion_tokens', 0)}), "
+            f"${float(raw.get('est_cost_usd') or 0.0):.4f} — цена: {source}"
+        )
+    console.print("\n[bold]По потокам (накопительно):[/bold]")
+    if not projects:
+        console.print("  (пока пусто)")
+    for spend in projects:
+        flag = "" if spend.cost_known else " (оценка снизу)"
+        console.print(
+            f"  {spend.project_id}: ${spend.est_cost_usd:.4f} "
+            f"за {spend.requests} {requests_word(spend.requests)} "
+            f"({spend.tokens} токенов){flag}"
+        )
+    console.print(f"\n[dim]Всего по потокам: ${sum(p.est_cost_usd for p in projects):.4f}[/dim]")
 
 
 # ------------------------------------------------------------------ listen

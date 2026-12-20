@@ -34,8 +34,10 @@ class ProviderConfig(FactoryModel):
     model: str = Field(min_length=1)
     enabled: bool = True
     tier: Tier = Tier.FREE
-    # Приблизительная стоимость за 1M входных токенов (USD), для оценки расходов
+    # Приблизительная стоимость за 1M токенов (USD), для оценки расходов.
+    # Выход считается отдельно: у моделей он в 3-4 раза дороже входа.
     cost_per_1m_input_usd: float = Field(default=0.0, ge=0.0)
+    cost_per_1m_output_usd: float = Field(default=0.0, ge=0.0)
     # Лимиты free-tier, заполняются оператором
     free_daily_requests_limit: int = Field(default=0, ge=0)
     free_daily_tokens_limit: int = Field(default=0, ge=0)
@@ -54,7 +56,12 @@ class ProviderUsage(FactoryModel):
     date: str  # YYYY-MM-DD
     requests_used: int = Field(default=0, ge=0)
     tokens_used: int = Field(default=0, ge=0)
+    # Разбивка токенов: вход и выход стоят по-разному, а раньше считался только вход.
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
     est_cost_usd: float = Field(default=0.0, ge=0.0)
+    # Откуда взялась цена: config | builtin | free | unknown (см. llm/pricing.py)
+    price_source: str = ""
 
     @property
     def is_exhausted(self) -> bool:
