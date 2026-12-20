@@ -582,6 +582,24 @@ def planning_node(state: FactoryState, deps: GraphDeps) -> dict:
 # EXECUTION (раздел 4)
 # --------------------------------------------------------------------------
 
+def _prune_task_errors(errors: list[str] | None, done_ids: set[str]) -> list[str]:
+    """Убрать из state['errors'] записи о задачах, которые уже закрыты (L21).
+
+    Инцидент real-10 (resume11): в состоянии висел «T3: CI проекта красный (pytest)…»
+    от прошлого цикла, и итоговый вывод печатал его рядом с 21/21 done и вердиктом
+    passed — владелец видел провал там, где задача давно зелёная. Записи об ошибках
+    задач имеют вид «<task_id>: <текст>», поэтому фильтр детерминированный: id из
+    префикса есть в списке закрытых -> запись устарела.
+    """
+    out: list[str] = []
+    for err in errors or []:
+        tid = str(err).split(":", 1)[0].strip()
+        if tid and tid in done_ids:
+            continue
+        out.append(err)
+    return out
+
+
 def _init_project_state(graph_data: dict) -> ProjectState:
     graph = TaskGraph.model_validate(graph_data)
     runs: dict[str, TaskRunState] = {}
@@ -683,6 +701,9 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
         return {
             "project_state": ps.model_dump(),
             "phase": "execution",
+            # Ошибки закрытых задач больше не актуальны — иначе итоговый отчёт
+            # печатает старый «CI проекта красный» по зелёной задаче (L21).
+            "errors": _prune_task_errors(state.get("errors"), done_ids | set(revived)),
             "audit_log": [f"revalidated: {', '.join(revived)}"],
         }
     result = executor.execute(task)
@@ -739,6 +760,11 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
     }
     if not result.ok:
         ret["errors"] = [f"{task.task_id}: {result.message}"]
+    else:
+        # Задача закрыта — её прежние ошибки из state устарели (L21).
+        ret["errors"] = _prune_task_errors(
+            state.get("errors"), done_ids | {task.task_id}
+        )
 
     # Все задачи завершены? (ps.tasks — dict[str, TaskRunState]; атрибутный доступ)
     all_done = all(
@@ -1317,7 +1343,10 @@ def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
         others = len(leads) - len(recipients)
         if others > 0:
             gate_context["leads_without_email"] = others
-    gate = deps.gates.create(
+    # Тот же дедуп (L20): один гейт публикации на проект. Новый черновик
+    # обновляет причину pending-гейта, а решённый — переоткрывается, чтобы
+    # старое «да» не публиковало новый контент без решения владельца.
+    gate = deps.gates.create_or_reopen(
         gate_type=GateType.PUBLIC_COMMUNICATION,
         project_id=pid,
         description=gate_description,
@@ -1609,7 +1638,10 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     report += f"\n\n**Качество результата:** {score.as_line()}"
     for note in score.notes:
         report += f"\n> {note}"
-    gate = deps.gates.create(
+    # Один гейт continue/kill на проект (L20): каждый цикл отчёта раньше создавал
+    # новый файл — у real-10 их накопилось 7, и владелец не видел, какое решение
+    # актуально. Теперь: pending -> обновляем причину, решённый -> переоткрываем.
+    gate = deps.gates.create_or_reopen(
         gate_type=GateType.KILL_CONTINUE,
         project_id=pid,
         description="Рекомендация сформирована. Финальное решение continue/kill — за владельцем.",
@@ -1631,6 +1663,17 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
         "metrics": snapshot.as_dict(),
         "quality_score": score.as_dict(),
         "phase_review": review.model_dump(),
+        # Отчёт — последняя точка, где состояние видит владелец: снимаем ошибки
+        # задач, которые уже done (L21, иначе «T3: CI проекта красный» висит
+        # рядом с вердиктом passed и 21/21 done).
+        "errors": _prune_task_errors(
+            state.get("errors"),
+            {
+                tid
+                for tid, r in ((state.get("project_state") or {}).get("tasks") or {}).items()
+                if (r or {}).get("status") == "done"
+            },
+        ),
         # Терминальная фаза: поток дошёл до END и освобождает слот процесса.
         # Без этого phase остаётся "verification", и квота/потолок считают
         # завершённый проект активным навсегда.
