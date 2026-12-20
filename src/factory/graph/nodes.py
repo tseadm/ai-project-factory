@@ -47,6 +47,7 @@ from factory.services.git_service import GitService, mask_credentials
 from factory.services.mail import MailPool
 from factory.services.metrics import MetricsAggregator
 from factory.services.notion import NotionClient
+from factory.services.observation import mark_launch, window_for
 from factory.services.optout import OptOutStore, SuppressedError
 from factory.services.permissions import GateRegistry
 from factory.services.places import LeadQuery, PlacesSource
@@ -1606,9 +1607,18 @@ def _phases_from_state(state: FactoryState) -> list[PhasePlan]:
 def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Детерминированные метрики -> LLM-интерпретация -> отчёт + гейт KILL_CONTINUE."""
     pid = state.get("project_id") or "pipeline"
+    deploy = state.get("deploy_result")
+    # Окно наблюдения (L23): первый успешный деплой = запуск продукта. Раньше
+    # LLM судила по dau=0/conversion=0 в день релиза и советовала «kill» (0.85) —
+    # цифрам просто неоткуда было взяться. Окно считается детерминированно.
+    project_dir = Path(deps.workdir_root) / pid
+    deploy_created = deploy.get("created_at") if isinstance(deploy, dict) else None
+    if isinstance(deploy, dict) and deploy.get("ok") and not deploy.get("dry_run"):
+        mark_launch(project_dir, launched_at=deploy_created)
+    window = window_for(project_dir, fallback=deploy_created)
     # Метрики берём из агрегатора, а не из нулей: иначе отчёт всегда пустой,
     # а рекомендация continue/kill не имеет основания.
-    snapshot = deps.metrics.collect(pid, state.get("deploy_result"))
+    snapshot = deps.metrics.collect(pid, deploy)
     metrics = {
         "dau": snapshot.dau,
         "conversion": snapshot.conversion,
@@ -1616,8 +1626,8 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
         "retention": snapshot.retention,
     }
     reporter = ReportAgent(deps.llm)
-    rec = reporter.recommend(metrics)
-    report = reporter.daily_report(pid, metrics, rec)
+    rec = reporter.recommend(metrics, window=window)
+    report = reporter.daily_report(pid, metrics, rec, window=window)
     if not snapshot.has_data:
         report += (
             "\n\n> Метрики не собраны (нет metrics.json и успешного деплоя). "
@@ -1626,7 +1636,6 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     # Качество результата: детерминированно из фактов состояния, а не из LLM.
     # Метрики трафика на запуске нулевые, поэтому «получился ли продукт» видно
     # только по задачам, покрытию функций идеи, вердикту верификатора и контрактам.
-    deploy = state.get("deploy_result")
     score = compute_quality_score(
         idea=(state.get("shortlisted") or [None])[0],
         graph=state.get("task_graph"),
@@ -1649,6 +1658,7 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
             "recommendation": rec,
             "metrics": snapshot.as_dict(),
             "quality_score": score.as_dict(),
+            "observation": window.as_dict(),
         },
         unlocks=["continue_project"],
     )

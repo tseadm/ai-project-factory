@@ -373,6 +373,7 @@ def report(
     from factory.config import get_settings
     from factory.services.metrics import MetricsAggregator
     from factory.services.notifier import Notifier
+    from factory.services.observation import mark_launch, window_for
 
     s = get_settings()
     g = _graph()
@@ -390,16 +391,24 @@ def report(
             timeout_seconds=s.metrics_timeout_seconds,
             stripe_api_key=s.stripe_api_key,
         )
-        snapshot = agg.collect(pid, st.get("deploy_result"))
+        deploy = st.get("deploy_result")
+        snapshot = agg.collect(pid, deploy)
         metrics = {
             "dau": snapshot.dau,
             "conversion": snapshot.conversion,
             "mrr": snapshot.mrr,
             "retention": snapshot.retention,
         }
+        # Окно наблюдения (L23): тот же детерминированный расчёт, что в reporting_node,
+        # иначе cron-отчёт советовал бы «kill» проекту, который живёт первый день.
+        project_dir = Path(s.workdir_root) / pid
+        deploy_created = deploy.get("created_at") if isinstance(deploy, dict) else None
+        if isinstance(deploy, dict) and deploy.get("ok") and not deploy.get("dry_run"):
+            mark_launch(project_dir, launched_at=deploy_created)
+        window = window_for(project_dir, fallback=deploy_created)
         reporter = ReportAgent(g.llm)
-        rec = reporter.recommend(metrics)
-        text = reporter.daily_report(pid, metrics, rec)
+        rec = reporter.recommend(metrics, window=window)
+        text = reporter.daily_report(pid, metrics, rec, window=window)
         if not snapshot.has_data:
             text += (
                 "\n\n> Метрики не собраны (нет metrics.json, Plausible и успешного деплоя). "

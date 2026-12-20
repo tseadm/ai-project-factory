@@ -18,6 +18,10 @@ from factory.domain.gate import Gate
 from factory.llm import LLMClient
 from factory.services.mail import MailConfig
 from factory.services.mail import send_message as send_mail
+from factory.services.observation import (
+    ObservationWindow,
+    guard_recommendation,
+)
 
 logger = logging.getLogger("factory.agents.growth")
 
@@ -202,16 +206,23 @@ class ReportAgent(Agent):
         super().__init__(llm)
         self.name = "reporter"
 
-    def recommend(self, metrics: dict) -> dict:
+    def recommend(self, metrics: dict, window: ObservationWindow | None = None) -> dict:
         """LLM интерпретирует цифры и даёт рекомендацию continue/kill.
 
         Данные приходят строго из метрик; модель не имеет права их придумывать.
+        Окно наблюдения (`window`) передаётся в промпт и проверяется после ответа:
+        пока продукт живёт меньше недели, «kill» преждевременен — цифрам неоткуда
+        было взяться (L23, инцидент real-10: dau=0/mrr=10 -> «kill» 0.85 в день релиза).
         """
+        window_line = f"\nОкно наблюдения: {window.as_line()}." if window else ""
         prompt = (
             "Ты — аналитик. Ниже реальные метрики (детерминированный агрегатор). "
             "Не выдумывай числа. Дай рекомендацию: continue или kill, с confidence "
             "и обоснованием на цифрах. JSON: {recommendation, confidence, rationale}."
+            " Если окно наблюдения ещё не набрано, kill не предлагай: нулевые метрики "
+            "в первые дни означают отсутствие данных, а не провал продукта."
             f"\nМетрики: {metrics}"
+            f"{window_line}"
         )
         resp = self.llm.complete_json(
             prompt,
@@ -219,21 +230,39 @@ class ReportAgent(Agent):
             provider=None,
             temperature=0.2,
         )
-        return resp.model_dump()
+        rec = resp.model_dump()
+        return guard_recommendation(rec, window) if window else rec
 
     class _Recommendation(BaseModel):
         recommendation: str  # continue | kill
         confidence: float
         rationale: str
 
-    def daily_report(self, project_id: str, metrics: dict, recommendation: dict) -> str:
+    def daily_report(
+        self,
+        project_id: str,
+        metrics: dict,
+        recommendation: dict,
+        window: ObservationWindow | None = None,
+    ) -> str:
         """Человекочитаемый отчёт для владельца."""
+        window_block = (
+            f"Окно наблюдения: {window.as_line()}\n" if window else ""
+        )
+        guarded_block = (
+            "⚠ Предохранитель окна наблюдения: вердикт LLM понижен до continue — "
+            "судить о продукте по метрикам ещё рано.\n"
+            if recommendation.get("guarded")
+            else ""
+        )
         return (
             f"📊 Ежедневный отчёт проекта {project_id}\n"
             f"Дата: {datetime.now(UTC).date().isoformat()}\n"
+            f"{window_block}"
             f"Метрики: {metrics}\n"
             f"Рекомендация: {recommendation.get('recommendation')} "
             f"(уверенность {recommendation.get('confidence')})\n"
             f"Обоснование: {recommendation.get('rationale')}\n"
+            f"{guarded_block}"
             f"⚠ Решение continue/kill принимает владелец (гейт KILL_CONTINUE)."
         )
