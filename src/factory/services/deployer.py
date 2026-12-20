@@ -13,8 +13,10 @@ Netlify / Vercel позволяют деплоить статику без би�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -28,6 +30,15 @@ logger = logging.getLogger("factory.deploy")
 # Статические страницы -> Netlify (простой); frontend с билдом -> Vercel.
 STATIC_MARKERS = ["index.html", "css/", "js/", "assets/"]
 FRONTEND_MARKERS = ["package.json", "vite.config", "next.config", "src/", "public/"]
+
+# Netlify REST API: нужен, чтобы детерминированно найти/создать сайт по имени
+# проекта. `netlify deploy --site-name X` КАЖДЫЙ раз создаёт НОВЫЙ сайт (при
+# занятом имени — с случайным суффиксом), а без --site CLI в неинтерактивном
+# режиме заводит сайт со случайным именем. Поэтому сайт готовим сами (L19).
+NETLIFY_API = "https://api.netlify.com/api/v1"
+# Метки URL в выводе netlify-cli (v27 печатает `Draft URL: <https://…>`).
+NETLIFY_URL_LABELS = ("Production URL", "Draft URL", "Unique deploy URL")
+NETLIFY_URL_RE = re.compile(r"https://[A-Za-z0-9._-]+\.netlify\.app")
 
 
 @dataclass
@@ -133,6 +144,18 @@ class Deployer:
 
     # ------------------------------------------------------------------
 
+    def _netlify_publish_dir(self, project_dir: Path) -> Path:
+        """Каталог, который реально отдаётся как сайт.
+
+        У продуктов фабрики точка входа часто не в корне (`static/index.html`,
+        `public/index.html`): деплой корня дал бы сайт-404. Порядок фиксирован.
+        """
+        for name in ("", "static", "public", "dist", "build"):
+            candidate = project_dir / name if name else project_dir
+            if (candidate / "index.html").is_file():
+                return candidate
+        return project_dir
+
     def _write_manifest(self, project_dir: Path, platform: str) -> Path:
         if platform == "vercel":
             manifest = project_dir / "vercel.json"
@@ -145,36 +168,124 @@ class Deployer:
             )
         else:
             manifest = project_dir / "netlify.toml"
+            publish_dir = self._netlify_publish_dir(project_dir)
+            publish = (
+                "." if publish_dir == project_dir
+                else publish_dir.relative_to(project_dir).as_posix()
+            )
             manifest.write_text(
-                "[build]\n  publish = \".\"\n  command = \"\"\n",
+                f"[build]\n  publish = \"{publish}\"\n  command = \"\"\n",
                 encoding="utf-8",
             )
         return manifest
 
+    @staticmethod
+    def _netlify_name_candidates(project_id: str) -> list[str]:
+        """Имена-кандидаты сайта: имя проекта, затем имя с детерминированным хешем.
+
+        Поддомен `*.netlify.app` уникален по ВСЕМУ Netlify: `real-10` занят
+        чужим аккаунтом (POST /sites -> 422 «subdomain must be unique»), хотя
+        в своём списке сайтов его нет. Хеш от project_id стабилен, поэтому
+        один проект всегда находит свой сайт, а не плодит новый.
+        """
+        base = re.sub(r"[^a-z0-9-]+", "-", project_id.lower()).strip("-") or "project"
+        digest = hashlib.sha1(project_id.encode("utf-8")).hexdigest()
+        return list(dict.fromkeys([base, f"{base}-{digest[:6]}", f"{base}-{digest[:10]}"]))
+
+    def _ensure_netlify_site(self, project_id: str) -> str:
+        """Найти сайт Netlify по имени проекта или создать его. Возвращает site_id.
+
+        Имя сайта выводится из project_id, поэтому один проект = один сайт на
+        все перезапуски (иначе каждый resume плодил бы новый сайт с суффиксом).
+        Пустая строка — API недоступен/отказал (деплой тогда честно падает).
+        """
+        headers = {"Authorization": f"Bearer {self.netlify_token}"}
+        names = self._netlify_name_candidates(project_id)
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                # Сначала поиск по всем кандидатам: повторный деплой не должен
+                # упираться в 422 на занятом имени проекта.
+                for name in names:
+                    found = client.get(
+                        f"{NETLIFY_API}/sites", params={"name": name}, headers=headers
+                    )
+                    if found.status_code == 200:
+                        for site in found.json() or []:
+                            if site.get("name") == name:
+                                return str(site.get("id") or site.get("site_id") or "")
+                    else:
+                        logger.warning(
+                            "Netlify: поиск сайта %s -> HTTP %s %s",
+                            name, found.status_code, found.text[:200],
+                        )
+                for name in names:
+                    created = client.post(
+                        f"{NETLIFY_API}/sites", headers=headers, json={"name": name}
+                    )
+                    if created.status_code < 300:
+                        data = created.json()
+                        site_id = str(data.get("id") or data.get("site_id") or "")
+                        logger.info("Netlify: создан сайт %s (%s)", name, site_id)
+                        return site_id
+                    logger.warning(
+                        "Netlify: создать сайт %s -> HTTP %s %s",
+                        name, created.status_code, created.text[:200],
+                    )
+                    if created.status_code not in (400, 422):
+                        break  # не «имя занято» — другие имена смысла не имеют
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Netlify API недоступен: %s", exc)
+        return ""
+
     def _deploy_netlify(self, project_dir: Path, project_id: str, manifest: Path,
                         paid: bool = False) -> DeployResult:
+        """Деплой статики через CLI Netlify (v27).
+
+        `netlify deploy --site-name X` всегда создаёт НОВЫЙ сайт (при занятом
+        имени — с случайным суффиксом), поэтому сайт резолвим через API и
+        передаём `--site <id>`. `--prod` публикует на постоянный домен
+        `https://<имя>.netlify.app` (draft-URL живёт недолго).
+        """
         if not shutil.which("netlify"):
             return DeployResult(
                 ok=False, platform="netlify", paid=paid,
                 log="CLI netlify не установлен (npm i -g netlify-cli)",
             )
+        site_id = self._ensure_netlify_site(project_id)
+        if not site_id:
+            return DeployResult(
+                ok=False, platform="netlify", paid=paid,
+                log=(f"Netlify: не удалось найти/создать сайт {project_id} "
+                     f"(api.netlify.com недоступен или токен без прав)"),
+            )
+        publish_dir = self._netlify_publish_dir(project_dir)
+        # `--dir` CLI склеивает с рабочим каталогом (cwd), поэтому только
+        # относительный путь: абсолютный превращался в <project>/<abs>.
+        rel_dir = (
+            "." if publish_dir == project_dir
+            else publish_dir.relative_to(project_dir).as_posix()
+        )
         try:
             r = subprocess.run(
                 [
                     "netlify",
                     "deploy",
                     "--dir",
-                    str(project_dir),
+                    rel_dir,
                     "--site",
-                    project_id,
+                    site_id,
+                    "--prod",
+                    "--no-build",
                     "--auth",
                     self.netlify_token,
                 ],
-                capture_output=True, text=True, timeout=120,
+                capture_output=True, text=True, timeout=180,
+                cwd=str(project_dir),
             )
             if r.returncode != 0:
-                return DeployResult(ok=False, platform="netlify", log=r.stderr[-2000:], paid=paid)
-            url = self._extract_url(r.stdout, "Live Draft URL")
+                detail = (r.stderr or r.stdout or "")[-2000:]
+                return DeployResult(ok=False, platform="netlify", log=detail, paid=paid)
+            url = self._extract_netlify_url(f"{r.stdout}\n{r.stderr}")
             return DeployResult(ok=True, platform="netlify", url=url, manifest_path=str(manifest),
                                 log=r.stdout[-2000:], paid=paid)
         except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
@@ -317,7 +428,19 @@ class Deployer:
 
     @staticmethod
     def _extract_url(text: str, marker: str) -> str:
+        """URL из строки с меткой. netlify-cli печатает его в угловых скобках
+        (`Draft URL: <https://x.netlify.app>`), поэтому чистим пунктуацию."""
         for line in text.splitlines():
             if marker in line and "http" in line:
-                return line.split()[-1].strip()
+                return line.split()[-1].strip().strip("<>()[]{}\"'.,;")
         return ""
+
+    @classmethod
+    def _extract_netlify_url(cls, text: str) -> str:
+        """Постоянный URL деплоя Netlify: по меткам, иначе — по домену *.netlify.app."""
+        for label in NETLIFY_URL_LABELS:
+            url = cls._extract_url(text, label)
+            if url.startswith("http"):
+                return url
+        match = NETLIFY_URL_RE.search(text)
+        return match.group(0) if match else ""
