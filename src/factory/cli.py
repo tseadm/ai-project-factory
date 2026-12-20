@@ -8,6 +8,7 @@
   factory gate list   — список гейтов
   factory gate decide — принять решение по гейту (approve/reject)
   factory publish     — последняя миля: одобренные черновики уходят в свет
+  factory storage     — чекпоинт-БД: отчёт по потокам, бэкап, сжатие
   factory demo        — полный прогон с auto-approve (только dev/demo)
   factory listen      — интерактивная команда-гейт (ввод решения в консоли)
   factory signals     — собрать реальные сигналы трендов (HackerNews/GitHub)
@@ -35,10 +36,18 @@ from factory.services.permissions import (
     ORPHAN_GATE_DAYS,
     STALE_PENDING_DAYS,
 )
+from factory.services.storage import (
+    backup_checkpoints,
+    list_backups,
+    storage_report,
+    vacuum_checkpoints,
+)
 
 app = typer.Typer(help="AI Project Factory — мультиагентная фабрика цифровых продуктов.")
 gate_app = typer.Typer(help="Гейты (human-in-the-loop).")
 app.add_typer(gate_app, name="gate")
+storage_app = typer.Typer(help="Хранилище чекпоинтов: отчёт, бэкап, сжатие.")
+app.add_typer(storage_app, name="storage")
 
 console = Console()
 
@@ -387,6 +396,107 @@ def _print_publish_result(result: dict) -> None:
         console.print(
             f"  письмо -> {record.get('lead_id', '?')}: {record.get('status', '?')}"
         )
+
+
+# ------------------------------------------------------------------ storage
+
+def _human_bytes(size: int) -> str:
+    """Байты -> человекочитаемо (КБ/МБ), без внешних зависимостей."""
+    value = float(size or 0)
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if value < 1024 or unit == "ГБ":
+            return f"{value:.0f} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} ГБ"
+
+
+@storage_app.command("report")
+def storage_report_cmd(
+    top: int = typer.Option(10, "--top", "-n", help="Сколько потоков показать"),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Сколько весит чекпоинт-БД и какие потоки её раздувают (L31)."""
+    settings = get_settings()
+    report = storage_report(settings.checkpoint_db_path)
+    if as_json:
+        console.print_json(json.dumps(report.as_dict(), ensure_ascii=False))
+        return
+    if report.error:
+        console.print(f"[red]{report.error}[/red]: {report.path}")
+        return
+    console.print(
+        f"[bold]Чекпоинт-БД[/bold]: {_human_bytes(report.size_bytes)} "
+        f"({report.size_bytes} байт), потоков {len(report.threads)}, "
+        f"чекпоинтов {report.total_checkpoints}, записей {report.total_writes}"
+    )
+    table = Table("поток", "чекпоинтов", "записей", "вес")
+    for item in report.threads[: max(1, top)]:
+        table.add_row(
+            item.thread_id, str(item.checkpoints), str(item.write_rows),
+            _human_bytes(item.bytes),
+        )
+    if report.threads:
+        console.print(table)
+    backups = list_backups(settings.backup_dir)
+    if backups:
+        console.print(
+            f"[dim]копий в {settings.backup_dir}: {len(backups)}, "
+            f"свежая {backups[0].name}[/dim]"
+        )
+    else:
+        console.print(
+            f"[yellow]копий нет[/yellow] — `factory storage backup` (каталог "
+            f"{settings.backup_dir})"
+        )
+
+
+@storage_app.command("backup")
+def storage_backup_cmd(
+    keep: int = typer.Option(
+        -1, "--keep", help="Сколько копий держать (0 -> не удалять старые)"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Онлайн-бэкап чекпоинт-БД (sqlite backup API) + ротация копий (L31)."""
+    settings = get_settings()
+    result = backup_checkpoints(
+        settings.checkpoint_db_path,
+        settings.backup_dir,
+        keep=settings.checkpoint_backup_keep if keep < 0 else keep,
+    )
+    if as_json:
+        console.print_json(json.dumps(result, ensure_ascii=False))
+        return
+    if not result.get("ok"):
+        console.print(f"[red]Бэкап не выполнен:[/red] {result.get('error', '')}")
+        raise typer.Exit(1)
+    console.print(
+        f"[green]Копия снята[/green]: {result['path']} "
+        f"({_human_bytes(result.get('size_bytes', 0))})"
+    )
+    console.print(f"[dim]держим копий: {result.get('kept')} в {result['backup_dir']}[/dim]")
+    for name in result.get("removed") or []:
+        console.print(f"[dim]удалена старая копия: {name}[/dim]")
+
+
+@storage_app.command("vacuum")
+def storage_vacuum_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Сжать чекпоинт-БД (VACUUM). Занятая живым графом БД — честный отказ (L31)."""
+    settings = get_settings()
+    result = vacuum_checkpoints(settings.checkpoint_db_path)
+    if as_json:
+        console.print_json(json.dumps(result, ensure_ascii=False))
+        return
+    if not result.get("ok"):
+        console.print(f"[yellow]{result.get('error', '')}[/yellow]")
+        raise typer.Exit(1)
+    console.print(
+        f"[green]VACUUM[/green]: {_human_bytes(result['before_bytes'])} -> "
+        f"{_human_bytes(result['after_bytes'])} "
+        f"(освобождено {_human_bytes(result.get('saved_bytes', 0))})"
+    )
 
 
 # ------------------------------------------------------------------ demo

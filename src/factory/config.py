@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     checkpoint_db_path: Path = Path("data/checkpoints.sqlite3")
     workdir_root: Path = Path("data/projects")
     gates_dir: Path = Field(default=Path("data/gates"))
+    # Бэкапы чекпоинт-БД и сколько копий держать (L31). 0 -> не удалять ничего.
+    backup_dir: Path = Path("data/backups")
+    checkpoint_backup_keep: int = Field(default=5, ge=0)
     # --- Изоляция тенантов (Фаза 5) ---
     # Пусто -> все пути глобальные (single-tenant, текущее поведение).
     # Задано -> checkpoint_db_path/workdir_root/gates_dir сдвигаются внутрь
@@ -318,7 +321,7 @@ class Settings(BaseSettings):
     @field_validator(
         "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
         "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
-        "notion_snapshot_dir", mode="before",
+        "notion_snapshot_dir", "backup_dir", mode="before",
     )
     @classmethod
     def _expand(cls, v: object) -> object:
@@ -365,6 +368,7 @@ class Settings(BaseSettings):
             ("outreach_sent_path", "outreach_sent.json"),
             ("deploy_dir", "deploy"),
             ("notion_snapshot_dir", "notion_snapshots"),
+            ("backup_dir", "backups"),
         ):
             target = base / name
             current = getattr(self, field)
