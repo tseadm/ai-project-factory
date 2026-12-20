@@ -86,6 +86,7 @@ class GateDecideRequest(BaseModel):
     approved: bool = True
     decided_by: str = Field(default="web-owner", max_length=120)
     comment: str = Field(default="", max_length=2000)
+    publish: bool = True
 
 
 class DeployRequest(BaseModel):
@@ -932,7 +933,14 @@ def get_gate(gate_id: str, request: Request) -> dict:
 
 @app.post("/api/gates/{gate_id}/decide")
 def decide_gate(gate_id: str, req: GateDecideRequest, request: Request) -> dict:
-    """Решение владельца: approve / reject. Кладёт решение через GateRegistry."""
+    """Решение владельца: approve / reject. Кладёт решение через GateRegistry.
+
+    Для гейта публикации (`public_comm`) одобрение сразу выполняет последнюю
+    милю (L28): кнопка «Одобрить» в дашборде доводит черновик до публикации,
+    а не оставляет владельца гадать, какой поток продолжать.
+    """
+    from factory.domain.gate import GateType
+
     g = graph_for(request)
     try:
         gate = g.gates.load(gate_id)
@@ -944,12 +952,15 @@ def decide_gate(gate_id: str, req: GateDecideRequest, request: Request) -> dict:
             decided_by=req.decided_by or "web-owner",
             comment=req.comment,
         )
-        return {
+        payload: dict = {
             "gate_id": gate_id,
             "status": gate.status.value,
             "decided_by": gate.decision.decided_by if gate.decision else "web-owner",
             "comment": gate.decision.comment if gate.decision else "",
         }
+        if req.approved and req.publish and gate.gate_type == GateType.PUBLIC_COMMUNICATION:
+            payload["publication"] = g.publish_from_gate(gate_id)
+        return payload
     finally:
         g.close()
 

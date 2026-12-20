@@ -450,6 +450,89 @@ class FactoryGraph:
         with bind_project(str(project_id)):
             return self._run(thread_id, initial)
 
+    def publish_from_gate(self, gate_id: str, thread_id: str = "") -> dict:
+        """Последняя миля публикации: одобренный гейт -> черновик уходит в свет (L28).
+
+        Раньше одобрение `public_comm` было только половиной действия: чтобы
+        черновик реально ушёл в Telegram/Product Hunt, владелец должен был
+        помнить, какой поток продолжать, и вручную звать `factory resume`.
+        `factory gate decide` печатал статус и на этом всё заканчивалось.
+
+        Идемпотентно: по одному гейту публикация ровно одна (повторный вызов
+        возвращает already=True и ничего не отправляет). Никогда не бросает —
+        CLI и веб показывают причину отказа.
+        """
+        gate = self.gates.load(gate_id)
+        if gate is None:
+            return {"ok": False, "gate_id": gate_id, "error": f"Гейт {gate_id} не найден"}
+        if not gate.is_approved():
+            return {
+                "ok": False,
+                "gate_id": gate_id,
+                "status": gate.status.value,
+                "error": "гейт не одобрен — публикация запрещена (human-in-the-loop)",
+            }
+        tid = thread_id or gate.project_id or ""
+        st = self.get_state(tid) if tid else {}
+        if not st:
+            return {
+                "ok": False,
+                "gate_id": gate_id,
+                "thread_id": tid,
+                "error": f"поток {tid or '?'} не найден (нет чекпоинтов)",
+            }
+        if not st.get("growth_draft"):
+            return {
+                "ok": False,
+                "gate_id": gate_id,
+                "thread_id": tid,
+                "error": "в потоке нет черновика (growth_draft) — публиковать нечего",
+            }
+        published_before = [
+            r
+            for r in (st.get("published") or [])
+            if isinstance(r, dict) and r.get("gate_id") == gate_id
+        ]
+        if published_before:
+            return {
+                "ok": True,
+                "gate_id": gate_id,
+                "thread_id": tid,
+                "already": True,
+                "published": published_before,
+                "outreach_log": st.get("outreach_log") or [],
+            }
+        update = publish_node({**st, "publish_gate_id": gate_id}, self.deps)
+        published = list(update.get("published") or [])
+        if not published:
+            return {
+                "ok": False,
+                "gate_id": gate_id,
+                "thread_id": tid,
+                "error": "публикация не выполнена (гейт не разблокирует publish:<platform>?)",
+            }
+        # История публикаций и журнал отправок не затираются: update_state
+        # заменяет список целиком, поэтому склеиваем со старыми записями.
+        merged = {
+            "published": list(st.get("published") or []) + published,
+            "outreach_log": list(st.get("outreach_log") or [])
+            + list(update.get("outreach_log") or []),
+        }
+        self.graph.update_state({"configurable": {"thread_id": tid}}, merged)
+        logger.info(
+            "Публикация по гейту %s выполнена: %d записей (поток %s)",
+            gate_id,
+            len(published),
+            tid,
+        )
+        return {
+            "ok": True,
+            "gate_id": gate_id,
+            "thread_id": tid,
+            "already": False,
+            **merged,
+        }
+
     def _run(self, thread_id: str, initial: dict | None = None) -> dict:
         """Тело прогона (без привязки расхода к потоку)."""
         config = {"configurable": {"thread_id": thread_id}}
@@ -464,16 +547,9 @@ class FactoryGraph:
                 and not (st.get("published") or [])
                 and st.get("growth_draft")
             ):
-                publish_gate = self.gates.load(publish_gate_id)
-                if publish_gate is not None and publish_gate.is_approved():
-                    update = publish_node(st, self.deps)
-                    if update.get("published"):
-                        self.graph.update_state(config, update)
-                        logger.info(
-                            "Отложенная публикация по гейту %s выполнена при resume",
-                            publish_gate_id,
-                        )
-                        return self.get_state(thread_id)
+                result = self.publish_from_gate(publish_gate_id, thread_id)
+                if result.get("ok") and not result.get("already"):
+                    return self.get_state(thread_id)
             st = self._resume_after_escalation(config, st)
             if st.get("phase") == "monitoring":
                 return st

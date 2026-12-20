@@ -7,6 +7,7 @@
   factory leads       — проспектинг: лиды, письма и журнал отправок
   factory gate list   — список гейтов
   factory gate decide — принять решение по гейту (approve/reject)
+  factory publish     — последняя миля: одобренные черновики уходят в свет
   factory demo        — полный прогон с auto-approve (только dev/demo)
   factory listen      — интерактивная команда-гейт (ввод решения в консоли)
   factory signals     — собрать реальные сигналы трендов (HackerNews/GitHub)
@@ -26,6 +27,7 @@ from rich.table import Table
 
 from factory.config import get_settings
 from factory.domain.design_contract import DceReport
+from factory.domain.gate import GateStatus, GateType
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
 from factory.services.permissions import (
@@ -233,8 +235,16 @@ def gate_decide(
     gate_id: str = typer.Argument(..., help="ID гейта"),
     approved: bool = typer.Option(True, "--approve/--reject", help="approve/reject"),
     comment: str = typer.Option("", "--comment", "-c"),
+    publish: bool = typer.Option(
+        True, "--publish/--no-publish",
+        help="Сразу опубликовать одобренный черновик (гейт public_comm)",
+    ),
 ) -> None:
-    """Принять решение по гейту (human-in-the-loop)."""
+    """Принять решение по гейту (human-in-the-loop).
+
+    Для гейта публикации (`public_comm`) одобрение сразу выполняет последнюю
+    милю: черновик уходит в свет без отдельного `factory resume` (L28).
+    """
     g = _graph()
     try:
         gate = g.gates.load(gate_id)
@@ -243,6 +253,8 @@ def gate_decide(
             raise typer.Exit(1)
         gate = g.gates.decide(gate_id, approved=approved, decided_by="cli-owner", comment=comment)
         console.print(f"[green]Гейт {gate_id} -> {gate.status.value}[/green]")
+        if approved and publish and gate.gate_type == GateType.PUBLIC_COMMUNICATION:
+            _print_publish_result(g.publish_from_gate(gate_id))
     finally:
         g.close()
 
@@ -312,6 +324,69 @@ def gate_prune(
             console.print(f"  … ещё {len(report['archived_ids']) - 20}")
     finally:
         g.close()
+
+
+# ------------------------------------------------------------------ publish
+
+@app.command()
+def publish(
+    gate_id: str = typer.Option("", "--gate", "-g", help="Конкретный гейт публикации"),
+    thread_id: str = typer.Option("", "--thread", "-t", help="ID потока (иначе из гейта)"),
+    json_output: bool = typer.Option(False, "--json", help="Ответ в JSON"),
+) -> None:
+    """Последняя миля публикации: одобренные гейты -> черновики в свет (L28).
+
+    Без `--gate` обходит все ОДОБРЕННЫЕ гейты `public_comm` и публикует то, что
+    ещё не уходило (идемпотентно). Токенов нет — запись всё равно появится с
+    `dry_run: true`: владелец видит, что одобрение дошло до публикации.
+    """
+    g = _graph()
+    try:
+        if gate_id:
+            targets = [gate_id]
+        else:
+            targets = [
+                gt.gate_id
+                for gt in g.gates.list_gates(status=GateStatus.APPROVED)
+                if gt.gate_type == GateType.PUBLIC_COMMUNICATION
+            ]
+        results = [g.publish_from_gate(gid, thread_id) for gid in targets]
+        if json_output:
+            print(json.dumps({"results": results}, ensure_ascii=False, default=str))
+            ok = all(r.get("ok") for r in results)
+            raise typer.Exit(0 if ok or not results else 1)
+        if not results:
+            console.print("[yellow]Одобренных гейтов публикации нет.[/yellow]")
+        for result in results:
+            _print_publish_result(result)
+        failed = [r for r in results if not r.get("ok")]
+        if failed:
+            raise typer.Exit(1)
+    finally:
+        g.close()
+
+
+def _print_publish_result(result: dict) -> None:
+    """Печать результата публикации (одна запись из publish_from_gate)."""
+    gate_id = result.get("gate_id") or "?"
+    if not result.get("ok"):
+        console.print(f"[red]Публикация {gate_id} не выполнена: {result.get('error', '')}[/red]")
+        return
+    if result.get("already"):
+        console.print(f"[yellow]{gate_id}: уже опубликовано ранее — не дублируем[/yellow]")
+        return
+    for record in result.get("published") or []:
+        platform = record.get("platform", "?")
+        external_id = record.get("external_id") or ""
+        mode = "dry-run" if record.get("dry_run") else "отправлено"
+        console.print(
+            f"[green]{gate_id}: {platform} — {mode}"
+            f"{' (id ' + str(external_id) + ')' if external_id else ''}[/green]"
+        )
+    for record in result.get("outreach_log") or []:
+        console.print(
+            f"  письмо -> {record.get('lead_id', '?')}: {record.get('status', '?')}"
+        )
 
 
 # ------------------------------------------------------------------ demo
