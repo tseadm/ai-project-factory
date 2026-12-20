@@ -72,6 +72,34 @@ factory resume --thread my-first-project
 просит `ReportAgent` дать рекомендацию и печатает отчёт. Гейт `KILL_CONTINUE`
 не создаётся — решение остаётся за владельцем.
 
+### Прод-обвязка: `make`, Docker, CI
+
+Никаких ручных venv и `PYTHONPATH` — всё одной командой.
+
+```bash
+make install-dev    # пакет + dev-зависимости (pytest, ruff)
+make lint           # ruff check src tests
+make test           # все тесты (pythonpath=["src"] задан в pyproject.toml)
+make smoke          # дымовой прогон графа в mock-режиме на изолированных данных (.smoke/)
+make web            # дашборд на http://127.0.0.1:8000
+make docker-build && make docker-run   # образ и запуск на порту 8000 (данные в volume /data)
+make help           # список всех целей
+```
+
+| Файл | Что даёт |
+|---|---|
+| [`Makefile`](Makefile) | повседневные команды (`install-dev`, `lint`, `test`, `smoke`, `web`, `docker-*`) |
+| [`Dockerfile`](Dockerfile) | прод-образ `factory web` на `python:3.12-slim`: непривилегированный пользователь, `HEALTHCHECK` на `/api/health`, данные фабрики в `/data` (`VOLUME`), `FACTORY_ENV=prod` |
+| [`.dockerignore`](.dockerignore) | в образ не попадают `.env*`, `data/`, `.git` и кэши |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | гейт качества на push/PR: `ruff check src tests`, все тесты на Python 3.11 и 3.12, дымовой `factory demo` (mock, auto-approve) и сборка Docker-образа |
+
+Образ запускается в `mock`-режиме (LLM-заглушки). Для живого LLM передайте ключи
+окружением или `--env-file .env.real` (`FACTORY_LLM_BACKEND=real`, `FACTORY_<PROVIDER>__API_KEY=…`):
+
+```bash
+docker run --rm -p 8000:8000 --env-file .env.real -v factory-data:/data ai-project-factory:local
+```
+
 ## Конфигурация
 
 Скопируйте `.env.example` → `.env`. Основные переменные:

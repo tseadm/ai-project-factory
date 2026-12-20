@@ -8,6 +8,8 @@ build/
 dist/
 .pytest_cache/
 .ruff_cache/
+# Данные дымового прогона (`make smoke`) — не живые data/
+.smoke/
 
 # Данные фабрики (чекпоинты, гейты, проекты, секреты окружения)
 data/

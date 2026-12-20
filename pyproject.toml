@@ -33,6 +33,9 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "httpx>=0.27.0",
+    # Линт — часть CI-гейта (ruff check src tests), поэтому он должен ставиться
+    # одной командой `pip install -e ".[dev]"`, а не «у кого-то есть в системе».
+    "ruff>=0.6.0",
 ]
 
 [project.scripts]
