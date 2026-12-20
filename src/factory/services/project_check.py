@@ -75,12 +75,53 @@ MAX_PY_FILES = 800
 # Строки итога pytest: `FAILED tests/x.py::test_y - ...` / `ERROR tests/x.py::test_y`.
 _FAILED_TEST_RE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
 
+# Секция предупреждений pytest (`warnings summary`) и сами строки-предупреждения.
+# Инцидент real-11 (T30/T32/T33): хвост красного CI (последние 1500 символов)
+# целиком занимала эта секция (SQLAlchemy: `datetime.utcnow() is deprecated`),
+# а строки `FAILED tests/...` оставались выше и в ошибку задачи не попадали —
+# модель видела предупреждение вместо причины и «чинила» не то.
+_WARN_SECTION_RE = re.compile(r"^=+\s*warnings summary\s*=+$", re.I)
+_SECTION_BORDER_RE = re.compile(r"^=+\s.*\s=+$")
+_NOISE_WARNING_RE = re.compile(
+    r"(?:DeprecationWarning|PendingDeprecationWarning|FutureWarning|ResourceWarning)"
+)
+
 
 def failed_test_ids(output: str) -> tuple[str, ...]:
     """Идентификаторы упавших тестов из вывода pytest (без причин и времени)."""
     return tuple(sorted({
         m.group(1) for m in map(_FAILED_TEST_RE.match, output.splitlines()) if m
     }))
+
+
+def strip_warning_noise(text: str) -> str:
+    """Убрать из вывода pytest шум предупреждений, сохранив причину провала.
+
+    Вырезается секция `warnings summary` целиком (до следующего разделителя
+    `=== ... ===` или строки `-- Docs:`) плюс отдельные строки с
+    deprecation/future/resource-предупреждениями и ссылкой на документацию
+    pytest. Строки `FAILED ...` и текст падений не трогаются: именно они —
+    настоящий контракт ошибки для LLM-ремонта.
+    """
+    if not text:
+        return text
+    kept: list[str] = []
+    in_warnings = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if _WARN_SECTION_RE.match(stripped):
+            in_warnings = True
+            continue
+        if in_warnings:
+            if _SECTION_BORDER_RE.match(stripped) or stripped.startswith("-- Docs:"):
+                in_warnings = False
+            continue
+        if stripped.startswith("-- Docs: https://docs.pytest.org"):
+            continue
+        if _NOISE_WARNING_RE.search(stripped):
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
 
 
 @dataclass
@@ -387,20 +428,23 @@ def _run_pytest_once(
             detail=f"pytest не запустился: {exc}", env_issue=True,
         )
     out = (proc.stdout + proc.stderr).strip()
+    # Причина провала важнее предупреждений: секция `warnings summary` съедала
+    # весь бюджет 1500 символов, и в ошибку задачи не попадали строки FAILED.
+    clean = strip_warning_noise(out)
     # rc=0 — зелёные; rc=5 — тестов не собрано (не провал).
     if proc.returncode in (0, 5):
         return ProjectCheckResult(
             ok=True, kind="pytest", command=command, returncode=proc.returncode,
-            detail=out[-500:],
+            detail=clean[-500:],
         )
     if _looks_like_env_issue(out, workdir):
         return ProjectCheckResult(
             ok=True, kind="pytest", command=command, returncode=proc.returncode,
-            detail=out[-1200:], env_issue=True,
+            detail=clean[-1200:], env_issue=True,
         )
     return ProjectCheckResult(
         ok=False, kind="pytest", command=command, returncode=proc.returncode,
-        detail=out[-1500:],
+        detail=clean[-1500:],
         failed=failed_test_ids(out),
     )
 

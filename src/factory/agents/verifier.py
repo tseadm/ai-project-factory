@@ -32,7 +32,11 @@ from factory.domain.verification import Finding, VerificationReport
 from factory.llm import LLMClient, StructuredOutputError
 from factory.services.plan_contracts import missing_contract_files
 from factory.services.plan_coverage import uncovered_features
-from factory.services.project_check import detect_checks, run_project_checks
+from factory.services.project_check import (
+    detect_checks,
+    run_project_checks,
+    strip_warning_noise,
+)
 from factory.services.test_spec import (
     harden_test_spec,
     relax_design_literals,
@@ -151,6 +155,10 @@ class IndependentVerifier(Agent):
         #   * иное            -> реальные падения (critical).
         rc, log = self._run_tests()
         report.checks_run.append("pytest")
+        # Предупреждения (SQLAlchemy `utcnow` deprecated и т.п.) — шум: в
+        # real-11 они занимали весь хвост лога, и в находке «CI-тесты падают»
+        # не было видно ни одной строки FAILED.
+        log = strip_warning_noise(log)
         report.test_log = log[-2000:]
         no_tests = rc == 5 or "no tests ran" in log.lower() or "no tests collected" in log.lower()
         runner_missing = rc == -1
@@ -185,6 +193,7 @@ class IndependentVerifier(Agent):
                         title=f"Задача {tid} не завершена", detail=f"status={run.status}",
                     ))
         if task_graph:
+            runs = project_state.tasks if project_state else {}
             for task in task_graph.tasks:
                 report.checks_run.append(f"acceptance:{task.task_id}")
                 missing = self._missing_acceptance(task.acceptance_criteria)
@@ -197,7 +206,7 @@ class IndependentVerifier(Agent):
                 # которая реально подтверждает, что задача сделана (npm run build,
                 # grep по файлу и т.п.). Без неё верификатор судит React-проект
                 # по pytest и выдаёт ложные error.
-                self._check_task_test_spec(report, task)
+                self._check_task_test_spec(report, task, runs.get(task.task_id))
 
     def _check_project_dod(self, report: VerificationReport) -> None:
         """DoD проекта: синтаксис всех .py и «жёсткий» линт (ruff).
@@ -224,16 +233,27 @@ class IndependentVerifier(Agent):
                 detail=f"{res.command}\n{res.detail[-1200:]}",
             ))
 
-    def _check_task_test_spec(self, report: VerificationReport, task) -> None:
+    def _check_task_test_spec(
+        self, report: VerificationReport, task, run: object | None = None,
+    ) -> None:
         """Прогнать test_spec задачи как shell-команду в workdir проекта.
 
         test_spec — контракт планировщика (раздел 3.1): команда, которая должна
         завершиться с кодом 0. Пустая/заглушечная спека пропускается.
         Проза вместо команды — блокирующий дефект плана: задача не имеет
         машинной проверки, то есть «сделана» ничем не подтверждена.
+
+        Для НЕЗАВЕРШЁННОЙ задачи (pending/failed) спека не запускается: она
+        проверяет результат, которого ещё нет, поэтому заведомо красная. Находка
+        «Задача T… не завершена» в этом же отчёте уже есть, вторая error —
+        дубль (real-11: T9..T12 pending → 8 лишних ошибок и 8 прогонов pytest).
         """
         spec = (task.test_spec or "").strip()
         if not spec or spec.lower() in ("n/a", "none", "-"):
+            return
+        status = str(getattr(run, "status", "") or "")
+        if status and status != "done":
+            report.checks_run.append(f"test_spec:{task.task_id}:skipped-not-done")
             return
         problems = spec_problems(spec)
         if problems:
