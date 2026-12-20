@@ -29,3 +29,22 @@ def _isolate_from_dotenv() -> Iterator[None]:
     finally:
         Settings.model_config = original
         clear_settings_cache()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_settings_cache() -> Iterator[None]:
+    """`get_settings()` кэшируется на процесс — между тестами кэш обязан быть пуст.
+
+    Тесты выставляют `FACTORY_*` через `os.environ` уже ПОСЛЕ того, как
+    какой-нибудь предыдущий тест прогрел кэш (`test_config.py` его чистит,
+    остальные — нет). Тёплый кэш возвращал настройки чужого теста: граф в
+    `test_pipeline.py` останавливался на гейте идеи, а его чекпоинты уезжали
+    в рабочий `data/checkpoints.sqlite3` владельца вместо `tmp_path`.
+    """
+    from factory.config import clear_settings_cache
+
+    clear_settings_cache()
+    try:
+        yield
+    finally:
+        clear_settings_cache()
