@@ -1,0 +1,455 @@
+"""Бэкенд продукта на хостинге (L32): FastAPI/Flask нельзя отдать статикой.
+
+Продукт с бэкендом раньше уходил на Netlify/Vercel как статика: HTML открывался,
+а `/api/...` возвращал 404 — деплой «успешный», продукт нерабочий. Теперь такой
+продукт детектируется, получает render.yaml + Procfile и честный отказ, пока не
+настроен Render (`FACTORY_RENDER_API_KEY` + публичный git remote).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+
+from factory.config import Settings
+from factory.graph.nodes import GraphDeps, reporting_node
+from factory.services.deployer import RENDER_API, Deployer
+from factory.services.permissions import GateRegistry
+
+# ---------------------------------------------------------------- проекты
+
+
+def _static_project(root: Path, pid: str = "stat") -> Path:
+    proj = root / pid
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / "index.html").write_text("<html></html>", encoding="utf-8")
+    return proj
+
+
+def _fastapi_project(root: Path, pid: str = "proj") -> Path:
+    proj = root / pid
+    (proj / "app").mkdir(parents=True, exist_ok=True)
+    (proj / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (proj / "app" / "main.py").write_text(
+        "from fastapi import FastAPI\n\napp = FastAPI(title='demo')\n", encoding="utf-8"
+    )
+    (proj / "requirements.txt").write_text("fastapi\nuvicorn\n", encoding="utf-8")
+    (proj / "static").mkdir(exist_ok=True)
+    (proj / "static" / "index.html").write_text("<html></html>", encoding="utf-8")
+    return proj
+
+
+# ---------------------------------------------------- детект бэкенда
+
+
+def test_static_project_has_no_backend(tmp_path):
+    proj = _static_project(tmp_path / "projects")
+    d = Deployer(workdir_root=tmp_path / "projects", deploy_dir=tmp_path / "deploy")
+    assert d.detect_backend(proj) is None
+
+
+def test_fastapi_app_is_detected(tmp_path):
+    proj = _fastapi_project(tmp_path / "projects")
+    d = Deployer(workdir_root=tmp_path / "projects", deploy_dir=tmp_path / "deploy")
+    spec = d.detect_backend(proj)
+    assert spec is not None
+    assert spec.framework == "fastapi"
+    assert spec.entry == "app.main:app"
+    assert spec.entry_path == "app/main.py"
+    assert spec.start_command == "uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+
+
+def test_flask_app_uses_gunicorn(tmp_path):
+    proj = tmp_path / "projects" / "fl"
+    proj.mkdir(parents=True)
+    (proj / "server.py").write_text(
+        "from flask import Flask\n\napi = Flask(__name__)\n", encoding="utf-8"
+    )
+    d = Deployer(workdir_root=tmp_path / "projects", deploy_dir=tmp_path / "deploy")
+    spec = d.detect_backend(proj)
+    assert spec is not None
+    assert spec.framework == "flask"
+    assert spec.entry == "server:api"
+    assert spec.start_command.startswith("gunicorn server:api")
+
+
+def test_fastapi_inside_tests_is_not_a_backend(tmp_path):
+    """Тесты создают `FastAPI()` для TestClient — это не продукт для хостинга."""
+    proj = tmp_path / "projects" / "only-tests"
+    (proj / "tests").mkdir(parents=True)
+    (proj / "tests" / "test_api.py").write_text(
+        "from fastapi import FastAPI\n\napp = FastAPI()\n", encoding="utf-8"
+    )
+    (proj / "index.html").write_text("<html></html>", encoding="utf-8")
+    d = Deployer(workdir_root=tmp_path / "projects", deploy_dir=tmp_path / "deploy")
+    assert d.detect_backend(proj) is None
+
+
+def test_backend_in_package_init_is_usable(tmp_path):
+    proj = tmp_path / "projects" / "pkg"
+    (proj / "backend").mkdir(parents=True)
+    (proj / "backend" / "__init__.py").write_text(
+        "from fastapi import FastAPI\n\napp = FastAPI()\n", encoding="utf-8"
+    )
+    d = Deployer(workdir_root=tmp_path / "projects", deploy_dir=tmp_path / "deploy")
+    spec = d.detect_backend(proj)
+    assert spec is not None
+    assert spec.entry == "backend:app"
+
+
+# ---------------------------------------------------- манифесты
+
+
+def test_backend_project_gets_render_manifest_and_procfile(tmp_path):
+    root = tmp_path / "projects"
+    proj = _fastapi_project(root)
+    d = Deployer(workdir_root=root, deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert res.platform == "render"
+    assert res.dry_run and not res.ok
+    assert res.reason == "backend_not_hosted"
+    assert res.url == ""
+    assert res.backend["entry"] == "app.main:app"
+
+    manifest = proj / "render.yaml"
+    assert res.manifest_path == str(manifest)
+    text = manifest.read_text(encoding="utf-8")
+    assert "runtime: python" in text
+    assert "plan: free" in text
+    assert "startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT" in text
+    assert "buildCommand: pip install -r requirements.txt" in text
+    assert (proj / "Procfile").read_text(encoding="utf-8").startswith(
+        "web: uvicorn app.main:app"
+    )
+
+
+def test_backend_product_is_not_sent_to_netlify(tmp_path, monkeypatch):
+    """Даже с токеном Netlify продукт с бэкендом не уходит как статика."""
+    root = tmp_path / "projects"
+    proj = _fastapi_project(root)
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("сеть не должна зваться")),
+    )
+    d = Deployer(
+        workdir_root=root, netlify_token="tok", deploy_dir=tmp_path / "deploy"
+    )
+    res = d.deploy("proj")
+
+    assert res.platform == "render"
+    assert not (proj / "netlify.toml").exists()
+    assert (proj / "render.yaml").exists()
+
+
+def test_static_project_still_gets_netlify_manifest(tmp_path):
+    root = tmp_path / "projects"
+    proj = _static_project(root)
+    d = Deployer(workdir_root=root, deploy_dir=tmp_path / "deploy")
+    res = d.deploy("stat")
+    assert res.platform == "netlify"
+    assert res.ok and res.dry_run
+    assert (proj / "netlify.toml").exists()
+    assert not (proj / "render.yaml").exists()
+
+
+# ---------------------------------------------------- Render REST API
+
+
+class _Resp:
+    def __init__(self, status_code: int, payload: Any = None):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = json.dumps(payload) if payload is not None else ""
+
+    def json(self) -> Any:
+        if self._payload is None:
+            raise ValueError("нет JSON")
+        return self._payload
+
+
+class _RenderClient:
+    """Двойник httpx.Client: отвечает как Render REST API."""
+
+    calls: list[tuple[str, str, dict]] = []
+    existing: list[dict] = []
+    fail_get = False
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, url, params=None, headers=None):
+        _RenderClient.calls.append(("GET", url, params or {}))
+        if _RenderClient.fail_get:
+            raise httpx.ConnectError("render недоступен")
+        if url.endswith("/owners"):
+            return _Resp(200, [{"owner": {"id": "own-1"}}])
+        if url.endswith("/services"):
+            return _Resp(200, _RenderClient.existing)
+        if f"{RENDER_API}/services/" in url:
+            return _Resp(
+                200, {"id": "srv-1", "serviceDetails": {"url": "svc1.onrender.com"}}
+            )
+        return _Resp(404, {"message": "not found"})
+
+    def post(self, url, headers=None, json=None):
+        _RenderClient.calls.append(("POST", url, json or {}))
+        if url.endswith("/services"):
+            return _Resp(201, {"id": "srv-1", "name": (json or {}).get("name", "")})
+        if url.endswith("/deploys"):
+            return _Resp(201, {"id": "dep-1"})
+        return _Resp(404, {})
+
+
+@pytest.fixture()
+def render_client(monkeypatch):
+    _RenderClient.calls = []
+    _RenderClient.existing = []
+    _RenderClient.fail_get = False
+    monkeypatch.setattr(httpx, "Client", _RenderClient)
+    monkeypatch.setattr(
+        Deployer, "_git_remote",
+        staticmethod(lambda project_dir: "https://github.com/owner/proj.git"),
+    )
+    monkeypatch.setattr(Deployer, "_git_branch", staticmethod(lambda project_dir: "main"))
+    return _RenderClient
+
+
+def test_render_deploy_creates_free_service_and_returns_url(tmp_path, render_client):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert res.ok and not res.dry_run
+    assert res.platform == "render"
+    assert res.url == "https://svc1.onrender.com"
+    created = [c for c in render_client.calls if c[0] == "POST" and c[1].endswith("/services")]
+    assert len(created) == 1
+    body = created[0][2]
+    assert body["type"] == "web_service"
+    assert body["repo"] == "https://github.com/owner/proj.git"
+    assert body["branch"] == "main"
+    details = body["serviceDetails"]
+    assert details["plan"] == "free"
+    assert details["envSpecificDetails"]["startCommand"] == (
+        "uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+    )
+    assert any(c[1].endswith("/services/srv-1/deploys") for c in render_client.calls)
+
+
+def test_render_deploy_reuses_existing_service(tmp_path, render_client):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    render_client.existing = [{"service": {"id": "srv-1", "name": "proj"}}]
+    d = Deployer(workdir_root=root, render_api_key="rnd_tok",
+                 deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert res.ok
+    # Второй сервис не создаётся: имя уже наше.
+    assert not [c for c in render_client.calls if c[0] == "POST" and c[1].endswith("/services")]
+    assert any(c[1].endswith("/deploys") for c in render_client.calls)
+
+
+def test_render_deploy_uses_explicit_owner_id(tmp_path, render_client):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok", render_owner_id="own-explicit",
+        deploy_dir=tmp_path / "deploy",
+    )
+    d.deploy("proj")
+    assert not [c for c in render_client.calls if c[1].endswith("/owners")]
+    found = [c for c in render_client.calls if c[1].endswith("/services") and c[0] == "GET"]
+    assert found and all(c[2].get("ownerId") == "own-explicit" for c in found)
+
+
+def test_render_deploy_without_git_remote_is_honest(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    monkeypatch.setattr(Deployer, "_git_remote", staticmethod(lambda project_dir: ""))
+    d = Deployer(workdir_root=root, render_api_key="rnd_tok",
+                 deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.reason == "no_git_remote"
+    assert res.url == ""
+    assert "git" in res.log
+
+
+def test_render_network_error_is_reported_not_raised(tmp_path, render_client):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    render_client.fail_get = True
+    # Владелец задан явно, поэтому сетевой сбой случается на поиске сервиса.
+    d = Deployer(workdir_root=root, render_api_key="rnd_tok",
+                 render_owner_id="own-1", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.platform == "render"
+    assert res.reason == "service_failed"
+    assert res.url == ""
+
+
+def test_render_owner_lookup_failure_is_reported_not_raised(tmp_path, render_client):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    render_client.fail_get = True
+    d = Deployer(workdir_root=root, render_api_key="rnd_tok",
+                 deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.reason == "no_owner"
+    assert res.url == ""
+    assert "FACTORY_RENDER_OWNER_ID" in res.log
+
+
+def test_render_deploy_without_key_never_touches_network(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    monkeypatch.setattr(
+        httpx, "Client",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("сеть не должна зваться")),
+    )
+    d = Deployer(workdir_root=root, deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+    assert res.reason == "backend_not_hosted"
+
+
+# ---------------------------------------------------- git-факты
+
+
+def test_git_remote_and_branch_are_read_from_the_repo(tmp_path):
+    proj = _static_project(tmp_path / "projects")
+    env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+    subprocess.run(["git", "init", "-b", "trunk"], cwd=proj, check=True,
+                   capture_output=True, env={**env, "PATH": "/usr/bin:/bin"})
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/owner/proj.git"],
+        cwd=proj, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-c", "user.email=t@e.x", "-c", "user.name=t", "commit",
+         "--allow-empty", "-m", "init"],
+        cwd=proj, check=True, capture_output=True,
+    )
+    assert Deployer._git_remote(proj) == "https://github.com/owner/proj.git"
+    assert Deployer._git_branch(proj) == "trunk"
+
+
+def test_git_facts_are_empty_without_a_repo(tmp_path):
+    proj = _static_project(tmp_path / "projects")
+    assert Deployer._git_remote(proj) == ""
+    assert Deployer._git_branch(proj) == "main"
+
+
+# ---------------------------------------------------- отчёт и скор
+
+
+def test_deploy_result_dict_carries_backend_and_reason(tmp_path):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, deploy_dir=tmp_path / "deploy")
+    data = d.deploy("proj").as_dict()
+    assert data["reason"] == "backend_not_hosted"
+    assert data["backend"]["framework"] == "fastapi"
+    assert data["platform"] == "render"
+
+
+def test_backend_not_hosted_is_not_a_deploy_failure_but_is_named(tmp_path):
+    """Продукт не онлайн — это сказано в отчёте, но штрафа «деплой не удался» нет:
+    причина — отсутствие ключа Render, а не сломанный деплой."""
+    settings = Settings(
+        env="test",
+        llm_backend="mock",
+        gates_dir=str(tmp_path / "gates"),
+        workdir_root=str(tmp_path / "projects"),
+        checkpoint_db_path=str(tmp_path / "ckpt.sqlite3"),
+        feedback_enabled=False,
+    )
+    settings.ensure_dirs()
+    from factory.llm import LLMClient
+    from factory.services.metrics import MetricsAggregator
+
+    deps = GraphDeps(
+        gates=GateRegistry(settings),
+        llm=LLMClient(settings),
+        router=None,
+        reality=None,
+        notion=None,
+        notify=SimpleNamespace(notify_gate=lambda *a, **k: None),
+        workdir_root=str(settings.workdir_root),
+        metrics=MetricsAggregator(settings.workdir_root),
+    )
+    state = {
+        "project_id": "p1",
+        "task_graph": {"project_id": "p1", "tasks": []},
+        "project_state": {"tasks": {}},
+        "verification_report": None,
+        "deploy_result": {
+            "ok": False,
+            "platform": "render",
+            "dry_run": True,
+            "reason": "backend_not_hosted",
+            "manifest_path": "/tmp/render.yaml",
+            "backend": {"start_command": "uvicorn app.main:app --host 0.0.0.0 --port $PORT"},
+        },
+    }
+    out = reporting_node(state, deps)
+
+    assert "деплой не удался" not in out["quality_score"]["penalties"]
+    assert "НЕ выложен" in out["latest_report"]
+    assert "FACTORY_RENDER_API_KEY" in out["latest_report"]
+
+
+def test_real_deploy_failure_still_penalised(tmp_path):
+    settings = Settings(
+        env="test",
+        llm_backend="mock",
+        gates_dir=str(tmp_path / "gates"),
+        workdir_root=str(tmp_path / "projects"),
+        checkpoint_db_path=str(tmp_path / "ckpt.sqlite3"),
+        feedback_enabled=False,
+    )
+    settings.ensure_dirs()
+    from factory.llm import LLMClient
+    from factory.services.metrics import MetricsAggregator
+
+    deps = GraphDeps(
+        gates=GateRegistry(settings),
+        llm=LLMClient(settings),
+        router=None,
+        reality=None,
+        notion=None,
+        notify=SimpleNamespace(notify_gate=lambda *a, **k: None),
+        workdir_root=str(settings.workdir_root),
+        metrics=MetricsAggregator(settings.workdir_root),
+    )
+    state = {
+        "project_id": "p1",
+        "task_graph": {"project_id": "p1", "tasks": []},
+        "project_state": {"tasks": {}},
+        "verification_report": None,
+        "deploy_result": {"ok": False, "platform": "netlify", "log": "HTTP 500"},
+    }
+    out = reporting_node(state, deps)
+    assert any("деплой не удался" in p for p in out["quality_score"]["penalties"])

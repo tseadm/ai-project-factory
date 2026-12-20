@@ -101,6 +101,10 @@ class FactoryGraph:
             vercel_token=self.settings.vercel_token,
             deploy_dir=self.settings.deploy_dir,
             platform=getattr(self.settings, "deploy_platform", "auto"),
+            # Бэкенд продукта (L32): FastAPI/Flask статикой не поднимается.
+            render_api_key=getattr(self.settings, "render_api_key", ""),
+            render_owner_id=getattr(self.settings, "render_owner_id", ""),
+            render_region=getattr(self.settings, "render_region", "oregon"),
         )
         # --- метрики: Plausible (трафик) + Stripe (MRR/retention) при токенах ---
         self.metrics = MetricsAggregator(

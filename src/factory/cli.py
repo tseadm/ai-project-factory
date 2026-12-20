@@ -577,12 +577,23 @@ def deploy(project_id: str = typer.Argument(..., help="ID проекта (пап
         netlify_token=s.netlify_token,
         vercel_token=s.vercel_token,
         platform=getattr(s, "deploy_platform", "auto"),
+        # Бэкенд продукта (L32): пустой ключ -> честный dry-run с render.yaml.
+        render_api_key=getattr(s, "render_api_key", ""),
+        render_owner_id=getattr(s, "render_owner_id", ""),
+        render_region=getattr(s, "render_region", "oregon"),
     )
     res = d.deploy(project_id)
     console.print(
         f"[bold]{'OK' if res.ok else 'FAIL'}[/bold] platform={res.platform} dry={res.dry_run}"
     )
     console.print(f"URL: [cyan]{res.url}[/cyan]")
+    if res.backend:
+        console.print(
+            f"Backend: {res.backend.get('framework')} "
+            f"{res.backend.get('entry')} (`{res.backend.get('start_command')}`)"
+        )
+    if res.reason:
+        console.print(f"Reason: {res.reason}")
     if res.log:
         console.print(f"Log: {res.log[-300:]}")
     if res.manifest_path:

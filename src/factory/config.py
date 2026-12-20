@@ -184,6 +184,11 @@ class Settings(BaseSettings):
     vercel_token: str = ""
     # auto -> выбрать по содержимому; vercel/netlify -> принудительно.
     deploy_platform: str = Field(default="auto", pattern="^(auto|vercel|netlify)$")
+    # Бэкенд продукта (L32): Render собирает web service из git-репозитория.
+    # Пустой ключ -> честный dry-run с render.yaml (статика бэкенд не заменит).
+    render_api_key: str = ""
+    render_owner_id: str = ""
+    render_region: str = "oregon"
     # --- Публикация контента (Фаза 4) ---
     # Пусто -> publish() только логирует и пишет аудит-запись (dry-run).
     # Заполнено -> реальный вызов Telegram Bot API после одобрения гейта.

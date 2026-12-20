@@ -1669,12 +1669,30 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     # Качество результата: детерминированно из фактов состояния, а не из LLM.
     # Метрики трафика на запуске нулевые, поэтому «получился ли продукт» видно
     # только по задачам, покрытию функций идеи, вердикту верификатора и контрактам.
+    # Бэкенд-продукт без настроенного хостинга (L32) — не провал фабрики, а
+    # отсутствие ключа: штраф за деплой тут нечестный, но продукт НЕ онлайн,
+    # и это сказано в отчёте отдельной строкой.
+    deploy_ok: bool | None = None
+    if isinstance(deploy, dict):
+        if deploy.get("ok"):
+            deploy_ok = True
+        elif deploy.get("reason") != "backend_not_hosted":
+            deploy_ok = False
+    if isinstance(deploy, dict) and deploy.get("reason") == "backend_not_hosted":
+        backend_info = deploy.get("backend") or {}
+        report += (
+            "\n\n> Продукт с бэкендом: статикой он не поднимается, а хостинг бэкенда "
+            "не настроен — в сеть продукт НЕ выложен. "
+            f"Манифест: {deploy.get('manifest_path') or 'render.yaml'} "
+            f"(start: `{backend_info.get('start_command', '?')}`); "
+            "нужны FACTORY_RENDER_API_KEY и публичный git remote."
+        )
     score = compute_quality_score(
         idea=(state.get("shortlisted") or [None])[0],
         graph=state.get("task_graph"),
         task_runs=(state.get("project_state") or {}).get("tasks") or {},
         report=state.get("verification_report"),
-        deploy_ok=deploy.get("ok") if isinstance(deploy, dict) else None,
+        deploy_ok=deploy_ok,
         escalated=bool(state.get("verification_gate_id") or state.get("plan_escalated")),
     )
     report += f"\n\n**Качество результата:** {score.as_line()}"

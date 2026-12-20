@@ -5,7 +5,9 @@ Netlify / Vercel позволяют деплоить статику без би�
   * детектирует тип проекта по содержимому (static / frontend / backendless);
   * генерирует манифест деплоя (netlify.toml / vercel.json);
   * при наличии токена делает реальный deploy через CLI (Netlify) или REST (Vercel);
-  * без токена — "dry-run": пишет манифест и план в data/deploy/ и возвращает URL-заглушку.
+  * без токена — "dry-run": пишет манифест и план в data/deploy/ и возвращает URL-заглушку;
+  * продукт с бэкендом (FastAPI/Flask) статикой не поднимается — он уходит
+    на Render: render.yaml + Procfile, а с токеном — web service через REST (L32).
 
 Деплой НЕ требует гейта владельца — это free-tier. Перевод на платный хостинг
 регулируется отдельным гейтом MONEY_APPROVAL (трафик-порог).
@@ -40,6 +42,44 @@ NETLIFY_API = "https://api.netlify.com/api/v1"
 NETLIFY_URL_LABELS = ("Production URL", "Draft URL", "Unique deploy URL")
 NETLIFY_URL_RE = re.compile(r"https://[A-Za-z0-9._-]+\.netlify\.app")
 
+# --- бэкенд продукта (L32) --------------------------------------------------
+# Продукт с FastAPI/Flask нельзя отдать статикой: Netlify/Vercel вернут HTML,
+# а `/api/...` — 404, и продукт будет «задеплоен», но нерабочий. Бэкенд живёт
+# на Render (free web service), который собирает сервис из git-репозитория.
+RENDER_API = "https://api.render.com/v1"
+RENDER_PLAN = "free"
+RENDER_YAML = "render.yaml"
+PYTHON_VERSION = "3.12.6"
+BACKEND_APP_RE = re.compile(r"(\w+)\s*=\s*(FastAPI|Flask)\s*\(")
+# Где приложения не бывает: тесты создают `FastAPI()` для TestClient, а
+# скрипты/зависимости — не точка входа продукта.
+BACKEND_SKIP_PARTS = {
+    ".git", "tests", "test", "node_modules", ".venv", "venv", "__pycache__",
+    ".pytest_cache", ".mypy_cache", "dist", "build", "scripts",
+}
+BACKEND_START = {
+    "fastapi": "uvicorn {module}:{var} --host 0.0.0.0 --port $PORT",
+    "flask": "gunicorn {module}:{var} --bind 0.0.0.0:$PORT",
+}
+
+
+@dataclass
+class BackendSpec:
+    """Найденный бэкенд продукта: что и как поднимать (L32)."""
+
+    framework: str
+    entry: str
+    start_command: str
+    entry_path: str
+
+    def as_dict(self) -> dict:
+        return {
+            "framework": self.framework,
+            "entry": self.entry,
+            "start_command": self.start_command,
+            "entry_path": self.entry_path,
+        }
+
 
 @dataclass
 class DeployResult:
@@ -50,6 +90,10 @@ class DeployResult:
     manifest_path: str = ""
     log: str = ""
     paid: bool = False
+    # Бэкенд продукта (L32): пусто -> статика, иначе BackendSpec.as_dict().
+    backend: dict = field(default_factory=dict)
+    # Машинная причина, почему деплоя нет (`backend_not_hosted`, `no_git_remote`, …).
+    reason: str = ""
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def as_dict(self) -> dict:
@@ -61,6 +105,8 @@ class DeployResult:
             "manifest_path": self.manifest_path,
             "log": self.log,
             "paid": self.paid,
+            "backend": self.backend,
+            "reason": self.reason,
             "created_at": self.created_at,
         }
 
@@ -75,10 +121,17 @@ class Deployer:
         vercel_token: str = "",
         deploy_dir: str | Path | None = None,
         platform: str = "auto",
+        render_api_key: str = "",
+        render_owner_id: str = "",
+        render_region: str = "oregon",
     ):
         self.workdir_root = Path(workdir_root)
         self.netlify_token = netlify_token
         self.vercel_token = vercel_token
+        # Render (L32): бэкенд продукта. Пустой ключ -> честный dry-run с манифестом.
+        self.render_api_key = render_api_key
+        self.render_owner_id = render_owner_id
+        self.render_region = render_region
         # auto -> по содержимому; vercel/netlify -> принудительно.
         # Ручной выбор нужен, когда есть только токен Vercel, а проект
         # статический (index.html иначе уводит в Netlify и dry-run).
@@ -120,6 +173,36 @@ class Deployer:
             )
 
         platform = self.detect_platform(project_dir)
+
+        # L32: продукт с бэкендом статикой не поднимается — `/api/...` вернул бы
+        # 404 на Netlify/Vercel. Готовим Render-манифест и, если есть ключ,
+        # поднимаем web service. Без ключа — честный отказ, а не «сайт-обманка».
+        backend = self.detect_backend(project_dir)
+        if backend is not None:
+            backend_manifest = self._write_backend_manifest(project_dir, project_id, backend)
+            if self.render_api_key:
+                return self._deploy_render(
+                    project_dir, project_id, backend, backend_manifest, paid=paid
+                )
+            return DeployResult(
+                ok=False,
+                platform="render",
+                dry_run=True,
+                url="",
+                manifest_path=str(backend_manifest),
+                backend=backend.as_dict(),
+                reason="backend_not_hosted",
+                log=(
+                    f"продукту нужен бэкенд ({backend.start_command}); "
+                    "статика его не заменит — Render-манифест записан. "
+                    "Задайте FACTORY_RENDER_API_KEY и публичный git remote, "
+                    "чтобы поднять бэкенд"
+                ),
+                paid=paid,
+            )
+
+        # Статический манифест пишем только там, где он реально нужен: у
+        # бэкенд-продукта netlify.toml/vercel.json были бы мусором в репозитории.
         manifest = self._write_manifest(project_dir, platform)
 
         if platform == "netlify" and self.netlify_token:
@@ -179,18 +262,285 @@ class Deployer:
             )
         return manifest
 
-    @staticmethod
-    def _netlify_name_candidates(project_id: str) -> list[str]:
-        """Имена-кандидаты сайта: имя проекта, затем имя с детерминированным хешем.
+    # --- бэкенд продукта (L32) ----------------------------------------------
 
-        Поддомен `*.netlify.app` уникален по ВСЕМУ Netlify: `real-10` занят
-        чужим аккаунтом (POST /sites -> 422 «subdomain must be unique»), хотя
-        в своём списке сайтов его нет. Хеш от project_id стабилен, поэтому
-        один проект всегда находит свой сайт, а не плодит новый.
+    def detect_backend(self, project_dir: Path) -> BackendSpec | None:
+        """Найти веб-бэкенд продукта (FastAPI/Flask). None -> чистая статика.
+
+        Смотрим только файлы вне тестов и зависимостей: тесты создают
+        `FastAPI()` для `TestClient`, и такой «бэкенд» хостить не нужно.
+        """
+        skip = {part.lower() for part in BACKEND_SKIP_PARTS}
+        for path in sorted(project_dir.rglob("*.py")):
+            rel = path.relative_to(project_dir)
+            if any(part.lower() in skip for part in rel.parts[:-1]):
+                continue
+            if path.name.startswith("test_") or path.name == "conftest.py":
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            match = BACKEND_APP_RE.search(text)
+            if not match:
+                continue
+            var, framework = match.group(1), match.group(2).lower()
+            module = self._module_name(rel)
+            template = BACKEND_START.get(framework, BACKEND_START["fastapi"])
+            return BackendSpec(
+                framework=framework,
+                entry=f"{module}:{var}",
+                start_command=template.format(module=module, var=var),
+                entry_path=rel.as_posix(),
+            )
+        return None
+
+    @staticmethod
+    def _module_name(rel: Path) -> str:
+        """`app/main.py` -> `app.main`; `app/__init__.py` -> `app`."""
+        parts = list(rel.parts)
+        if parts[-1] == "__init__.py":
+            parts = parts[:-1]
+        else:
+            parts[-1] = parts[-1].removesuffix(".py")
+        return ".".join(parts) or "main"
+
+    def _write_backend_manifest(
+        self, project_dir: Path, project_id: str, backend: BackendSpec,
+    ) -> Path:
+        """render.yaml + Procfile: бэкенд поднимается одной кнопкой (L32)."""
+        slug = self._name_candidates(project_id)[0]
+        manifest = project_dir / RENDER_YAML
+        manifest.write_text(
+            "# Сгенерировано фабрикой (L32): бэкенд продукта на Render (free web service).\n"
+            "services:\n"
+            "  - type: web\n"
+            f"    name: {slug}\n"
+            "    runtime: python\n"
+            f"    plan: {RENDER_PLAN}\n"
+            f"    region: {self.render_region}\n"
+            "    buildCommand: pip install -r requirements.txt\n"
+            f"    startCommand: {backend.start_command}\n"
+            "    envVars:\n"
+            "      - key: PYTHON_VERSION\n"
+            f"        value: {PYTHON_VERSION}\n",
+            encoding="utf-8",
+        )
+        (project_dir / "Procfile").write_text(
+            f"web: {backend.start_command}\n", encoding="utf-8"
+        )
+        return manifest
+
+    def _deploy_render(
+        self,
+        project_dir: Path,
+        project_id: str,
+        backend: BackendSpec,
+        manifest: Path,
+        paid: bool = False,
+    ) -> DeployResult:
+        """Render REST API: находим/создаём web service и запускаем деплой (L32).
+
+        Render собирает сервис из git-репозитория, поэтому без публичного
+        remote деплой невозможен — об этом честно пишем в лог, а не выдумываем URL.
+        """
+        repo = self._git_remote(project_dir)
+        if not repo:
+            return DeployResult(
+                ok=False, platform="render", paid=paid, manifest_path=str(manifest),
+                backend=backend.as_dict(), reason="no_git_remote",
+                log=("Render собирает сервис из Git: у проекта нет remote "
+                     "(git remote add origin …) — бэкенд поднять нечем"),
+            )
+        headers = {"Authorization": f"Bearer {self.render_api_key}",
+                   "Accept": "application/json"}
+        try:
+            with httpx.Client(timeout=60.0) as client:
+                owner_id = self.render_owner_id or self._render_owner(client, headers)
+                if not owner_id:
+                    return DeployResult(
+                        ok=False, platform="render", paid=paid,
+                        manifest_path=str(manifest), backend=backend.as_dict(),
+                        reason="no_owner",
+                        log=("Render: владелец не определён "
+                             "(нужен FACTORY_RENDER_OWNER_ID или рабочий токен)"),
+                    )
+                branch = self._git_branch(project_dir)
+                service_id = self._render_find_or_create(
+                    client, headers, owner_id, project_id, repo, branch, backend,
+                )
+                if not service_id:
+                    return DeployResult(
+                        ok=False, platform="render", paid=paid,
+                        manifest_path=str(manifest), backend=backend.as_dict(),
+                        reason="service_failed",
+                        log="Render: не удалось найти/создать сервис (api.render.com или токен)",
+                    )
+                # Сервис уже есть -> перезапускаем деплой свежего коммита.
+                client.post(
+                    f"{RENDER_API}/services/{service_id}/deploys",
+                    headers=headers,
+                    json={"clearCache": "do_not_clear"},
+                )
+                url = self._render_url(client, headers, service_id)
+            return DeployResult(
+                ok=True, platform="render", url=url, manifest_path=str(manifest),
+                backend=backend.as_dict(), paid=paid,
+                log=f"render service {service_id}, branch {branch}",
+            )
+        except httpx.HTTPError as exc:
+            return DeployResult(
+                ok=False, platform="render", paid=paid, manifest_path=str(manifest),
+                backend=backend.as_dict(), reason="deploy_error",
+                log=f"deploy error: {exc}",
+            )
+
+    @staticmethod
+    def _render_owner(client: httpx.Client, headers: dict) -> str:
+        """id владельца Render (`own-…`): нужен для создания сервиса."""
+        try:
+            r = client.get(f"{RENDER_API}/owners", params={"limit": 1}, headers=headers)
+            if r.status_code >= 300:
+                return ""
+            items = r.json() or []
+        except (httpx.HTTPError, ValueError):
+            return ""
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            owner = item.get("owner") if isinstance(item.get("owner"), dict) else item
+            oid = str(owner.get("id") or "")
+            if oid:
+                return oid
+        return ""
+
+    def _render_find_or_create(  # noqa: PLR0913 — параметры из контракта Render API
+        self, client: httpx.Client, headers: dict, owner_id: str, project_id: str,
+        repo: str, branch: str, backend: BackendSpec,
+    ) -> str:
+        """Найти сервис по имени или создать его. Пустая строка — не вышло."""
+        for name in self._name_candidates(project_id):
+            try:
+                found = client.get(
+                    f"{RENDER_API}/services",
+                    params={"name": name, "ownerId": owner_id, "limit": 20},
+                    headers=headers,
+                )
+            except httpx.HTTPError as exc:
+                logger.warning("Render: поиск сервиса %s: %s", name, exc)
+                return ""
+            if found.status_code < 300:
+                try:
+                    items = found.json() or []
+                except ValueError:
+                    items = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    svc = item.get("service") if isinstance(item.get("service"), dict) else item
+                    if svc.get("name") == name:
+                        return str(svc.get("id") or "")
+            body = {
+                "type": "web_service",
+                "name": name,
+                "ownerId": owner_id,
+                "repo": repo,
+                "branch": branch,
+                "autoDeploy": "yes",
+                "serviceDetails": {
+                    "env": "python",
+                    "plan": RENDER_PLAN,
+                    "region": self.render_region,
+                    "envSpecificDetails": {
+                        "buildCommand": "pip install -r requirements.txt",
+                        "startCommand": backend.start_command,
+                    },
+                },
+            }
+            try:
+                created = client.post(f"{RENDER_API}/services", headers=headers, json=body)
+            except httpx.HTTPError as exc:
+                logger.warning("Render: создать сервис %s: %s", name, exc)
+                return ""
+            if created.status_code < 300:
+                try:
+                    data = created.json() or {}
+                except ValueError:
+                    data = {}
+                svc = data.get("service") if isinstance(data.get("service"), dict) else data
+                sid = str(svc.get("id") or "")
+                if sid:
+                    logger.info("Render: создан сервис %s (%s)", name, sid)
+                return sid
+            logger.warning(
+                "Render: создать сервис %s -> HTTP %s %s",
+                name, created.status_code, created.text[:200],
+            )
+            if created.status_code not in (400, 409, 422):
+                return ""  # не «имя занято» — другие имена не помогут
+        return ""
+
+    @staticmethod
+    def _render_url(client: httpx.Client, headers: dict, service_id: str) -> str:
+        """Публичный URL сервиса (`https://<name>.onrender.com`)."""
+        try:
+            r = client.get(f"{RENDER_API}/services/{service_id}", headers=headers)
+            if r.status_code >= 300:
+                return ""
+            data = r.json() or {}
+        except (httpx.HTTPError, ValueError):
+            return ""
+        details = data.get("serviceDetails") if isinstance(data, dict) else None
+        url = str((details or {}).get("url") or "")
+        if url and not url.startswith("http"):
+            url = "https://" + url
+        return url
+
+    @staticmethod
+    def _git_remote(project_dir: Path) -> str:
+        """URL origin проекта: Render собирает сервис только из git-репозитория."""
+        try:
+            r = subprocess.run(
+                ["git", "remote", "get-url", "origin"],
+                capture_output=True, text=True, timeout=15, cwd=str(project_dir),
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            return ""
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    @staticmethod
+    def _git_branch(project_dir: Path) -> str:
+        """Текущая ветка продукта (Render деплоит именно её)."""
+        try:
+            r = subprocess.run(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True, timeout=15, cwd=str(project_dir),
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            return "main"
+        branch = r.stdout.strip()
+        return branch if r.returncode == 0 and branch and branch != "HEAD" else "main"
+
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _name_candidates(project_id: str) -> list[str]:
+        """Имена-кандидаты сервиса: имя проекта, затем имя с детерминированным хешем.
+
+        Поддомен `*.netlify.app` (и имя сервиса Render) уникален по всей
+        платформе: `real-10` занят чужим аккаунтом (POST /sites -> 422
+        «subdomain must be unique»), хотя в своём списке его нет. Хеш от
+        project_id стабилен, поэтому один проект всегда находит свой сервис,
+        а не плодит новый.
         """
         base = re.sub(r"[^a-z0-9-]+", "-", project_id.lower()).strip("-") or "project"
         digest = hashlib.sha1(project_id.encode("utf-8")).hexdigest()
         return list(dict.fromkeys([base, f"{base}-{digest[:6]}", f"{base}-{digest[:10]}"]))
+
+    @classmethod
+    def _netlify_name_candidates(cls, project_id: str) -> list[str]:
+        """Совместимость: имена сайтов Netlify считаются так же, как сервисы Render."""
+        return cls._name_candidates(project_id)
 
     def _ensure_netlify_site(self, project_id: str) -> str:
         """Найти сайт Netlify по имени проекта или создать его. Возвращает site_id.
