@@ -34,6 +34,10 @@ class FactoryState(MessagesState):
     project_id: str = ""
     thread_id: str = ""
     brief: str = ""                                          # пожелание владельца для скаутов
+    # Владелец потока (L29). Пусто — single-tenant. Записывается в чекпоинт:
+    # без него изоляция арендаторов держалась только на разных путях к БД, и
+    # при общем хранилище поток одного тенанта читался как поток другого.
+    tenant_id: str = ""
 
     # ---- IDEATION ----
     ideas: list[dict] = Field(default_factory=list)          # сериализованные Idea

@@ -15,7 +15,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
 
 from factory.config import Settings, get_settings, get_tenant_settings
-from factory.domain.gate import GateType
+from factory.domain.gate import GateType, PermissionDenied
 from factory.domain.task import TaskGraph
 from factory.graph.nodes import (
     design_node,
@@ -34,6 +34,7 @@ from factory.graph.nodes import (
 )
 from factory.graph.state import FactoryState
 from factory.llm import LLMClient, bind_project
+from factory.logging_setup import audit_json
 from factory.services.budget_router import BudgetRouter
 from factory.services.deployer import Deployer
 from factory.services.metrics import MetricsAggregator
@@ -52,6 +53,9 @@ class FactoryGraph:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
         self.settings.ensure_dirs()
+        # Владелец потока (L29). Раньше арендатор определялся только путями:
+        # чекпоинт-БД одна на тенанта, но сама запись не знала, чья она.
+        self.tenant_id = (self.settings.tenant_id or "").strip().lower()
 
         # --- инфраструктура ---
         self.llm = LLMClient(self.settings)
@@ -82,6 +86,7 @@ class FactoryGraph:
             ideas_db=self.settings.notion.get("ideas_db_id", ""),
             projects_db=self.settings.notion.get("projects_db_id", ""),
             tasks_db=self.settings.notion.get("tasks_db_id", ""),
+            snapshot_dir=self.settings.notion_snapshot_dir,
         )
 
         # --- реальные источники сигналов (HackerNews/GitHub; PH при токене) ---
@@ -94,6 +99,7 @@ class FactoryGraph:
             workdir_root=str(self.settings.workdir_root),
             netlify_token=self.settings.netlify_token,
             vercel_token=self.settings.vercel_token,
+            deploy_dir=self.settings.deploy_dir,
             platform=getattr(self.settings, "deploy_platform", "auto"),
         )
         # --- метрики: Plausible (трафик) + Stripe (MRR/retention) при токенах ---
@@ -442,9 +448,16 @@ class FactoryGraph:
         без привязки деньги растворялись в дневном счётчике провайдеров, и
         «сколько стоил этот продукт» посчитать было нельзя.
         """
+        raw = self._raw_state(thread_id)
+        if self._owner_mismatch(raw):
+            self._audit_foreign_thread(thread_id, str(raw.get("tenant_id") or ""), "run")
+            raise PermissionDenied(
+                f"Поток {thread_id} принадлежит другому тенанту "
+                f"({raw.get('tenant_id') or '<global>'}) — запуск запрещён"
+            )
         project_id = (
             (initial or {}).get("project_id")
-            or self.get_state(thread_id).get("project_id")
+            or (raw.get("project_id") if raw else "")
             or thread_id
         )
         with bind_project(str(project_id)):
@@ -569,7 +582,11 @@ class FactoryGraph:
                 self.graph.update_state(config, {"phase": phase})
                 logger.info("KILL_CONTINUE %s -> phase=%s", gate_id, phase)
                 return self.get_state(thread_id)
-        out = self.graph.invoke(initial or {}, config=config)
+        payload = dict(initial or {})
+        # Владелец потока — часть записи (L29): без него чекпоинт нельзя
+        # проверить на принадлежность, если БД общая для нескольких тенантов.
+        payload["tenant_id"] = self.tenant_id
+        out = self.graph.invoke(payload, config=config)
         return out
 
     def _resume_after_escalation(self, config: dict, st: dict) -> dict:
@@ -597,10 +614,42 @@ class FactoryGraph:
         logger.info("Эскалация %s одобрена — выдан новый цикл авто-фикса", gate_id)
         return {**st, **reset}
 
-    def get_state(self, thread_id: str) -> dict:
+    def _raw_state(self, thread_id: str) -> dict:
+        """Состояние потока без проверки владельца (пустой dict, если потока нет)."""
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = self.graph.get_state(config)
         return snapshot.values if snapshot else {}
+
+    def _owner_mismatch(self, state: dict) -> bool:
+        """Поток записан другим тенантом (L29)."""
+        if not state:
+            return False
+        return str(state.get("tenant_id") or "") != self.tenant_id
+
+    def _audit_foreign_thread(self, thread_id: str, owner: str, action: str) -> None:
+        logger.warning(
+            "Тенант %s: доступ к потоку %s (владелец %s) отклонён: %s",
+            self.tenant_id or "<global>",
+            thread_id,
+            owner or "<global>",
+            action,
+        )
+        logger.info("AUDIT %s", audit_json(
+            "tenant.access_denied",
+            kind="thread",
+            tenant=self.tenant_id or "",
+            owner=owner or "",
+            thread_id=thread_id,
+            action=action,
+        ))
+
+    def get_state(self, thread_id: str) -> dict:
+        """Состояние потока. Чужой поток — пусто + запись в аудит (fail-closed)."""
+        st = self._raw_state(thread_id)
+        if self._owner_mismatch(st):
+            self._audit_foreign_thread(thread_id, str(st.get("tenant_id") or ""), "get_state")
+            return {}
+        return st
 
     def close(self) -> None:
         self.llm.close()

@@ -266,6 +266,11 @@ class Settings(BaseSettings):
     # Общий журнал отправок (кому уже писали) — переживает перезапуск и
     # связывает проекты: два проекта не напишут одному предприятию дважды.
     outreach_sent_path: Path = Path("data/outreach_sent.json")
+    # Каталог артефактов деплоя (манифесты, собранная статика) и снапшотов Notion.
+    # Оба — данные потока, а не инфраструктура: при заданном tenant_id они
+    # уезжают внутрь data/tenants/<slug>/ (L29), иначе чужой деплой было видно.
+    deploy_dir: Path = Path("data/deploy")
+    notion_snapshot_dir: Path = Path("data/notion_snapshots")
     # Троттлинг (первое, что нужно при реальной отправке, чтобы ящик не улетел
     # в спам-листы): пауза между письмами и лимиты на сутки/домен.
     # 0 -> паузы нет (dry-run и тесты); при реальной отправке ставьте 3-10 с.
@@ -307,7 +312,8 @@ class Settings(BaseSettings):
 
     @field_validator(
         "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
-        "outreach_sent_path", "publish_email_accounts_path", mode="before",
+        "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
+        "notion_snapshot_dir", mode="before",
     )
     @classmethod
     def _expand(cls, v: object) -> object:
@@ -333,6 +339,11 @@ class Settings(BaseSettings):
         """Сдвинуть хранилища внутрь data/tenants/<slug>/ при заданном tenant_id.
 
         Идемпотентно: повторный вызов не добавляет префикс дважды.
+
+        Раньше сдвигались только workdir/gates/чекпоинт/opt-out, а журнал
+        отправок, каталог деплоя и снапшоты Notion оставались общими на процесс
+        (L29): тенант видел в `/api/outreach` чужой журнал, а `data/deploy` и
+        `data/notion_snapshots` вообще лежали в одном каталоге.
         """
         if not self.tenant_id:
             return self
@@ -344,9 +355,16 @@ class Settings(BaseSettings):
         db = base / "checkpoints.sqlite3"
         if base not in self.checkpoint_db_path.parents and self.checkpoint_db_path != db:
             self.checkpoint_db_path = db
-        optout = base / "optout.json"
-        if base not in self.optout_path.parents and self.optout_path != optout:
-            self.optout_path = optout
+        for field, name in (
+            ("optout_path", "optout.json"),
+            ("outreach_sent_path", "outreach_sent.json"),
+            ("deploy_dir", "deploy"),
+            ("notion_snapshot_dir", "notion_snapshots"),
+        ):
+            target = base / name
+            current = getattr(self, field)
+            if base not in current.parents and current != target:
+                setattr(self, field, target)
         return self
 
     @model_validator(mode="after")

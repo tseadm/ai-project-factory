@@ -112,6 +112,9 @@ class GateRegistry:
         self.auto_approve = settings.auto_approve_gates
         self.default_timeout_hours = settings.default_gate_timeout_hours
         self._spend_extra = set(settings.extra_spend_actions())
+        # Владелец записей этого реестра (L29). Изоляция арендаторов была
+        # только файловой: каталоги разные, а запись не знала, чья она.
+        self.tenant_id = (getattr(settings, "tenant_id", "") or "").strip().lower()
         # Страховка на случай, если объект настроек мутировали после валидации.
         if self.auto_approve and settings.env == "prod" and not settings.allow_auto_approve_in_prod:
             raise RuntimeError(
@@ -129,22 +132,66 @@ class GateRegistry:
             json.dumps(gate.model_dump(), indent=2, ensure_ascii=False), encoding="utf-8"
         )
 
-    def load(self, gate_id: str) -> Gate | None:
+    def _owned(self, gate: Gate) -> bool:
+        """Принадлежит ли запись этому тенанту (пусто == пусто — single-tenant)."""
+        return (gate.tenant_id or "") == self.tenant_id
+
+    def _audit_foreign(self, gate: Gate, action: str) -> None:
+        """Чужой гейт — не «не найден», а отказ с владельцем в аудите (L29)."""
+        logger.warning(
+            "Тенант %s: доступ к гейту %s (владелец %s) отклонён: %s",
+            self.tenant_id or "<global>",
+            gate.gate_id,
+            gate.tenant_id or "<global>",
+            action,
+        )
+        logger.info("AUDIT %s", audit_json(
+            "tenant.access_denied",
+            kind="gate",
+            tenant=self.tenant_id or "",
+            owner=gate.tenant_id or "",
+            gate_id=gate.gate_id,
+            action=action,
+        ))
+
+    def _read(self, gate_id: str) -> Gate | None:
+        """Прочитать файл гейта без проверки владельца (нужно, чтобы отличить
+        «чужой гейт» от «гейта нет»)."""
         p = self._path(gate_id)
         if not p.exists():
             return None
         return Gate.model_validate(json.loads(p.read_text(encoding="utf-8")))
 
+    def load(self, gate_id: str) -> Gate | None:
+        gate = self._read(gate_id)
+        if gate is None:
+            return None
+        if not self._owned(gate):
+            self._audit_foreign(gate, "load")
+            return None
+        return gate
+
     def list_gates(self, project_id: str | None = None,
         status: GateStatus | None = None) -> list[Gate]:
         out: list[Gate] = []
+        denied = 0
         for p in sorted(self._dir.glob("*.json")):
             g = Gate.model_validate(json.loads(p.read_text(encoding="utf-8")))
+            if not self._owned(g):
+                denied += 1
+                continue
             if project_id and g.project_id != project_id:
                 continue
             if status and g.status != status:
                 continue
             out.append(g)
+        if denied:
+            logger.info("AUDIT %s", audit_json(
+                "tenant.access_denied",
+                kind="gate_list",
+                tenant=self.tenant_id or "",
+                denied=denied,
+            ))
         return out
 
     # ------------------------------------------------------------------ create
@@ -173,6 +220,7 @@ class GateRegistry:
             unlocks=unlocks,
             timeout_hours=timeout_hours or self.default_timeout_hours,
             gate_id=gate_id,
+            tenant_id=self.tenant_id,
         )
         # Страховка от коллизии ID: молчаливая перезапись чужого гейта уничтожила бы
         # аудит-трейл решения владельца.
@@ -480,9 +528,15 @@ class GateRegistry:
         decided_by: str = "owner",
         comment: str = "",
     ) -> Gate:
-        gate = self.load(gate_id)
+        gate = self._read(gate_id)
         if not gate:
             raise KeyError(f"Гейт {gate_id} не найден")
+        if not self._owned(gate):
+            self._audit_foreign(gate, "decide")
+            raise PermissionDenied(
+                f"Гейт {gate_id} принадлежит другому тенанту "
+                f"({gate.tenant_id or '<global>'}) — решение запрещено"
+            )
         if approved:
             gate.approve(decided_by=decided_by, comment=comment)
         else:
@@ -506,6 +560,12 @@ class GateRegistry:
           3) действие входит в gate.unlocks.
         Нарушение любого пункта — PermissionDenied (не молчаливый пропуск).
         """
+        if not self._owned(gate):
+            self._audit_foreign(gate, f"require:{action}")
+            raise PermissionDenied(
+                f"Гейт {gate.gate_id} принадлежит другому тенанту "
+                f"({gate.tenant_id or '<global>'}) — действие '{action}' запрещено"
+            )
         self._ensure_gate_type_matches(gate, action)
         gate.ensure_approved(action)  # статус/срок + проверка unlocks
         logger.info("AUDIT %s", audit_json("gate.allowed", gate_id=gate.gate_id,

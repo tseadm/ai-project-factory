@@ -73,6 +73,11 @@ class Gate(FactoryModel):
     gate_type: GateType
     project_id: str
     description: str
+    # Владелец записи (L29). Пусто — single-tenant (глобальные настройки).
+    # Изоляция арендаторов была только файловой (каталоги), а сама запись не
+    # знала, чья она: реестр другого тенанта читал и решал чужой гейт, если
+    # каталоги пересекались. Теперь владелец — часть записи, и он проверяется.
+    tenant_id: str = ""
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     expires_at: str = ""
     status: GateStatus = GateStatus.PENDING
@@ -197,6 +202,7 @@ class Gate(FactoryModel):
         unlocks: list[str] | None = None,
         timeout_hours: int = 72,
         gate_id: str | None = None,
+        tenant_id: str = "",
     ) -> Gate:
         now = datetime.now(UTC)
         # ID обязан быть уникальным: формат с точностью до секунды приводил к тому,
@@ -207,6 +213,7 @@ class Gate(FactoryModel):
             gate_type=gate_type,
             project_id=project_id,
             description=description,
+            tenant_id=tenant_id,
             context=context or {},
             unlocks=unlocks or [],
             created_at=now.isoformat(),
