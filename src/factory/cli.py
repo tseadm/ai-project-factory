@@ -28,6 +28,11 @@ from factory.config import get_settings
 from factory.domain.design_contract import DceReport
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
+from factory.services.permissions import (
+    HUMAN_ESCALATION_TTL_DAYS,
+    ORPHAN_GATE_DAYS,
+    STALE_PENDING_DAYS,
+)
 
 app = typer.Typer(help="AI Project Factory — мультиагентная фабрика цифровых продуктов.")
 gate_app = typer.Typer(help="Гейты (human-in-the-loop).")
@@ -261,6 +266,48 @@ def gate_compact(
         )
         for gate_id in report["archived_ids"][:20]:
             console.print(f"  archive <- {gate_id}")
+        if len(report["archived_ids"]) > 20:
+            console.print(f"  … ещё {len(report['archived_ids']) - 20}")
+    finally:
+        g.close()
+
+
+@gate_app.command("prune")
+def gate_prune(
+    project_id: str = typer.Option("", "--project", "-p", help="Только этот проект"),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Показать, что будет перенесено, и ничего не менять"
+    ),
+    escalation_days: float = typer.Option(
+        HUMAN_ESCALATION_TTL_DAYS, "--escalation-days",
+        help="Сколько дней эскалация считается актуальной",
+    ),
+    pending_days: float = typer.Option(
+        STALE_PENDING_DAYS, "--pending-days",
+        help="Сколько дней ждёт решения обычный pending-гейт",
+    ),
+    orphan_days: float = typer.Option(
+        ORPHAN_GATE_DAYS, "--orphan-days",
+        help="Сколько дней гейт без каталога проекта считается сиротой",
+    ),
+) -> None:
+    """Убрать в archive/ устаревшие pending-гейты прошлых потоков (L25)."""
+    g = _graph()
+    try:
+        report = g.gates.archive_stale(
+            project_id=project_id or None,
+            dry_run=dry_run,
+            escalation_days=escalation_days,
+            pending_days=pending_days,
+            orphan_days=orphan_days,
+        )
+        verb = "будет перенесено" if dry_run else "перенесено"
+        console.print(
+            f"[green]Актуальных pending-гейтов: {report['kept']}; {verb} в archive/: "
+            f"{report['archived']}[/green]"
+        )
+        for gate_id in report["archived_ids"][:20]:
+            console.print(f"  archive <- {gate_id} ({report['reasons'].get(gate_id, '')})")
         if len(report["archived_ids"]) > 20:
             console.print(f"  … ещё {len(report['archived_ids']) - 20}")
     finally:

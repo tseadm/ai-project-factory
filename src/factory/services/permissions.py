@@ -68,6 +68,22 @@ HUMAN_ONLY_GATES = frozenset({
     GateType.PRODUCT_CHANGE,
 })
 
+# Политика «устаревший pending-гейт прошлого потока -> archive/» (L25).
+# В data/real/gates копились pending-гейты давно закрытых проб: 5
+# human_escalation неизвестных потоков и истёкший public_comm real3 — список
+# решений владельца перестал читаться. human_escalation — не разрешение, а
+# сигнал «нужен человек»: если ответа нет HUMAN_ESCALATION_TTL_DAYS, поток уже
+# уехал вперёд, и такой гейт ничего не разблокирует. Настоящее разрешение
+# (kill/публикация/трата) ждёт владельца дольше — порог STALE_PENDING_DAYS.
+HUMAN_ESCALATION_TTL_DAYS = 2.0
+STALE_PENDING_DAYS = 14.0
+
+# Гейт-сирота: каталога проекта в workdir_root уже нет (проба удалена или
+# переименована), поток никто не продолжит — решение по такому гейту ничего не
+# разблокирует. Порог отделяет сироту от молодого гейта, созданного до первого
+# коммита (каталог появляется на этапе pitch).
+ORPHAN_GATE_DAYS = 2.0
+
 
 def is_spend_action(action: str, extra: Iterable[str] = ()) -> bool:
     """Является ли действие тратой денег (явный реестр + эвристика по имени)."""
@@ -92,6 +108,7 @@ class GateRegistry:
     def __init__(self, settings: Settings):
         self._dir = settings.gates_dir
         self._dir.mkdir(parents=True, exist_ok=True)
+        self._workdir_root = Path(settings.workdir_root)
         self.auto_approve = settings.auto_approve_gates
         self.default_timeout_hours = settings.default_gate_timeout_hours
         self._spend_extra = set(settings.extra_spend_actions())
@@ -337,6 +354,120 @@ class GateRegistry:
             "decisions_merged": merged,
             "kept_ids": kept,
             "archived_ids": archived,
+            "dry_run": dry_run,
+        }
+
+    # ------------------------------------------------------------------ stale
+
+    @staticmethod
+    def _moment(value: str, fallback: datetime | None = None) -> datetime | None:
+        """ISO-строка -> aware datetime (None, если строка пустая или битая)."""
+        if not value:
+            return fallback
+        try:
+            moment = datetime.fromisoformat(value)
+        except (TypeError, ValueError):
+            return fallback
+        return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+    def _project_exists(self, project_id: str) -> bool:
+        """Есть ли каталог потока (если проверить не смогли — считаем, что жив)."""
+        try:
+            return (self._workdir_root / project_id).is_dir()
+        except OSError:
+            return True
+
+    def stale_reason(
+        self,
+        gate: Gate,
+        now: datetime | None = None,
+        *,
+        escalation_days: float = HUMAN_ESCALATION_TTL_DAYS,
+        pending_days: float = STALE_PENDING_DAYS,
+        orphan_days: float | None = ORPHAN_GATE_DAYS,
+    ) -> str:
+        """Почему pending-гейт уже не ждёт решения владельца ("" — актуален)."""
+        if gate.status not in (GateStatus.PENDING, GateStatus.EXPIRED):
+            return ""
+        moment = now or datetime.now(UTC)
+        expires_at = self._moment(gate.expires_at)
+        if gate.status is GateStatus.EXPIRED or (expires_at and moment > expires_at):
+            return "истёк срок ответа"
+        created = self._moment(gate.created_at, fallback=moment) or moment
+        age = (moment - created).total_seconds() / 86400
+        if (
+            orphan_days is not None
+            and age > orphan_days
+            and not self._project_exists(gate.project_id)
+        ):
+            return f"поток не найден (нет каталога проекта), висит {age:.0f} дн."
+        if gate.gate_type is GateType.HUMAN_ESCALATION and age > escalation_days:
+            return f"эскалация ждёт {age:.0f} дн. > {escalation_days:.0f}"
+        if age > pending_days:
+            return f"ждёт решения {age:.0f} дн. > {pending_days:.0f}"
+        return ""
+
+    def archive_stale(
+        self,
+        project_id: str | None = None,
+        dry_run: bool = False,
+        *,
+        now: datetime | None = None,
+        escalation_days: float = HUMAN_ESCALATION_TTL_DAYS,
+        pending_days: float = STALE_PENDING_DAYS,
+        orphan_days: float | None = ORPHAN_GATE_DAYS,
+    ) -> dict:
+        """Перенести в archive/ pending-гейты, которые уже не ждут (L25).
+
+        Ничего не удаляется: файл уезжает в `<gates_dir>/archive/`, причина
+        пишется в `archive/index.jsonl`, факт — в аудит (`gate.stale_archived`).
+        Права это не расширяет: гейт и так pending (действие заблокировано).
+        Если поток вернётся к тому же вопросу, `create_or_reopen` создаст
+        эскалацию заново.
+        """
+        moment = now or datetime.now(UTC)
+        archive_dir = self._dir / "archive"
+        archived: list[str] = []
+        reasons: dict[str, str] = {}
+        kept: list[str] = []
+        for gate in self.list_gates(project_id=project_id):
+            reason = self.stale_reason(
+                gate, moment, escalation_days=escalation_days,
+                pending_days=pending_days, orphan_days=orphan_days,
+            )
+            if not reason:
+                kept.append(gate.gate_id)
+                continue
+            archived.append(gate.gate_id)
+            reasons[gate.gate_id] = reason
+            if dry_run:
+                continue
+            source = self._path(gate.gate_id)
+            if source.exists():
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                source.replace(archive_dir / source.name)
+            with (archive_dir / "index.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(
+                    {
+                        "archived_at": moment.isoformat(),
+                        "gate_id": gate.gate_id,
+                        "type": gate.gate_type.value,
+                        "project_id": gate.project_id,
+                        "status": gate.status.value,
+                        "reason": reason,
+                    },
+                    ensure_ascii=False,
+                ) + "\n")
+        if archived and not dry_run:
+            logger.info("AUDIT %s", audit_json(
+                "gate.stale_archived", archived=len(archived), kept=len(kept),
+            ))
+        return {
+            "kept": len(kept),
+            "archived": len(archived),
+            "kept_ids": kept,
+            "archived_ids": archived,
+            "reasons": reasons,
             "dry_run": dry_run,
         }
 
