@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import re
@@ -39,6 +40,12 @@ SKIP_DIRS = frozenset({
 # Правила ruff, которые ловят реальные поломки (синтаксис, неопределённые имена,
 # повторное определение, забытый импорт), но не спорят о стиле.
 RUFF_SELECT = "E9,F63,F7,F82,F811,F821,F822,F823"
+
+# Правила гигиены, которые ruff чинит САМ (без участия LLM): порядок импортов,
+# неиспользуемые импорты и переменные, f-строка без подстановок. Инцидент
+# real-10: в сгенерированном проекте накопилось 111 замечаний линта, но линт
+# вообще не запускался (у проекта нет ruff-конфига) — их увидели только руками.
+RUFF_FIX_SELECT = "I001,F401,F541,F811,F841"
 
 # Признаки транзиентного (не детерминированного) провала pytest: окружение
 # или файловая система, а не сгенерированный код. Инцидент real-10 (T17):
@@ -137,18 +144,85 @@ def _has_tests(workdir: Path) -> bool:
     return any(workdir.glob("test_*.py"))
 
 
+def _ruff_argv() -> list[str] | None:
+    """Как запустить ruff: бинарь из PATH, рядом с интерпретатором или `-m ruff`.
+
+    В живом окружении фабрики ruff стоит в окружении miniforge, а его `bin` не
+    в PATH: `shutil.which("ruff")` возвращал None, и линт молча пропускался
+    (111 замечаний real-10). Поэтому ищем бинарь рядом с текущим интерпретатором
+    и падаем на `sys.executable -m ruff`.
+    """
+    found = shutil.which("ruff")
+    if found:
+        return [found]
+    near = Path(sys.executable).parent / ("ruff.exe" if os.name == "nt" else "ruff")
+    if near.is_file():
+        return [str(near)]
+    try:
+        if importlib.util.find_spec("ruff") is not None:
+            return [sys.executable, "-m", "ruff"]
+    except (ImportError, ValueError):
+        return None
+    return None
+
+
 def _ruff_enabled(workdir: Path) -> bool:
-    if shutil.which("ruff") is None:
-        return False
-    if (workdir / "ruff.toml").is_file() or (workdir / ".ruff.toml").is_file():
-        return True
-    pyproject = workdir / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            return "[tool.ruff" in pyproject.read_text(encoding="utf-8")
-        except OSError:
-            return False
-    return False
+    """Линт включён для любого Python-проекта, если ruff есть в окружении.
+
+    Раньше требовался ruff.toml/.ruff.toml или [tool.ruff] в pyproject — и у
+    сгенерированного проекта (конфига нет) линт молча пропускался: 111 замечаний
+    real-10 никто не видел, кроме человека, запустившего ruff руками.
+    """
+    return _ruff_argv() is not None
+
+
+@dataclass
+class RuffAutofixResult:
+    """Итог авто-фикса линта (ruff --fix) в рабочей копии проекта."""
+
+    ok: bool = True
+    fixed: int = 0
+    remaining: int = 0
+    detail: str = ""
+    env_issue: bool = False
+
+
+_FIXED_RE = re.compile(r"(\d+)\s+fixed", re.I)
+_FOUND_RE = re.compile(r"Found\s+(\d+)\s+error", re.I)
+
+
+def autofix_ruff(workdir: Path | str, timeout: float = 60.0) -> RuffAutofixResult:
+    """Авто-фикс безопасных замечаний линта до коммита (I001/F401/F541/F811/F841).
+
+    Детерминированно и без LLM: порядок импортов, лишние импорты/переменные.
+    Никогда не роняет задачу: любая проблема окружения -> ok=True + env_issue.
+    """
+    wd = Path(workdir)
+    argv = _ruff_argv() if wd.is_dir() else None
+    if argv is None:
+        return RuffAutofixResult(env_issue=True, detail="ruff недоступен — авто-фикс пропущен")
+    args = [
+        *argv, "check", "--fix", "--no-cache",
+        "--output-format", "concise", "--select", RUFF_FIX_SELECT, ".",
+    ]
+    try:
+        proc = subprocess.run(
+            args, cwd=wd, capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return RuffAutofixResult(env_issue=True, detail=f"авто-фикс не уложился в {int(timeout)} с")
+    except OSError as exc:
+        return RuffAutofixResult(env_issue=True, detail=f"ruff не запустился: {exc}")
+    out = (proc.stdout + proc.stderr).strip()
+    fixed_match = _FIXED_RE.search(out)
+    found_match = _FOUND_RE.search(out)
+    fixed = int(fixed_match.group(1)) if fixed_match else 0
+    found = int(found_match.group(1)) if found_match else fixed
+    if fixed:
+        logger.info("ruff --fix починил %d замечаний в %s", fixed, wd)
+    return RuffAutofixResult(
+        ok=True, fixed=fixed, remaining=max(0, found - fixed), detail=out[-500:],
+    )
 
 
 def _top_level_names(workdir: Path) -> set[str]:
@@ -227,10 +301,15 @@ def _check_syntax(workdir: Path, timeout: float) -> ProjectCheckResult:
 
 
 def _check_ruff(workdir: Path, timeout: float) -> ProjectCheckResult:
-    binary = shutil.which("ruff") or "ruff"
     command = f"ruff check --select {RUFF_SELECT} ."
+    argv = _ruff_argv()
+    if argv is None:
+        return ProjectCheckResult(
+            ok=True, kind="ruff", command=command, returncode=-1,
+            detail="ruff недоступен — линт пропущен", env_issue=True,
+        )
     args = [
-        binary, "check", "--no-cache", "--quiet", "--output-format", "concise",
+        *argv, "check", "--no-cache", "--quiet", "--output-format", "concise",
         "--select", RUFF_SELECT, ".",
     ]
     try:

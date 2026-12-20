@@ -100,6 +100,18 @@ class GitService:
     def is_repo(self) -> bool:
         return (self.workdir / ".git").exists()
 
+    def changed_paths(self) -> list[str]:
+        """Отслеживаемые файлы с незакоммиченными правками (`git diff --name-only HEAD`).
+
+        Нужно исполнителю: `ruff --fix` правит импорты и в тех файлах, которые
+        задача не переписывала. Их тоже надо закоммитить — иначе рабочая копия
+        остаётся грязной, а правка теряется при следующем откате.
+        """
+        if not self.is_repo():
+            return []
+        out = self._run("diff", "--name-only", "HEAD", check=False)
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
     def commit_all(self, message: str, paths: list[str] | None = None) -> str:
         """Закоммитить изменения; `paths` ограничивает коммит конкретными файлами.
 

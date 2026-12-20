@@ -205,13 +205,19 @@ class IndependentVerifier(Agent):
         Пропуск, а не провал, если проверка неприменима (нет .py) или упала по
         причинам окружения (нет ruff, нет зависимости).
         """
+        failed: set[str] = set()
         for kind in ("syntax", "ruff"):
+            if kind == "ruff" and "syntax" in failed:
+                # Синтаксическая поломка уже названа: ruff сообщает о ней же
+                # (`invalid-syntax`), второго критического вывода не нужно.
+                continue
             if kind not in detect_checks(self.workdir):
                 continue
             res = run_project_checks(self.workdir, kinds=[kind])
             report.checks_run.append(f"dod:{kind}")
             if res.ok or res.env_issue:
                 continue
+            failed.add(kind)
             report.findings.append(Finding(
                 area="functional", severity="critical",
                 title=f"DoD проекта нарушен: {kind}",

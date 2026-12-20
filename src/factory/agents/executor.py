@@ -28,6 +28,7 @@ from factory.services.code_validation import (
 from factory.services.git_service import GitError, GitService
 from factory.services.project_check import (
     ProjectCheckResult,
+    autofix_ruff,
     is_regression,
     run_project_checks,
 )
@@ -259,8 +260,12 @@ class TaskExecutor(Agent):
                         if attempt < self.max_patch_attempts:
                             continue
                         break
+                    # `paths=written` не покрывает файлы, которые поправил
+                    # `ruff --fix` (порядок импортов в чужих модулях) — добавляем
+                    # всё, что реально изменено в рабочей копии.
+                    commit_paths = list(dict.fromkeys([*written, *self.git.changed_paths()]))
                     commit = self.git.commit_all(
-                        f"{task.task_id}: {task.title}", paths=written,
+                        f"{task.task_id}: {task.title}", paths=commit_paths,
                     )
                     run.status = "done"
                     run.commit = commit
@@ -370,6 +375,13 @@ class TaskExecutor(Agent):
                 notes.append(
                     "test_spec не исполняемый (" + "; ".join(spec_problems(spec))[:120] + ")"
                 )
+        # Авто-фикс гигиены (I001/F401/F541/F811/F841) до проектного CI:
+        # линт стал частью приёмки (L24), но рутинные замечания — работа для
+        # ruff, а не для LLM и не для человека (real-10: 111 замечаний).
+        fix = autofix_ruff(self.git.workdir)
+        if fix.fixed:
+            notes.append(f"ruff --fix: починено {fix.fixed} замечаний")
+            self.log(f"{task.task_id}: ruff --fix починил {fix.fixed} замечаний")
         ci = self._project_checks()
         if is_regression(ci, baseline):
             return (
