@@ -12,7 +12,10 @@ Netlify / Vercel позволяют деплоить статику без би�
     в serverless на Vercel: одна функция `api/index.py`, карта не нужна (L43);
   * приватный репозиторий Render не читает без GitHub App, а `gitCredentialId`
     через API не принимает — проект можно положить в отдельный публичный
-    репозиторий по шаблону `FACTORY_RENDER_PUBLIC_REPO` (L44).
+    репозиторий по шаблону `FACTORY_RENDER_PUBLIC_REPO` (L44);
+  * третий путь без карты — docker-контейнер на Hugging Face Spaces: фабрика
+    сама пишет `Dockerfile` (порт 7860) и README с `sdk: docker`, затем пушит
+    ветку продукта в Space и отдаёт `https://<owner>-<name>.hf.space` (L45).
 
 Деплой НЕ требует гейта владельца — это free-tier. Перевод на платный хостинг
 регулируется отдельным гейтом MONEY_APPROVAL (трафик-порог).
@@ -142,6 +145,126 @@ def repo_push_url(url: str, token: str = "") -> str:
     if not sep:
         return url
     return f"{scheme}://x-access-token:{token}@{rest}"
+
+
+# --- бэкенд без карты: контейнер на Hugging Face Spaces (L45) ---------------
+# Render требует карту (402), а serverless-функция Vercel живёт 10 с и теряет
+# SQLite вместе с инстансом. Space — это обычный docker-контейнер: карта не
+# нужна, лимита времени нет. Фабрика сама пишет `Dockerfile` (порт 7860) и
+# README с frontmatter `sdk: docker`, затем пушит ветку продукта в Space.
+HF_API = "https://huggingface.co/api"
+HF_SPACES_GIT = "https://huggingface.co/spaces"
+HF_SPACE_PORT = 7860
+HF_SPACE_SDK = "docker"
+HF_SPACE_BRANCH = "main"
+# Первый `git push` в новый Space тащит весь код продукта — двух минут мало.
+HF_SPACE_PUSH_TIMEOUT = 240
+# Сборка docker-образа на HF идёт минуты: опрашиваем рантайм две минуты.
+HF_SPACE_POLL_SECONDS = 8.0
+HF_SPACE_POLL_ATTEMPTS = 24
+# Стадии рантайма Space: `RUNNING` — приложение поднялось; «поломанные» значат,
+# что ждать больше нечего (причина приходит в `runtime.message`).
+HF_SPACE_READY_STAGES = {"RUNNING"}
+HF_SPACE_FAILED_STAGES = {"RUNTIME_ERROR", "BUILD_ERROR", "CONFIG_ERROR"}
+# Чем поднять приложение, если у продукта нет requirements.txt.
+HF_FALLBACK_DEPS = {
+    "fastapi": ("fastapi", "uvicorn[standard]"),
+    "flask": ("flask", "gunicorn"),
+}
+HF_DOCKERFILE_HEADER = "# Собрано фабрикой (L45): Hugging Face Space, Docker SDK."
+HF_README_TEMPLATE = """---
+title: {title}
+emoji: 🚀
+colorFrom: blue
+colorTo: indigo
+sdk: {sdk}
+app_port: {port}
+pinned: false
+---
+"""
+# Как назвать площадку в логе, когда она отказала (L43-фолбэк читает это имя).
+PLATFORM_LABELS = {"render": "Render", "huggingface": "HF Spaces", "vercel": "Vercel"}
+
+
+def hf_space_name(project_id: str) -> str:
+    """Имя Space: слаг проекта (HF ждёт `[a-z0-9-._]`, не длиннее 60)."""
+    return project_slug(project_id)[:60]
+
+
+def hf_space_host(namespace: str, space_name: str) -> str:
+    """Поддомен Space: `<owner>-<name>.hf.space` (L45).
+
+    HF склеивает владельца и имя через дефис и не терпит `_`/`.` в поддомене —
+    поэтому нижний регистр и замена на дефис.
+    """
+    host = f"{namespace}-{space_name}".lower()
+    return re.sub(r"[^a-z0-9-]+", "-", host).strip("-")
+
+
+def hf_space_url(namespace: str, space_name: str) -> str:
+    """Публичный адрес Space (используется, если HF не прислал `host`)."""
+    return f"https://{hf_space_host(namespace, space_name)}.hf.space"
+
+
+def hf_space_push_url(space_id: str, token: str = "", user: str = "hf") -> str:
+    """git-адрес Space с токеном в userinfo (токен в лог не попадает, L45).
+
+    HF принимает токен как пароль при любом логине, поэтому `hf:<токен>`
+    достаточно; без токена адрес остаётся анонимным (только чтение).
+    """
+    repo = f"{HF_SPACES_GIT}/{space_id}"
+    if not token:
+        return repo
+    scheme, sep, rest = repo.partition("://")
+    if not sep:
+        return repo
+    return f"{scheme}://{user}:{token}@{rest}"
+
+
+def hf_dockerfile(backend: BackendSpec, has_requirements: bool = True) -> str:
+    """`Dockerfile` для Space: приложение продукта слушает порт 7860 (L45).
+
+    Space отдаёт наружу только `app_port`, а стартовая команда продукта ждёт
+    `$PORT` — поэтому порт задаём переменной окружения и запускаем команду через
+    `sh -c`, чтобы `$PORT` раскрылся. `CMD` собирается как JSON-массив, чтобы
+    кавычки в команде не сломали Dockerfile.
+    """
+    if has_requirements:
+        deps = (
+            "COPY requirements.txt .\n"
+            "RUN pip install --no-cache-dir -r requirements.txt\n"
+        )
+    else:
+        packages = " ".join(HF_FALLBACK_DEPS.get(backend.framework, ("fastapi", "uvicorn")))
+        deps = f"RUN pip install --no-cache-dir {packages}\n"
+    return (
+        f"{HF_DOCKERFILE_HEADER}\n"
+        "FROM python:3.12-slim\n\n"
+        "WORKDIR /app\n"
+        f"{deps}"
+        "COPY . .\n\n"
+        f"ENV PORT={HF_SPACE_PORT}\n"
+        f"EXPOSE {HF_SPACE_PORT}\n\n"
+        f"CMD {json.dumps(['sh', '-c', backend.start_command])}\n"
+    )
+
+
+def hf_readme(project_id: str, existing: str = "") -> str:
+    """README Space: frontmatter `sdk: docker` + `app_port` (L45).
+
+    HF читает конфигурацию Space только из README.md, поэтому прежний
+    frontmatter продукта снимается: два YAML-блока подряд HF не разберёт.
+    """
+    front = HF_README_TEMPLATE.format(
+        title=project_slug(project_id), sdk=HF_SPACE_SDK, port=HF_SPACE_PORT,
+    )
+    body = (existing or "").lstrip()
+    if body.startswith("---"):
+        parts = body.split("---", 2)
+        if len(parts) == 3:
+            body = parts[2].lstrip("\n")
+    return front + ("\n" + body if body else "")
+
 
 # --- бэкенд без карты: serverless на Vercel (L43) ---------------------------
 # Render требует карту (402) и не читает приватный репозиторий (400), а Vercel
@@ -318,6 +441,9 @@ class Deployer:
         render_region: str = "oregon",
         render_public_repo: str = "",
         render_public_repo_token: str = "",
+        hf_token: str = "",
+        hf_namespace: str = "",
+        hf_private: bool = False,
     ):
         self.workdir_root = Path(workdir_root)
         self.netlify_token = netlify_token
@@ -330,6 +456,11 @@ class Deployer:
         # `gitCredentialId` через API, поэтому код проекта кладём туда сами.
         self.render_public_repo = render_public_repo
         self.render_public_repo_token = render_public_repo_token
+        # Hugging Face Spaces (L45): docker-контейнер без карты. Пустой токен ->
+        # площадка выключена; `hf_namespace` пустой -> берём владельца токена.
+        self.hf_token = hf_token
+        self.hf_namespace = hf_namespace
+        self.hf_private = hf_private
         # auto -> по содержимому; vercel/netlify -> принудительно.
         # Ручной выбор нужен, когда есть только токен Vercel, а проект
         # статический (index.html иначе уводит в Netlify и dry-run).
@@ -380,23 +511,38 @@ class Deployer:
         backend = self.detect_backend(project_dir)
         if backend is not None:
             backend_manifest = self._write_backend_manifest(project_dir, project_id, backend)
+            # Цепочка бесплатных бэкенд-хостингов: Render -> HF Spaces -> Vercel.
+            # Каждая площадка включается своим токеном, поэтому прежние
+            # конфигурации (только Render или только Vercel) работают как раньше.
+            failed: DeployResult | None = None
             if self.render_api_key:
-                render_result = self._deploy_render(
+                failed = self._deploy_render(
                     project_dir, project_id, backend, backend_manifest, paid=paid
                 )
                 # Render — первый выбор: постоянный web service. Любой его отказ
                 # (нет карты 402, приватный репо 400, сеть, нет владельца) значит
-                # одно: продукт всё равно должен быть онлайн — уводим бэкенд в
-                # serverless Vercel, он карты не просит (L43).
-                if render_result.ok or not self.vercel_token:
-                    return render_result
-                return self._deploy_serverless_fallback(
-                    project_dir, project_id, backend, render_result, paid=paid
+                # одно: продукт всё равно должен быть онлайн — идём дальше.
+                if failed.ok:
+                    return failed
+            if self.hf_token:
+                # L45: Space — настоящий docker-контейнер, карта не нужна и нет
+                # лимита 10 секунд, который есть у serverless-функции Vercel.
+                hf_result = self._deploy_hf_space(
+                    project_dir, project_id, backend, previous=failed, paid=paid,
                 )
+                if hf_result.ok or not self.vercel_token:
+                    return hf_result
+                failed = hf_result
             if self.vercel_token:
+                if failed is not None:
+                    return self._deploy_serverless_fallback(
+                        project_dir, project_id, backend, failed, paid=paid
+                    )
                 return self._deploy_vercel_backend(
                     project_dir, project_id, backend, paid=paid
                 )
+            if failed is not None:
+                return failed
             return DeployResult(
                 ok=False,
                 platform="render",
@@ -408,9 +554,9 @@ class Deployer:
                 log=(
                     f"продукту нужен бэкенд ({backend.start_command}); "
                     "статика его не заменит — Render-манифест записан. "
-                    "Задайте FACTORY_RENDER_API_KEY и публичный git remote "
-                    "(или FACTORY_VERCEL_TOKEN — serverless без карты), "
-                    "чтобы поднять бэкенд"
+                    "Задайте FACTORY_RENDER_API_KEY и публичный git remote, "
+                    "или FACTORY_HF_TOKEN (контейнер на Hugging Face Spaces), "
+                    "или FACTORY_VERCEL_TOKEN (serverless) — карта не нужна"
                 ),
                 paid=paid,
             )
@@ -667,6 +813,245 @@ class Deployer:
             return ""
         return mask_credentials((r.stderr or r.stdout or "").strip())[:RENDER_ERROR_CHARS]
 
+    # --- бэкенд без карты: контейнер на Hugging Face Spaces (L45) -----------
+
+    def _hf_headers(self) -> dict:
+        """Заголовок авторизации HF (токен в лог не попадает)."""
+        return {"Authorization": f"Bearer {self.hf_token}"}
+
+    def _write_hf_space_files(
+        self, project_dir: Path, project_id: str, backend: BackendSpec,
+    ) -> tuple[Path, Path]:
+        """`README.md` с `sdk: docker` и `Dockerfile` — без них Space не собрать (L45).
+
+        Конфигурацию Space HF читает только из README.md, поэтому frontmatter
+        пишется поверх README продукта (прежний frontmatter снимается). Свой
+        `Dockerfile` продукта не перезаписывается: он уже описывает сборку.
+        """
+        readme = project_dir / "README.md"
+        existing = ""
+        if readme.is_file():
+            try:
+                existing = readme.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                existing = ""
+        readme.write_text(hf_readme(project_id, existing), encoding="utf-8")
+        dockerfile = project_dir / "Dockerfile"
+        if not dockerfile.is_file():
+            dockerfile.write_text(
+                hf_dockerfile(backend, (project_dir / "requirements.txt").is_file()),
+                encoding="utf-8",
+            )
+        return readme, dockerfile
+
+    def _deploy_hf_space(
+        self,
+        project_dir: Path,
+        project_id: str,
+        backend: BackendSpec,
+        previous: DeployResult | None = None,
+        paid: bool = False,
+    ) -> DeployResult:
+        """Бэкенд продукта в docker-контейнере Hugging Face Spaces — без карты (L45).
+
+        Порядок: владелец токена -> найти/создать Space (`sdk: docker`) -> `git
+        push` ветки продукта в репозиторий Space -> дождаться `runtime.stage ==
+        RUNNING` -> отдать `https://<owner>-<name>.hf.space`. У каждой неудачи
+        своя причина (`hf_token_rejected`, `hf_space_create_failed`,
+        `hf_space_push_failed`, `hf_space_not_running`); токен в лог не попадает.
+        """
+        readme, dockerfile = self._write_hf_space_files(project_dir, project_id, backend)
+        branch = self._git_branch(project_dir) or "main"
+        headers = self._hf_headers()
+        try:
+            with httpx.Client(timeout=60.0) as client:
+                owner, orgs, error = self._hf_whoami(client, headers)
+                namespace = (self.hf_namespace or owner).strip().lower()
+                if error or not namespace:
+                    return self._hf_failure(
+                        previous, paid, str(readme), backend, "hf_token_rejected",
+                        error or "HF: владелец не определён (нужен FACTORY_HF_NAMESPACE)",
+                    )
+                space_name = hf_space_name(project_id)
+                space_id = f"{namespace}/{space_name}"
+                created, error = self._hf_ensure_space(
+                    client, headers, space_id, space_name, namespace, orgs,
+                )
+                if error:
+                    return self._hf_failure(
+                        previous, paid, str(readme), backend, "hf_space_create_failed", error,
+                    )
+                error = self._push_hf_space(
+                    project_dir, hf_space_push_url(space_id, self.hf_token), branch,
+                )
+                if error:
+                    return self._hf_failure(
+                        previous, paid, str(readme), backend, "hf_space_push_failed",
+                        f"git push в {HF_SPACES_GIT}/{space_id} не прошёл: {error}",
+                    )
+                stage, detail, host = self._hf_wait_running(client, headers, space_id)
+        except httpx.HTTPError as exc:
+            return self._hf_failure(
+                previous, paid, str(readme), backend, "hf_deploy_error", f"deploy error: {exc}",
+            )
+        if stage not in HF_SPACE_READY_STAGES:
+            return self._hf_failure(
+                previous, paid, str(readme), backend, "hf_space_not_running",
+                f"HF Space {space_id}: стадия {stage or '?'} {detail}".strip(),
+            )
+        url = (
+            f"https://{host}" if host.endswith(".hf.space")
+            else hf_space_url(namespace, space_name)
+        )
+        return DeployResult(
+            ok=True, platform="huggingface", url=url, manifest_path=str(dockerfile),
+            backend=backend.as_dict(), paid=paid,
+            log=(
+                f"HF Space {space_id} ({'создан' if created else 'уже был'}): "
+                f"branch {branch}, стадия {stage}"
+            ),
+        )
+
+    @staticmethod
+    def _hf_failure(
+        previous: DeployResult | None,
+        paid: bool,
+        manifest: str,
+        backend: BackendSpec,
+        reason: str,
+        log: str,
+    ) -> DeployResult:
+        """Отказ HF Spaces: именованная причина и путь до неё в логе (L45)."""
+        prefix = ""
+        if previous is not None:
+            label = PLATFORM_LABELS.get(previous.platform, previous.platform)
+            prefix = f"{label} отказал ({previous.reason}); "
+        return DeployResult(
+            ok=False, platform="huggingface", paid=paid, manifest_path=manifest,
+            backend=backend.as_dict(), reason=reason, log=(prefix + log)[:1200],
+        )
+
+    @staticmethod
+    def _hf_whoami(client: httpx.Client, headers: dict) -> tuple[str, set[str], str]:
+        """Кто владелец токена HF: `(имя, организации, ошибка)` (L45).
+
+        Нужен, чтобы Space создавался и в личном аккаунте, и в организации.
+        `401/403` -> токен не принят, а не «нет сети».
+        """
+        try:
+            r = client.get(f"{HF_API}/whoami-v2", headers=headers)
+        except httpx.HTTPError as exc:
+            return "", set(), f"HF whoami: {exc}"
+        if r.status_code >= 400:
+            return "", set(), f"HF whoami HTTP {r.status_code}: {r.text[:200]}"
+        try:
+            data = r.json() or {}
+        except ValueError:
+            return "", set(), "HF whoami: ответ не JSON"
+        name = str(data.get("name") or "").lower()
+        orgs = {
+            str(item.get("name") or "").lower()
+            for item in (data.get("orgs") or [])
+            if isinstance(item, dict)
+        }
+        return name, orgs, ""
+
+    def _hf_ensure_space(
+        self,
+        client: httpx.Client,
+        headers: dict,
+        space_id: str,
+        space_name: str,
+        namespace: str,
+        orgs: set[str],
+    ) -> tuple[bool, str]:
+        """Найти или создать Space: `(создан, ошибка)` (L45).
+
+        `GET /api/spaces/<owner>/<name>` 200 -> Space уже есть, перезальём код.
+        Иначе создаём `POST /api/repos/create` с `type=space`, `sdk=docker`; для
+        организации добавляется её имя, иначе Space уходит в личный аккаунт.
+        `FACTORY_HF_PRIVATE=true` делает Space закрытым (тогда `host` не отдаётся
+        анонимно, но адрес всё равно наш).
+        """
+        r = client.get(f"{HF_API}/spaces/{space_id}", headers=headers)
+        if r.status_code == 200:
+            return False, ""
+        if r.status_code not in (401, 403, 404):
+            return False, (
+                f"HF: GET /api/spaces/{space_id} -> HTTP {r.status_code}: {r.text[:200]}"
+            )
+        payload: dict = {
+            "type": "space",
+            "name": space_name,
+            "sdk": HF_SPACE_SDK,
+            "private": self.hf_private,
+        }
+        if namespace in orgs:
+            payload["organization"] = namespace
+        r = client.post(f"{HF_API}/repos/create", headers=headers, json=payload)
+        if r.status_code in (200, 201):
+            return True, ""
+        if r.status_code in (401, 403):
+            return False, (
+                f"HF: создать Space не вышло (HTTP {r.status_code}) — нужен токен с "
+                f"правом write: {r.text[:200]}"
+            )
+        return False, f"HF: POST /api/repos/create -> HTTP {r.status_code}: {r.text[:200]}"
+
+    @staticmethod
+    def _push_hf_space(project_dir: Path, push_url: str, branch: str) -> str:
+        """Запушить ветку продукта в репозиторий Space (L45).
+
+        Space собирается из ветки `main`, поэтому ветка продукта уезжает именно
+        туда. `--force`: репозиторий Space — только зеркало для сборки. Токен из
+        `push_url` в лог не попадает (`mask_credentials`).
+        """
+        try:
+            r = subprocess.run(
+                ["git", "push", "--force", push_url, f"{branch}:refs/heads/{HF_SPACE_BRANCH}"],
+                capture_output=True, text=True, cwd=str(project_dir),
+                timeout=HF_SPACE_PUSH_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return f"push не уложился в {HF_SPACE_PUSH_TIMEOUT} с"
+        except FileNotFoundError:
+            return "git не найден"
+        if r.returncode == 0:
+            return ""
+        return mask_credentials((r.stderr or r.stdout or "").strip())[:RENDER_ERROR_CHARS]
+
+    @staticmethod
+    def _hf_wait_running(
+        client: httpx.Client, headers: dict, space_id: str,
+    ) -> tuple[str, str, str]:
+        """Дождаться сборки Space: `(стадия, подробности, хост)` (L45).
+
+        HF отдаёт `runtime.stage`: `RUNNING` — приложение поднялось. На
+        «поломанной» стадии (`BUILD_ERROR`, `RUNTIME_ERROR`, `CONFIG_ERROR`)
+        опрос прекращается сразу, чтобы не ждать впустую.
+        """
+        stage, detail, host = "", "", ""
+        for attempt in range(HF_SPACE_POLL_ATTEMPTS):
+            try:
+                r = client.get(f"{HF_API}/spaces/{space_id}", headers=headers)
+            except httpx.HTTPError as exc:
+                return stage, f"{detail} {exc}".strip(), host
+            if r.status_code >= 400:
+                return stage, f"GET /api/spaces/{space_id} -> HTTP {r.status_code}", host
+            try:
+                data = r.json() or {}
+            except ValueError:
+                return stage, "HF: ответ /api/spaces не JSON", host
+            runtime = data.get("runtime") if isinstance(data.get("runtime"), dict) else {}
+            stage = str(runtime.get("stage") or "")
+            detail = str(runtime.get("message") or runtime.get("errorMessage") or "")
+            host = str(data.get("host") or "").strip().lower()
+            if stage in HF_SPACE_READY_STAGES or stage in HF_SPACE_FAILED_STAGES:
+                break
+            if attempt < HF_SPACE_POLL_ATTEMPTS - 1:
+                time.sleep(HF_SPACE_POLL_SECONDS)
+        return stage, detail, host
+
     # --- бэкенд без карты: serverless на Vercel (L43) ------------------------
 
     def _vercel_headers(self) -> dict:
@@ -700,18 +1085,19 @@ class Deployer:
         project_dir: Path,
         project_id: str,
         backend: BackendSpec,
-        render_result: DeployResult,
+        previous: DeployResult,
         paid: bool = False,
     ) -> DeployResult:
-        """Render отказал (нет карты / приватный репо) -> бэкенд уезжает в serverless (L43).
+        """Площадка отказала (карта / приватный репо) -> бэкенд уезжает в serverless (L43).
 
         Карта не нужна: Vercel Hobby отдаёт FastAPI/Flask функцией `api/index.py`.
         Если не вышло и там — в логе остаются оба пути, а причина берётся от
         Vercel (последний, кто пытался), чтобы владелец видел, куда идти дальше.
         """
         result = self._deploy_vercel_backend(project_dir, project_id, backend, paid=paid)
+        label = PLATFORM_LABELS.get(previous.platform, previous.platform)
         if result.ok:
-            result.log = f"Render отказал ({render_result.reason}) -> {result.log}"
+            result.log = f"{label} отказал ({previous.reason}) -> {result.log}"
             return result
         return DeployResult(
             ok=False,
@@ -719,9 +1105,9 @@ class Deployer:
             paid=paid,
             manifest_path=result.manifest_path,
             backend=backend.as_dict(),
-            reason=result.reason or render_result.reason,
+            reason=result.reason or previous.reason,
             log=(
-                f"Render отказал ({render_result.reason}): {render_result.log[:200]}; "
+                f"{label} отказал ({previous.reason}): {previous.log[:200]}; "
                 f"serverless Vercel: {result.log or result.reason}"
             )[:1200],
         )

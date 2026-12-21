@@ -108,6 +108,10 @@ class FactoryGraph:
             # Per-project публичный репозиторий для Render (L44).
             render_public_repo=getattr(self.settings, "render_public_repo", ""),
             render_public_repo_token=getattr(self.settings, "render_public_repo_token", ""),
+            # Контейнер на Hugging Face Spaces — третий путь без карты (L45).
+            hf_token=getattr(self.settings, "hf_token", ""),
+            hf_namespace=getattr(self.settings, "hf_namespace", ""),
+            hf_private=bool(getattr(self.settings, "hf_private", False)),
         )
         # --- метрики: Plausible (трафик) + Stripe (MRR/retention) при токенах ---
         self.metrics = MetricsAggregator(

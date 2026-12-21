@@ -20,9 +20,14 @@ import pytest
 from factory.config import Settings
 from factory.graph.nodes import GraphDeps, reporting_node
 from factory.services.deployer import (
+    HF_API,
     RENDER_API,
     BackendSpec,
     Deployer,
+    hf_dockerfile,
+    hf_readme,
+    hf_space_host,
+    hf_space_push_url,
     project_slug,
     render_public_repo_url,
     render_refusal,
@@ -992,3 +997,283 @@ def test_serverless_failure_keeps_render_reason_visible(tmp_path, vercel_client,
     assert res.reason == "vercel_build_failed"
     assert "render_billing_required" in res.log
     assert "serverless Vercel" in res.log
+
+
+# --------------------------- контейнер без карты: Hugging Face Spaces (L45)
+
+
+class _HfClient(_VercelClient):
+    """Двойник httpx.Client: HF API, а остальное — через родителя (Vercel/Render)."""
+
+    hf_owner: str = "owner"
+    hf_orgs: list[str] = []
+    hf_whoami_status: int = 200
+    # Зарегистрированные Space: id -> {} (нет записи -> GET отдаёт 404).
+    hf_spaces: dict[str, dict] = {}
+    # Стадия рантайма: одно значение на все опросы ("RUNNING" по умолчанию).
+    hf_stages: list[str] = []
+    hf_host: str = "owner-proj.hf.space"
+    hf_create_status: int = 200
+
+    @classmethod
+    def reset(cls) -> None:
+        # Сброс и родительских (Vercel/Render) состояний: тесты L43 правят их
+        # напрямую, а не через monkeypatch, и «хвост» ломает фолбэк L45.
+        _VercelClient.calls = []
+        _VercelClient.patches = []
+        _VercelClient.states = []
+        _VercelClient.alias = "proj.vercel.app"
+        _VercelClient.post_status = 200
+        _VercelClient.render_reject = None
+        cls.hf_owner = "owner"
+        cls.hf_orgs = []
+        cls.hf_whoami_status = 200
+        cls.hf_spaces = {}
+        cls.hf_stages = []
+        cls.hf_host = "owner-proj.hf.space"
+        cls.hf_create_status = 200
+
+    def get(self, url, params=None, headers=None):
+        if url == f"{HF_API}/whoami-v2":
+            _VercelClient.calls.append(("GET", url, {}))
+            if _HfClient.hf_whoami_status >= 400:
+                return _Resp(_HfClient.hf_whoami_status, {"error": "Invalid credentials"})
+            return _Resp(200, {
+                "name": _HfClient.hf_owner,
+                "orgs": [{"name": name} for name in _HfClient.hf_orgs],
+            })
+        if url.startswith(f"{HF_API}/spaces/"):
+            _VercelClient.calls.append(("GET", url, {}))
+            space_id = url[len(f"{HF_API}/spaces/"):]
+            if space_id not in _HfClient.hf_spaces:
+                return _Resp(404, {"error": "Space not found"})
+            stage = _HfClient.hf_stages[0] if _HfClient.hf_stages else "RUNNING"
+            return _Resp(200, {
+                "id": space_id,
+                "host": _HfClient.hf_host,
+                "runtime": {"stage": stage, "message": ""},
+            })
+        return super().get(url, params=params, headers=headers)
+
+    def post(self, url, headers=None, json=None):
+        if url == f"{HF_API}/repos/create":
+            _VercelClient.calls.append(("POST", url, json or {}))
+            if _HfClient.hf_create_status >= 300:
+                return _Resp(_HfClient.hf_create_status, {"error": "Repository already exists"})
+            owner = (json or {}).get("organization") or _HfClient.hf_owner
+            _HfClient.hf_spaces[f"{owner}/{(json or {}).get('name', '')}"] = {}
+            return _Resp(200, {"url": f"https://huggingface.co/spaces/{owner}/proj"})
+        return super().post(url, headers=headers, json=json)
+
+
+@pytest.fixture()
+def hf_client(monkeypatch):
+    import factory.services.deployer as deployer_module
+
+    _HfClient.reset()
+    monkeypatch.setattr(httpx, "Client", _HfClient)
+    # Сборка docker-образа на HF идёт минутами — в тестах ждать нечего.
+    monkeypatch.setattr(deployer_module, "HF_SPACE_POLL_SECONDS", 0)
+    return _HfClient
+
+
+def _no_push(monkeypatch) -> list[tuple[str, str]]:
+    """Подменить `git push` в Space: вернуть список (push_url, branch)."""
+    pushed: list[tuple[str, str]] = []
+
+    def fake_push(project_dir, push_url, branch):
+        pushed.append((push_url, branch))
+        return ""
+
+    monkeypatch.setattr(Deployer, "_push_hf_space", staticmethod(fake_push))
+    return pushed
+
+
+@pytest.mark.parametrize(
+    ("namespace", "space_name", "expected"),
+    [
+        ("gafuradm", "real-11", "gafuradm-real-11"),
+        ("Gafuradm", "real-11", "gafuradm-real-11"),
+        # HF не терпит `_` и `.` в поддомене — только дефис и нижний регистр.
+        ("my_org", "Real 11", "my-org-real-11"),
+        ("org.sub", "proj", "org-sub-proj"),
+    ],
+)
+def test_hf_space_host_is_owner_and_name(namespace, space_name, expected):
+    assert hf_space_host(namespace, space_name) == expected
+
+
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [
+        ("", "https://huggingface.co/spaces/owner/real-11"),
+        ("hf_secret", "https://hf:hf_secret@huggingface.co/spaces/owner/real-11"),
+    ],
+)
+def test_hf_space_push_url_keeps_token_in_userinfo(token, expected):
+    """L45: токен нужен только push'у и живёт в userinfo, а не в адресе Space."""
+    assert hf_space_push_url("owner/real-11", token) == expected
+
+
+def test_hf_dockerfile_exposes_space_port_and_keeps_start_command():
+    backend = BackendSpec(
+        framework="fastapi", entry="app.main:app",
+        start_command="uvicorn app.main:app --host 0.0.0.0 --port $PORT",
+        entry_path="app/main.py",
+    )
+    text = hf_dockerfile(backend, has_requirements=True)
+    assert "EXPOSE 7860" in text
+    assert "ENV PORT=7860" in text
+    assert "pip install --no-cache-dir -r requirements.txt" in text
+    # `$PORT` раскрывается только в шелле: CMD обязан идти через `sh -c`.
+    assert 'CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port $PORT"]' in text
+
+    no_req = hf_dockerfile(backend, has_requirements=False)
+    assert "pip install --no-cache-dir fastapi uvicorn[standard]" in no_req
+    assert "requirements.txt" not in no_req
+
+
+def test_hf_readme_puts_its_frontmatter_first_and_drops_the_old_one():
+    old = "---\ntitle: old\nsdk: gradio\n---\n\n# real-11\n\nТело README продукта.\n"
+    text = hf_readme("real-11", old)
+    assert text.startswith("---\ntitle: real-11\n")
+    assert "sdk: docker" in text and "app_port: 7860" in text
+    assert "sdk: gradio" not in text
+    assert "# real-11" in text and "Тело README продукта." in text
+    assert text.count("\n---\n") == 1
+
+
+def test_hf_space_deploy_creates_space_and_returns_url(tmp_path, hf_client, monkeypatch):
+    """L45: Space создаётся через API, код уезжает push'ем, URL — hf.space."""
+    pushed = _no_push(monkeypatch)
+    root = tmp_path / "projects"
+    proj = _fastapi_project(root)
+    d = Deployer(workdir_root=root, hf_token="hf_secret", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert res.ok and not res.dry_run
+    assert res.platform == "huggingface"
+    assert res.url == "https://owner-proj.hf.space"
+    created = [c for c in hf_client.calls if c[0] == "POST" and c[1].endswith("/repos/create")]
+    assert len(created) == 1
+    body = created[0][2]
+    assert body["type"] == "space" and body["name"] == "proj" and body["sdk"] == "docker"
+    # Ни в одном запросе к HF токена нет: он живёт только в push-адресе.
+    assert "hf_secret" not in json.dumps([c[2] for c in hf_client.calls], ensure_ascii=False)
+    assert pushed and pushed[0][0].endswith("huggingface.co/spaces/owner/proj")
+    assert pushed[0][1] == "main"
+    assert (proj / "Dockerfile").is_file()
+    assert "sdk: docker" in (proj / "README.md").read_text(encoding="utf-8")
+
+
+def test_hf_space_reuses_existing_space(tmp_path, hf_client, monkeypatch):
+    """Space уже есть -> не создаём второй, только перезаливаем код."""
+    _no_push(monkeypatch)
+    hf_client.hf_spaces["owner/proj"] = {}
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, hf_token="hf_secret", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert res.ok
+    assert not [c for c in hf_client.calls if c[1].endswith("/repos/create")]
+    assert "уже был" in res.log
+
+
+def test_hf_space_keeps_product_dockerfile(tmp_path, hf_client, monkeypatch):
+    """Свой Dockerfile продукта не перезаписывается: он уже описывает сборку."""
+    _no_push(monkeypatch)
+    root = tmp_path / "projects"
+    proj = _fastapi_project(root)
+    (proj / "Dockerfile").write_text("FROM python:3.12\n", encoding="utf-8")
+    d = Deployer(workdir_root=root, hf_token="hf_secret", deploy_dir=tmp_path / "deploy")
+    d.deploy("proj")
+
+    assert (proj / "Dockerfile").read_text(encoding="utf-8") == "FROM python:3.12\n"
+
+
+def test_hf_space_goes_to_organization_when_token_belongs_to_it(tmp_path, hf_client,
+                                                                  monkeypatch):
+    """Токен организации -> Space создаётся в ней (`organization` в теле запроса)."""
+    _no_push(monkeypatch)
+    hf_client.hf_owner = "gafuradm"
+    hf_client.hf_orgs = ["my-org"]
+    hf_client.hf_host = "my-org-proj.hf.space"
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, hf_token="hf_secret", hf_namespace="my-org",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert res.ok
+    assert res.url == "https://my-org-proj.hf.space"
+    body = [c for c in hf_client.calls if c[1].endswith("/repos/create")][0][2]
+    assert body["organization"] == "my-org"
+
+
+def test_hf_token_rejected_is_named_and_token_not_leaked(tmp_path, hf_client, monkeypatch):
+    _no_push(monkeypatch)
+    hf_client.hf_whoami_status = 401
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, hf_token="hf_secret", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.reason == "hf_token_rejected"
+    assert "401" in res.log
+    assert "hf_secret" not in res.log
+
+
+def test_hf_space_push_failure_is_named_and_not_claimed_ok(tmp_path, hf_client, monkeypatch):
+    monkeypatch.setattr(
+        Deployer, "_push_hf_space",
+        staticmethod(lambda project_dir, push_url, branch: "remote: Permission denied"),
+    )
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, hf_token="hf_secret", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.reason == "hf_space_push_failed"
+    assert "huggingface.co/spaces/owner/proj" in res.log
+    assert "hf_secret" not in res.log
+
+
+def test_hf_space_runtime_error_stops_polling(tmp_path, hf_client, monkeypatch):
+    """Поломанная стадия — не ждём 24 опроса: причина сразу в отчёте."""
+    _no_push(monkeypatch)
+    hf_client.hf_spaces["owner/proj"] = {}
+    hf_client.hf_stages = ["RUNTIME_ERROR"]
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, hf_token="hf_secret", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.reason == "hf_space_not_running"
+    assert "RUNTIME_ERROR" in res.log
+    space_gets = [c for c in hf_client.calls if c[1].startswith(f"{HF_API}/spaces/")]
+    assert len(space_gets) == 2  # один GET на «есть ли Space», один — на стадию
+
+
+def test_hf_space_failure_falls_back_to_serverless(tmp_path, hf_client, monkeypatch):
+    """Space не поднялся -> с токеном Vercel бэкенд всё равно онлайн (L43)."""
+    monkeypatch.setattr(
+        Deployer, "_push_hf_space",
+        staticmethod(lambda project_dir, push_url, branch: "remote: Permission denied"),
+    )
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, hf_token="hf_secret", vercel_token="vtok",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert res.ok
+    assert res.platform == "vercel"
+    assert "HF Spaces отказал (hf_space_push_failed)" in res.log

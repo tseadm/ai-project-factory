@@ -1013,6 +1013,10 @@ def deploy_project(req: DeployRequest, request: Request) -> dict:
         render_region=getattr(s, "render_region", "oregon"),
         render_public_repo=getattr(s, "render_public_repo", ""),
         render_public_repo_token=getattr(s, "render_public_repo_token", ""),
+        # Hugging Face Spaces (L45) — третий путь без карты.
+        hf_token=getattr(s, "hf_token", ""),
+        hf_namespace=getattr(s, "hf_namespace", ""),
+        hf_private=bool(getattr(s, "hf_private", False)),
     )
     res = d.deploy(req.project_id)
     return res.as_dict()

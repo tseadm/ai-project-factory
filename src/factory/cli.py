@@ -585,6 +585,10 @@ def deploy(project_id: str = typer.Argument(..., help="ID проекта (пап
         # Per-project публичный репозиторий для Render (L44).
         render_public_repo=getattr(s, "render_public_repo", ""),
         render_public_repo_token=getattr(s, "render_public_repo_token", ""),
+        # Контейнер на Hugging Face Spaces (L45) — тоже без карты.
+        hf_token=getattr(s, "hf_token", ""),
+        hf_namespace=getattr(s, "hf_namespace", ""),
+        hf_private=bool(getattr(s, "hf_private", False)),
     )
     res = d.deploy(project_id)
     console.print(

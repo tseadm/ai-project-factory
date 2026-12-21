@@ -1690,7 +1690,9 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
             "не настроен — в сеть продукт НЕ выложен. "
             f"Манифест: {deploy.get('manifest_path') or 'render.yaml'} "
             f"(start: `{backend_info.get('start_command', '?')}`); "
-            "нужны FACTORY_RENDER_API_KEY и публичный git remote."
+            "нужны FACTORY_RENDER_API_KEY и публичный git remote, либо "
+            "FACTORY_HF_TOKEN (docker-контейнер на Hugging Face Spaces, L45), "
+            "либо FACTORY_VERCEL_TOKEN (serverless) — карта не нужна."
         )
     score = compute_quality_score(
         idea=(state.get("shortlisted") or [None])[0],

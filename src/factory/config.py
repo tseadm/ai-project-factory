@@ -198,6 +198,13 @@ class Settings(BaseSettings):
     render_public_repo: str = ""
     # Токен для push в этот репозиторий. Пусто -> креды берутся из шаблона.
     render_public_repo_token: str = ""
+    # Hugging Face Spaces (L45): третий путь для бэкенда без карты — обычный
+    # docker-контейнер (Render требует карту, serverless Vercel живёт 10 с).
+    # Токен с правом write (hf_…): пусто -> площадка выключена. Владелец Space:
+    # `hf_namespace` (личный аккаунт или организация), пусто -> владелец токена.
+    hf_token: str = ""
+    hf_namespace: str = ""
+    hf_private: bool = False
     # --- Публикация контента (Фаза 4) ---
     # Пусто -> publish() только логирует и пишет аудит-запись (dry-run).
     # Заполнено -> реальный вызов Telegram Bot API после одобрения гейта.
