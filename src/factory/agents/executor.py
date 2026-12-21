@@ -33,6 +33,7 @@ from factory.services.project_check import (
     is_regression,
     log_detail,
     run_project_checks,
+    strip_warning_noise,
 )
 from factory.services.test_spec import (
     harden_test_spec,
@@ -46,6 +47,9 @@ logger = logging.getLogger("factory.agents.executor")
 
 # Предел на проектный CI (синтаксис + линт + pytest) после задачи.
 PROJECT_CI_TIMEOUT = 180.0
+
+# Бюджет текста провала test_spec в ошибке задачи (L40).
+TEST_SPEC_DETAIL_CHARS = 1200
 
 # Сколько символов прошлой (откаченной) попытки возвращать в промпт ретрая.
 # Инцидент real-10: после `git.rollback()` модель видела пустой репозиторий и
@@ -370,7 +374,7 @@ class TaskExecutor(Agent):
             if is_executable_spec(spec):
                 rc, test_out = self._run_test_spec(spec)
                 if rc != 0:
-                    return f"test_spec не проходит: {spec}\n{test_out[-1200:]}", notes
+                    return f"test_spec не проходит: {spec}\n{test_out}", notes
                 notes.append("test_spec: ok")
             else:
                 # Проза вместо команды: исполнять нечего, задачу закрывает CI.
@@ -638,6 +642,23 @@ class TaskExecutor(Agent):
             paths.add(m.group(1))
         return {p for p in paths if not p.startswith("-")}
 
+    @staticmethod
+    def _spec_detail(output: str, limit: int = TEST_SPEC_DETAIL_CHARS) -> str:
+        """Деталь провала test_spec для модели: без шума предупреждений (L40).
+
+        Инцидент real-11 (T8, живой замер L39): `python -m pytest -q
+        tests/test_integrations.py` печатал сотни строк `DeprecationWarning`
+        (`on_event is deprecated`, `datetime.utcnow()`), и в текст ошибки задачи
+        — последние 1200 символов вывода — попадал только этот шум. Настоящие
+        `E   assert ...` / `E   TypeError: ...` оставались выше и до модели не
+        доходили: она «чинила» предупреждение вместо причины.
+
+        Порядок как в проектном CI (L34): сначала снять шум с ПОЛНОГО вывода,
+        потом уже выжимка сигнальных строк (`FAILED ...`, `E ...Error`), а если
+        сигналов нет — хвост очищенного текста (shell-проверки без pytest).
+        """
+        return log_detail(strip_warning_noise(output), limit)
+
     def _run_test_spec(self, spec: str) -> tuple[int, str]:
         """Объективная проверка задачи: test_spec — shell-команда в workdir."""
         import subprocess
@@ -663,8 +684,10 @@ class TaskExecutor(Agent):
                         capture_output=True, text=True, timeout=180,
                     )
                     if r2.returncode == 0:
-                        return 0, "relaxed(design tokens): " + (r2.stdout + r2.stderr)[-1500:]
-            return r.returncode, (r.stdout + r.stderr)[-2000:]
+                        return 0, "relaxed(design tokens): " + self._spec_detail(
+                            r2.stdout + r2.stderr, 1500,
+                        )
+            return r.returncode, self._spec_detail(r.stdout + r.stderr)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return -1, f"test_spec не запустился: {exc}"
 
