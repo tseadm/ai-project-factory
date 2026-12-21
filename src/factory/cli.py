@@ -582,6 +582,9 @@ def deploy(project_id: str = typer.Argument(..., help="ID проекта (пап
         render_api_key=getattr(s, "render_api_key", ""),
         render_owner_id=getattr(s, "render_owner_id", ""),
         render_region=getattr(s, "render_region", "oregon"),
+        # Per-project публичный репозиторий для Render (L44).
+        render_public_repo=getattr(s, "render_public_repo", ""),
+        render_public_repo_token=getattr(s, "render_public_repo_token", ""),
     )
     res = d.deploy(project_id)
     console.print(

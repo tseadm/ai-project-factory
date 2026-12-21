@@ -105,6 +105,9 @@ class FactoryGraph:
             render_api_key=getattr(self.settings, "render_api_key", ""),
             render_owner_id=getattr(self.settings, "render_owner_id", ""),
             render_region=getattr(self.settings, "render_region", "oregon"),
+            # Per-project публичный репозиторий для Render (L44).
+            render_public_repo=getattr(self.settings, "render_public_repo", ""),
+            render_public_repo_token=getattr(self.settings, "render_public_repo_token", ""),
         )
         # --- метрики: Plausible (трафик) + Stripe (MRR/retention) при токенах ---
         self.metrics = MetricsAggregator(

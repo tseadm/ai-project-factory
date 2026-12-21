@@ -189,6 +189,15 @@ class Settings(BaseSettings):
     render_api_key: str = ""
     render_owner_id: str = ""
     render_region: str = "oregon"
+    # Per-project публичный репозиторий для Render (L44): Render REST не принимает
+    # `gitCredentialId` (GET /v1/git-credentials -> 404), а GitHub App для
+    # приватного репозитория подключается руками в дашборде. Шаблон URL, например
+    # `https://github.com/owner/{project}` — `{project}` заменяется слагом проекта
+    # (real-11); без плейсхолдера шаблон считается родительским. Пусто -> Render
+    # получает remote самого продукта (прежнее поведение).
+    render_public_repo: str = ""
+    # Токен для push в этот репозиторий. Пусто -> креды берутся из шаблона.
+    render_public_repo_token: str = ""
     # --- Публикация контента (Фаза 4) ---
     # Пусто -> publish() только логирует и пишет аудит-запись (dry-run).
     # Заполнено -> реальный вызов Telegram Bot API после одобрения гейта.

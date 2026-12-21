@@ -1007,6 +1007,12 @@ def deploy_project(req: DeployRequest, request: Request) -> dict:
         netlify_token=s.netlify_token,
         vercel_token=s.vercel_token,
         platform=getattr(s, "deploy_platform", "auto"),
+        # Бэкенд продукта (L32/L44): те же настройки, что у CLI.
+        render_api_key=getattr(s, "render_api_key", ""),
+        render_owner_id=getattr(s, "render_owner_id", ""),
+        render_region=getattr(s, "render_region", "oregon"),
+        render_public_repo=getattr(s, "render_public_repo", ""),
+        render_public_repo_token=getattr(s, "render_public_repo_token", ""),
     )
     res = d.deploy(req.project_id)
     return res.as_dict()

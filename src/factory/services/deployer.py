@@ -9,7 +9,10 @@ Netlify / Vercel позволяют деплоить статику без би�
   * продукт с бэкендом (FastAPI/Flask) статикой не поднимается — он уходит
     на Render: render.yaml + Procfile, а с токеном — web service через REST (L32);
   * если Render отказал (нужна карта, приватный репо, сеть) — бэкенд уезжает
-    в serverless на Vercel: одна функция `api/index.py`, карта не нужна (L43).
+    в serverless на Vercel: одна функция `api/index.py`, карта не нужна (L43);
+  * приватный репозиторий Render не читает без GitHub App, а `gitCredentialId`
+    через API не принимает — проект можно положить в отдельный публичный
+    репозиторий по шаблону `FACTORY_RENDER_PUBLIC_REPO` (L44).
 
 Деплой НЕ требует гейта владельца — это free-tier. Перевод на платный хостинг
 регулируется отдельным гейтом MONEY_APPROVAL (трафик-порог).
@@ -29,6 +32,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+
+from factory.services.git_service import mask_credentials
 
 logger = logging.getLogger("factory.deploy")
 
@@ -83,12 +88,60 @@ RENDER_REFUSAL_HINTS = {
     ),
     "repo_unfetchable": (
         "Render не читает репозиторий: приватный репо подключается к Render через "
-        "GitHub App (Configure account в дашборде), либо репо должен быть публичным"
+        "GitHub App (Configure account в дашборде), либо репо должен быть публичным; "
+        "FACTORY_RENDER_PUBLIC_REPO кладёт проект в отдельный публичный репозиторий (L44)"
     ),
 }
 # Текст ответа Render в логе: 200 символов обрезали самую суть («Accepted
 # formats…», ссылка на биллинг), поэтому храним 400 (L42).
 RENDER_ERROR_CHARS = 400
+
+# --- per-project публичный репозиторий для Render (L44) ----------------------
+# Render REST не принимает `gitCredentialId` (`GET /v1/git-credentials` -> 404),
+# а GitHub App для приватного репозитория подключается руками в дашборде.
+# Поэтому проект можно положить в отдельный ПУБЛИЧНЫЙ репозиторий (по одному на
+# проект): токен нужен только на `git push`, а в теле `POST /v1/services` уходит
+# тот же адрес без кредов — Render читает его анонимно.
+RENDER_PUBLIC_REPO_PLACEHOLDER = "{project}"
+# Дольше двух минут push в публичный репозиторий не идёт даже с большой историей.
+RENDER_PUBLIC_REPO_PUSH_TIMEOUT = 180
+
+
+def project_slug(project_id: str) -> str:
+    """Слаг проекта для имени сервиса и репозитория (Render ждёт `[a-z0-9-]`)."""
+    return re.sub(r"[^a-z0-9-]+", "-", project_id.lower()).strip("-") or "project"
+
+
+def render_public_repo_url(template: str, project_id: str) -> str:
+    """URL публичного репозитория проекта по шаблону `FACTORY_RENDER_PUBLIC_REPO` (L44).
+
+    `https://github.com/owner/{project}` -> `https://github.com/owner/real-11`.
+    Шаблон без плейсхолдера считается родительским (`https://github.com/owner` ->
+    `.../owner/real-11`). Пустой шаблон -> пустая строка: per-project репозиторий
+    выключен и Render получает remote самого продукта.
+    """
+    tpl = (template or "").strip().rstrip("/")
+    if not tpl:
+        return ""
+    slug = project_slug(project_id)
+    if RENDER_PUBLIC_REPO_PLACEHOLDER in tpl:
+        return tpl.replace(RENDER_PUBLIC_REPO_PLACEHOLDER, slug).rstrip("/")
+    return f"{tpl}/{slug}"
+
+
+def repo_push_url(url: str, token: str = "") -> str:
+    """URL для `git push` с токеном; Render получает тот же адрес без кредов (L44).
+
+    Токен берётся из `FACTORY_RENDER_PUBLIC_REPO_TOKEN` либо уже вшит в шаблон
+    (`https://x-access-token:<токен>@github.com/owner/{project}`) — тогда адрес
+    остаётся как есть. SSH-адрес не трогаем: токен в него не вставить.
+    """
+    if not url or not token or _REPO_CREDENTIALS_RE.search(url):
+        return url
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        return url
+    return f"{scheme}://x-access-token:{token}@{rest}"
 
 # --- бэкенд без карты: serverless на Vercel (L43) ---------------------------
 # Render требует карту (402) и не читает приватный репозиторий (400), а Vercel
@@ -263,6 +316,8 @@ class Deployer:
         render_api_key: str = "",
         render_owner_id: str = "",
         render_region: str = "oregon",
+        render_public_repo: str = "",
+        render_public_repo_token: str = "",
     ):
         self.workdir_root = Path(workdir_root)
         self.netlify_token = netlify_token
@@ -271,6 +326,10 @@ class Deployer:
         self.render_api_key = render_api_key
         self.render_owner_id = render_owner_id
         self.render_region = render_region
+        # Per-project публичный репозиторий (L44): Render не принимает
+        # `gitCredentialId` через API, поэтому код проекта кладём туда сами.
+        self.render_public_repo = render_public_repo
+        self.render_public_repo_token = render_public_repo_token
         # auto -> по содержимому; vercel/netlify -> принудительно.
         # Ручной выбор нужен, когда есть только токен Vercel, а проект
         # статический (index.html иначе уводит в Netlify и dry-run).
@@ -498,8 +557,17 @@ class Deployer:
 
         Render собирает сервис из git-репозитория, поэтому без публичного
         remote деплой невозможен — об этом честно пишем в лог, а не выдумываем URL.
+        С `FACTORY_RENDER_PUBLIC_REPO` проект сначала уезжает в отдельный
+        публичный репозиторий (L44): приватный Render без GitHub App не читает.
         """
-        repo = self._public_repo_url(self._git_remote(project_dir))
+        branch = self._git_branch(project_dir)
+        repo, repo_error = self._render_repo(project_dir, project_id, branch)
+        if repo_error:
+            return DeployResult(
+                ok=False, platform="render", paid=paid, manifest_path=str(manifest),
+                backend=backend.as_dict(), reason="public_repo_push_failed",
+                log=f"публичный репозиторий для Render: {repo_error}",
+            )
         if not repo:
             return DeployResult(
                 ok=False, platform="render", paid=paid, manifest_path=str(manifest),
@@ -520,7 +588,6 @@ class Deployer:
                         log=("Render: владелец не определён "
                              "(нужен FACTORY_RENDER_OWNER_ID или рабочий токен)"),
                     )
-                branch = self._git_branch(project_dir)
                 attempt = self._render_find_or_create(
                     client, headers, owner_id, project_id, repo, branch, backend,
                 )
@@ -554,6 +621,51 @@ class Deployer:
                 backend=backend.as_dict(), reason="deploy_error",
                 log=f"deploy error: {exc}",
             )
+
+    def _render_repo(self, project_dir: Path, project_id: str, branch: str) -> tuple[str, str]:
+        """Откуда Render возьмёт код: remote продукта или per-project публичный репо (L44).
+
+        Без `FACTORY_RENDER_PUBLIC_REPO` — remote самого продукта (прежнее
+        поведение). С шаблоном — ветка проекта сначала пушится в отдельный
+        публичный репозиторий, а Render получает его адрес без кредов: приватный
+        репозиторий Render через API не читает (`gitCredentialId` не поддержан).
+
+        Возвращает `(repo, error)`: непустой `error` -> push не прошёл; оба
+        пустых -> у продукта нет remote.
+        """
+        if not self.render_public_repo:
+            return self._public_repo_url(self._git_remote(project_dir)), ""
+        raw = render_public_repo_url(self.render_public_repo, project_id)
+        public = self._public_repo_url(raw)
+        error = self._push_public_repo(
+            project_dir, repo_push_url(raw, self.render_public_repo_token), branch,
+        )
+        if error:
+            return "", f"git push в {public} не прошёл: {error}"
+        return public, ""
+
+    @staticmethod
+    def _push_public_repo(project_dir: Path, push_url: str, branch: str) -> str:
+        """Запушить ветку проекта в публичный репозиторий Render (L44).
+
+        Пусто -> push прошёл. `--force` нужен потому, что этот репозиторий —
+        только зеркало для деплоя: переписанная история продукта не должна
+        упираться в non-fast-forward. Текст ошибки санитайзится: токен из
+        `push_url` в лог и в отчёт не попадает.
+        """
+        try:
+            r = subprocess.run(
+                ["git", "push", "--force", push_url, f"{branch}:refs/heads/{branch}"],
+                capture_output=True, text=True, cwd=str(project_dir),
+                timeout=RENDER_PUBLIC_REPO_PUSH_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return f"push не уложился в {RENDER_PUBLIC_REPO_PUSH_TIMEOUT} с"
+        except FileNotFoundError:
+            return "git не найден"
+        if r.returncode == 0:
+            return ""
+        return mask_credentials((r.stderr or r.stdout or "").strip())[:RENDER_ERROR_CHARS]
 
     # --- бэкенд без карты: serverless на Vercel (L43) ------------------------
 
@@ -917,7 +1029,7 @@ class Deployer:
         project_id стабилен, поэтому один проект всегда находит свой сервис,
         а не плодит новый.
         """
-        base = re.sub(r"[^a-z0-9-]+", "-", project_id.lower()).strip("-") or "project"
+        base = project_slug(project_id)
         digest = hashlib.sha1(project_id.encode("utf-8")).hexdigest()
         return list(dict.fromkeys([base, f"{base}-{digest[:6]}", f"{base}-{digest[:10]}"]))
 

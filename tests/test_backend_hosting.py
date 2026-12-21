@@ -23,7 +23,10 @@ from factory.services.deployer import (
     RENDER_API,
     BackendSpec,
     Deployer,
+    project_slug,
+    render_public_repo_url,
     render_refusal,
+    repo_push_url,
     serverless_adapter,
 )
 from factory.services.permissions import GateRegistry
@@ -281,6 +284,138 @@ def test_render_deploy_creates_free_service_and_returns_url(tmp_path, render_cli
 def test_public_repo_url_strips_credentials(raw, expected):
     """L41: логин/токен вырезается из URL, форма адреса не меняется."""
     assert Deployer._public_repo_url(raw) == expected
+
+
+# ------------------------------ per-project публичный репозиторий (L44)
+
+
+@pytest.mark.parametrize(
+    ("template", "project_id", "expected"),
+    [
+        ("https://github.com/owner/{project}", "real-11", "https://github.com/owner/real-11"),
+        ("https://github.com/owner/{project}/", "real-11", "https://github.com/owner/real-11"),
+        # Шаблон без плейсхолдера — родительский каталог репозиториев.
+        ("https://github.com/owner", "real-11", "https://github.com/owner/real-11"),
+        ("https://github.com/owner/", "Real 11", "https://github.com/owner/real-11"),
+        ("", "real-11", ""),
+    ],
+)
+def test_public_repo_template_is_per_project(template, project_id, expected):
+    """L44: `FACTORY_RENDER_PUBLIC_REPO` разворачивается в отдельный репо проекта."""
+    assert render_public_repo_url(template, project_id) == expected
+
+
+def test_project_slug_matches_render_service_name():
+    """Слаг тот же, что у имени сервиса Render: `[a-z0-9-]`, пустое -> `project`."""
+    assert project_slug("Real 11!") == "real-11"
+    assert project_slug("???") == "project"
+
+
+@pytest.mark.parametrize(
+    ("url", "token", "expected"),
+    [
+        (
+            "https://github.com/owner/real-11",
+            "ghp_secret",
+            "https://x-access-token:ghp_secret@github.com/owner/real-11",
+        ),
+        # Креды уже в шаблоне — второй раз не добавляем.
+        (
+            "https://x-access-token:ghp_secret@github.com/owner/real-11",
+            "ghp_secret",
+            "https://x-access-token:ghp_secret@github.com/owner/real-11",
+        ),
+        # SSH-адрес не трогаем: токен в него не вставить.
+        ("git@github.com:owner/real-11.git", "ghp_secret", "git@github.com:owner/real-11.git"),
+        ("https://github.com/owner/real-11", "", "https://github.com/owner/real-11"),
+    ],
+)
+def test_repo_push_url_adds_token_only_to_https(url, token, expected):
+    """L44: токен нужен только на `git push`, Render получает тот же адрес без кредов."""
+    assert repo_push_url(url, token) == expected
+
+
+def test_render_deploy_pushes_branch_to_public_repo(tmp_path, render_client, monkeypatch):
+    """L44: с `FACTORY_RENDER_PUBLIC_REPO` ветка продукта едет в публичный репозиторий."""
+    pushed: list[tuple[str, str]] = []
+
+    def fake_push(project_dir, push_url, branch):
+        pushed.append((push_url, branch))
+        return ""
+
+    monkeypatch.setattr(Deployer, "_push_public_repo", staticmethod(fake_push))
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok",
+        render_public_repo="https://github.com/owner/{project}",
+        render_public_repo_token="ghp_secret",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert res.ok and res.platform == "render"
+    # Push идёт с токеном в ветку продукта, а Render получает адрес без кредов.
+    assert pushed == [("https://x-access-token:ghp_secret@github.com/owner/proj", "main")]
+    created = [c for c in render_client.calls if c[0] == "POST" and c[1].endswith("/services")]
+    assert created[0][2]["repo"] == "https://github.com/owner/proj"
+    assert "ghp_secret" not in json.dumps([c[2] for c in render_client.calls])
+
+
+def test_public_repo_push_failure_is_named_and_not_sent_to_render(
+    tmp_path, render_client, monkeypatch
+):
+    """L44: push не прошёл -> честная причина и ни одного запроса к Render."""
+
+    def fake_run(args, **kwargs):
+        assert args[:2] == ["git", "push"]
+        assert "--force" in args
+        assert args[3] == "https://x-access-token:ghp_secret@github.com/owner/proj"
+        return subprocess.CompletedProcess(
+            args, 128, "",
+            "fatal: unable to access "
+            "'https://x-access-token:ghp_secret@github.com/owner/proj': "
+            "The requested URL returned error: 403",
+        )
+
+    monkeypatch.setattr("factory.services.deployer.subprocess.run", fake_run)
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok",
+        render_public_repo="https://github.com/owner/{project}",
+        render_public_repo_token="ghp_secret",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.platform == "render"
+    assert res.reason == "public_repo_push_failed"
+    assert "https://github.com/owner/proj" in res.log
+    assert "ghp_secret" not in res.log  # токен из текста git вырезан
+    assert not [c for c in render_client.calls if c[0] == "POST"]
+
+
+def test_public_repo_push_failure_falls_back_to_serverless(tmp_path, vercel_client, monkeypatch):
+    """L44: публичный репозиторий не принял push -> бэкенд уезжает в serverless (L43)."""
+
+    def fake_push(project_dir, push_url, branch):
+        return "fatal: repository not found"
+
+    monkeypatch.setattr(Deployer, "_push_public_repo", staticmethod(fake_push))
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok", vercel_token="vtok",
+        render_public_repo="https://github.com/owner/{project}",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert res.ok
+    assert res.platform == "vercel"
+    assert "public_repo_push_failed" in res.log
 
 
 def test_render_service_is_created_without_token_in_repo(tmp_path, render_client, monkeypatch):
