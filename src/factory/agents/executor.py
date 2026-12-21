@@ -26,6 +26,7 @@ from factory.services.code_validation import (
     validate_many,
 )
 from factory.services.git_service import GitError, GitService
+from factory.services.import_audit import import_gaps_block
 from factory.services.project_check import (
     ProjectCheckResult,
     autofix_ruff,
@@ -520,6 +521,12 @@ class TaskExecutor(Agent):
         except Exception as exc:  # noqa: BLE001 — снапшот вторичен, не должен ронять задачу
             logger.warning("Не удалось построить снапшот репозитория: %s", exc)
             snapshot = "<снапшот недоступен>"
+        required_block = self._required_files_block(task)
+        gaps_block = ""
+        try:
+            gaps_block = import_gaps_block(self.git.workdir)
+        except Exception as exc:  # noqa: BLE001 — подсказка вторична, не роняем задачу
+            logger.warning("Аудит импортов не выполнен: %s", exc)
         design_block = ""
         if self.design is not None:
             tokens = ", ".join(f"{t.name}={t.value}" for t in self.design.tokens[:12])
@@ -557,6 +564,8 @@ class TaskExecutor(Agent):
             f"Тест-спека: {task.test_spec}\n"
             f"Состояние проекта: {self._state_summary()}\n"
             f"{design_block}"
+            f"{required_block}"
+            f"{gaps_block}"
             f"=== ТЕКУЩЕЕ СОДЕРЖИМОЕ РЕПОЗИТОРИЯ ===\n{snapshot}\n"
             "ПРАВИЛА КОДА:\n"
             " - пиши ПРОДУКТ идеи (его экраны/API/модули), а не каркас управления "
@@ -572,6 +581,29 @@ class TaskExecutor(Agent):
             "данные готовь в `tmp_path`, а `drop_all` на общем файле БД не "
             "делай — иначе соседние тест-файлы упадут после тебя.\n"
             f"{instruction}"
+        )
+
+    def _required_files_block(self, task: Task) -> str:
+        """Файлы, которых test_spec требует, а в репозитории их ещё нет (L39).
+
+        Живой прогон real-11 (T8): test_spec проверял `tests/test_integrations.py`,
+        которого не было, и модель узнавала об этом только из текста провала на
+        последней попытке. Список в первом же промпте снимает этот круг.
+        """
+        required = self._required_paths(task.test_spec)
+        if not required:
+            return ""
+        missing = sorted(
+            p for p in required if not (self.git.workdir / p).exists()
+        )
+        if not missing:
+            return ""
+        body = "\n".join(f"  * {p}" for p in missing)
+        return (
+            "=== ОБЯЗАТЕЛЬНЫЕ ФАЙЛЫ ИЗ test_spec (их ещё нет в репозитории) ===\n"
+            "test_spec проверяет эти файлы — верни каждый полным содержимым в files[] "
+            "вместе с остальными, иначе задача провалится:\n"
+            f"{body}\n"
         )
 
     @staticmethod
