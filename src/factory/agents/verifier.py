@@ -47,6 +47,27 @@ from factory.services.test_spec import (
 logger = logging.getLogger("factory.agents.verifier")
 
 
+def _owned_by_unfinished(
+    task_graph: TaskGraph,
+    runs: dict,
+    path: str,
+) -> bool:
+    """Файл обещан (test_spec или критерий приёмки) ещё НЕ сделанной задачей.
+
+    Такие файлы отсутствуют закономерно: про задачу уже есть находка «Задача
+    Tn не завершена», и вторая находка про тот же файл только дублирует её,
+    порождая лишние задачи-фиксы (живой real-11, L34).
+    """
+    for task in task_graph.tasks:
+        status = str(getattr(runs.get(task.task_id), "status", "") or "")
+        if not status or status == "done":
+            continue
+        promised = "\n".join([task.test_spec, *task.acceptance_criteria])
+        if path in promised:
+            return True
+    return False
+
+
 class SpecAudit(BaseModel):
     """Строгий контракт LLM-аудита соответствия идее."""
 
@@ -94,7 +115,7 @@ class IndependentVerifier(Agent):
         self._check_design(report, design, design_contract)
         self._check_artifacts(report)
         self._check_spec(report, idea, task_graph)
-        self._check_contracts(report, task_graph)
+        self._check_contracts(report, task_graph, project_state)
 
         report.compute_verdict()
         self.log(
@@ -393,8 +414,11 @@ class IndependentVerifier(Agent):
             return -1, f"runner недоступен: {exc}"
         out = r.stdout + r.stderr
         if r.returncode != 0 and "No module named pytest" in out:
-            return 5, out[-4000:]  # трактуем как «тестов нет»
-        return r.returncode, out[-4000:]
+            return 5, strip_warning_noise(out)[-4000:]  # трактуем как «тестов нет»
+        # Шум предупреждений режем ДО обрезки: иначе заголовок секции
+        # `warnings summary` срезается и фильтр перестаёт её опознавать
+        # (живой прогон real-11, L34).
+        return r.returncode, strip_warning_noise(out)[-4000:]
 
     def _missing_acceptance(self, criteria: list[str]) -> list[str]:
         """Эвристическая проверка критериев: файл существует / строка в файле."""
@@ -601,16 +625,27 @@ class IndependentVerifier(Agent):
         self,
         report: VerificationReport,
         task_graph: TaskGraph | None,
+        project_state: ProjectState | None = None,
     ) -> None:
         """Файлы из TaskGraph.contracts обязаны существовать в проекте (fail-closed).
 
         Контракт — обещание плана: «app/db.py: get_session()». Если к приёмке
         файла нет, задачи не договорились и продукт собран не по плану.
+
+        Исключение (L34): файл, который объявлен в spec незавершённой задачи
+        (`pending`/`failed`), не считается ОТДЕЛЬНОЙ находкой — про эту задачу
+        уже есть находка «Задача Tn не завершена». Иначе одно и то же
+        состояние отчитывается дважды и порождает лишние задачи-фиксы
+        (живой real-11: 5 контрактных находок = 5 test_spec незавершённых задач).
         """
         if task_graph is None:
             return
         report.checks_run.append("spec:contracts")
+        runs = project_state.tasks if project_state else {}
         for path in missing_contract_files(task_graph, self.workdir)[:5]:
+            if _owned_by_unfinished(task_graph, runs, path):
+                report.checks_run.append(f"spec:contracts:{path}:skipped-not-done")
+                continue
             report.findings.append(Finding(
                 area="spec",
                 severity="error",

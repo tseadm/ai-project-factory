@@ -99,16 +99,32 @@ def strip_warning_noise(text: str) -> str:
 
     Вырезается секция `warnings summary` целиком (до следующего разделителя
     `=== ... ===` или строки `-- Docs:`) плюс отдельные строки с
-    deprecation/future/resource-предупреждениями и ссылкой на документацию
-    pytest. Строки `FAILED ...` и текст падений не трогаются: именно они —
-    настоящий контракт ошибки для LLM-ремонта.
+    deprecation/future/resource-предупреждениями вместе с их продолжением
+    (исходник с отступом) и ссылкой на документацию pytest. Строки
+    `FAILED ...` и текст падений не трогаются: именно они — настоящий
+    контракт ошибки для LLM-ремонта.
+
+    Фильтр рассчитан на ПОЛНЫЙ вывод: если сначала обрезать лог до 4000
+    символов, заголовок секции предупреждений срезается и шум остаётся
+    (наблюдалось в живом прогоне real-11, L34).
     """
     if not text:
         return text
     kept: list[str] = []
     in_warnings = False
+    skip_continuation = False
     for line in text.splitlines():
         stripped = line.strip()
+        if skip_continuation:
+            # Продолжение строки-предупреждения — исходник с отступом
+            # (`    now = datetime.utcnow()`). Само предупреждение уже
+            # выброшено, его контекст тоже шум.
+            if not stripped:
+                skip_continuation = False
+            elif line[:1] in (" ", "\t"):
+                continue
+            else:
+                skip_continuation = False
         if _WARN_SECTION_RE.match(stripped):
             in_warnings = True
             continue
@@ -119,6 +135,7 @@ def strip_warning_noise(text: str) -> str:
         if stripped.startswith("-- Docs: https://docs.pytest.org"):
             continue
         if _NOISE_WARNING_RE.search(stripped):
+            skip_continuation = True
             continue
         kept.append(line)
     return "\n".join(kept).strip()

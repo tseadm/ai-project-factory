@@ -184,3 +184,110 @@ def test_task_without_state_is_still_checked(tmp_path):
     v._check_functional(report, _graph(), None)
 
     assert [f for f in report.findings if "test_spec" in f.title]
+
+
+# ------------------- L34: фильтр до обрезки лога и контракты без дублей
+
+def test_warning_continuation_lines_are_dropped():
+    """Исходник предупреждения с отступом — тоже шум, а не причина провала."""
+    text = (
+        "app/routers/appointments.py:90: DeprecationWarning: utcnow is deprecated\n"
+        "    now = datetime.utcnow()\n"
+        "FAILED tests/test_x.py::test_y - AssertionError\n"
+    )
+
+    clean = strip_warning_noise(text)
+
+    assert "now = datetime.utcnow()" not in clean
+    assert "FAILED tests/test_x.py::test_y" in clean
+
+
+def test_verifier_run_tests_strips_before_truncation(tmp_path):
+    """Лог длиннее 4000 символов: заголовок секции предупреждений обязан уцелеть.
+
+    Живой прогон real-11 (L34): `_run_tests` резал вывод до 4000 символов ДО
+    фильтра, заголовок `warnings summary` срезался, и шум снова попадал в
+    находку «CI-тесты падают».
+    """
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_big.py").write_text(
+        "import warnings\n"
+        "def test_noise():\n"
+        "    for i in range(80):\n"
+        "        warnings.warn(f'utcnow deprecated {i}', DeprecationWarning)\n"
+        "def test_fails():\n"
+        "    assert False\n",
+        encoding="utf-8",
+    )
+
+    v = _verifier(tmp_path)
+    rc, log = v._run_tests()
+
+    assert rc != 0
+    assert "FAILED tests/test_big.py::test_fails" in log
+    assert "DeprecationWarning" not in log
+
+
+def _contract_graph(spec: str, contracts: list[str] | None = None) -> TaskGraph:
+    return TaskGraph(
+        project_id="p1",
+        architecture_summary="x",
+        tech_stack=["python"],
+        contracts=contracts or ["tests/test_main.py: сьют точки входа"],
+        tasks=[
+            Task(
+                task_id="T1",
+                title="Точка входа",
+                description="d",
+                acceptance_criteria=["файл ok.txt существует"],
+                test_spec=spec,
+                estimated_minutes=30,
+            )
+        ],
+    )
+
+
+def test_contract_of_unfinished_task_is_not_a_second_finding(tmp_path):
+    """Файл обещан незавершённой задачей — про неё уже есть находка."""
+    report = VerificationReport(project_id="p1")
+    v = _verifier(tmp_path)
+
+    v._check_contracts(
+        report, _contract_graph("python -m pytest -q tests/test_main.py"), _state("pending"),
+    )
+
+    assert not [f for f in report.findings if f.title == "Контракт плана не реализован"]
+    assert "spec:contracts:tests/test_main.py:skipped-not-done" in report.checks_run
+
+
+def test_contract_of_done_task_is_reported(tmp_path):
+    """Задача done, а объявленного файла нет — настоящая дыра плана."""
+    report = VerificationReport(project_id="p1")
+    v = _verifier(tmp_path)
+
+    v._check_contracts(
+        report, _contract_graph("python -m pytest -q tests/test_main.py"), _state("done"),
+    )
+
+    contract = [f for f in report.findings if f.title == "Контракт плана не реализован"]
+    assert len(contract) == 1
+    assert contract[0].file == "tests/test_main.py"
+
+
+def test_orphan_contract_file_is_reported(tmp_path):
+    """Файл из contracts, которого не требует ни одна задача, — честная находка."""
+    report = VerificationReport(project_id="p1")
+    v = _verifier(tmp_path)
+    graph = _contract_graph(
+        "python -m pytest -q tests/test_main.py",
+        contracts=[
+            "tests/test_main.py: сьют точки входа",
+            "tests/test_payments_callback.py: вебхук платежей",
+        ],
+    )
+
+    v._check_contracts(report, graph, _state("pending"))
+
+    contract = [f for f in report.findings if f.title == "Контракт плана не реализован"]
+    assert [f.file for f in contract] == ["tests/test_payments_callback.py"]
