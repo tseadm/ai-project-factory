@@ -237,6 +237,16 @@ files=43, skipped=1» (пропущен бинарный `salon.db`), URL `https
 {"total":0,…}`, `/api/payments/health → HTTP 200 {"status":"ok"}` — бэкенд с базой работает
 без карты. До правки тот же продукт получал `backend_not_hosted` и пустой URL.
 
+Живой замер L44 на настоящем GitHub и Render API (`FACTORY_RENDER_PUBLIC_REPO=
+https://github.com/gafuradm/{project}`, токен владельца из `FACTORY_GIT_REMOTE_URL`):
+`factory deploy real-11` отвечает `ok=False platform=render reason=public_repo_push_failed`
+за 2.1 с, лог — «git push в https://github.com/gafuradm/real-11 не прошёл: remote: Repository
+not found» (публичного репозитория проекта ещё нет), токена в логе нет,
+`GET /v1/services` до и после — пустой список: до Render не ушло ни одного `POST /v1/services`.
+Публичный репозиторий Render читает (`scripts/_render_public_probe.py` → `HTTP 402
+Payment information is required`), то есть после создания публичного репо остаётся только
+карта в аккаунте Render — до неё сервис не создаётся даже для публичного кода.
+
 ### Последняя миля публикации: `factory publish`
 
 Раньше одобрение гейта `public_comm` было только половиной действия: черновик
