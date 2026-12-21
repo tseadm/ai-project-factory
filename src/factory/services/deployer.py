@@ -65,6 +65,40 @@ BACKEND_START = {
 # `FACTORY_GIT_REMOTE_URL` задаётся именно так, чтобы push работал без спроса
 # пароля, а Render получает `repo` в теле запроса: токен туда уходить не должен (L41).
 _REPO_CREDENTIALS_RE = re.compile(r"(https?://)[^/@\s]+@")
+# Отказы Render, которые не лечатся перебором имён сервиса (L42): нет карты в
+# аккаунте (402, «payment information is required» — даже для free-плана) и
+# недоступный репозиторий (400, «invalid or unfetchable» — приватный репо без
+# GitHub App). Раньше это выглядело как generic `service_failed`.
+RENDER_REFUSAL_RE = {
+    "render_billing_required": re.compile(r"payment information is required", re.I),
+    "repo_unfetchable": re.compile(r"repository url is invalid or unfetchable", re.I),
+}
+RENDER_REFUSAL_HINTS = {
+    "render_billing_required": (
+        "Render требует карту в аккаунте (HTTP 402) — даже для free-плана: "
+        "https://dashboard.render.com/billing"
+    ),
+    "repo_unfetchable": (
+        "Render не читает репозиторий: приватный репо подключается к Render через "
+        "GitHub App (Configure account в дашборде), либо репо должен быть публичным"
+    ),
+}
+# Текст ответа Render в логе: 200 символов обрезали самую суть («Accepted
+# formats…», ссылка на биллинг), поэтому храним 400 (L42).
+RENDER_ERROR_CHARS = 400
+
+
+def render_refusal(text: str) -> str:
+    """Класс отказа Render по тексту ответа (L42).
+
+    Возвращает машинную причину (`render_billing_required`, `repo_unfetchable`)
+    или пустую строку. Пустая строка значит «ошибка из перебираемых»: имя занято
+    (400/409/422) — можно пробовать следующее имя сервиса.
+    """
+    for reason, pattern in RENDER_REFUSAL_RE.items():
+        if pattern.search(text or ""):
+            return reason
+    return ""
 
 
 @dataclass
@@ -113,6 +147,19 @@ class DeployResult:
             "reason": self.reason,
             "created_at": self.created_at,
         }
+
+
+@dataclass
+class RenderAttempt:
+    """Итог поиска/создания web service у Render (L42).
+
+    `service_id` пустой -> смотрим `reason`: `render_billing_required`,
+    `repo_unfetchable` (перебор имён не поможет) или `service_failed`.
+    """
+
+    service_id: str = ""
+    reason: str = ""
+    detail: str = ""
 
 
 class Deployer:
@@ -370,15 +417,20 @@ class Deployer:
                              "(нужен FACTORY_RENDER_OWNER_ID или рабочий токен)"),
                     )
                 branch = self._git_branch(project_dir)
-                service_id = self._render_find_or_create(
+                attempt = self._render_find_or_create(
                     client, headers, owner_id, project_id, repo, branch, backend,
                 )
+                service_id = attempt.service_id
                 if not service_id:
+                    reason = attempt.reason or "service_failed"
+                    hint = RENDER_REFUSAL_HINTS.get(reason, "")
+                    detail = f"ответ Render: {attempt.detail}" if attempt.detail else ""
                     return DeployResult(
                         ok=False, platform="render", paid=paid,
                         manifest_path=str(manifest), backend=backend.as_dict(),
-                        reason="service_failed",
-                        log="Render: не удалось найти/создать сервис (api.render.com или токен)",
+                        reason=reason,
+                        log="; ".join(x for x in (hint, detail) if x)
+                        or "Render: не удалось найти/создать сервис (api.render.com или токен)",
                     )
                 # Сервис уже есть -> перезапускаем деплой свежего коммита.
                 client.post(
@@ -421,8 +473,8 @@ class Deployer:
     def _render_find_or_create(  # noqa: PLR0913 — параметры из контракта Render API
         self, client: httpx.Client, headers: dict, owner_id: str, project_id: str,
         repo: str, branch: str, backend: BackendSpec,
-    ) -> str:
-        """Найти сервис по имени или создать его. Пустая строка — не вышло."""
+    ) -> RenderAttempt:
+        """Найти сервис по имени или создать его (L42: с причиной отказа)."""
         for name in self._name_candidates(project_id):
             try:
                 found = client.get(
@@ -432,7 +484,7 @@ class Deployer:
                 )
             except httpx.HTTPError as exc:
                 logger.warning("Render: поиск сервиса %s: %s", name, exc)
-                return ""
+                return RenderAttempt(reason="service_failed", detail=f"поиск: {exc}")
             if found.status_code < 300:
                 try:
                     items = found.json() or []
@@ -443,7 +495,7 @@ class Deployer:
                         continue
                     svc = item.get("service") if isinstance(item.get("service"), dict) else item
                     if svc.get("name") == name:
-                        return str(svc.get("id") or "")
+                        return RenderAttempt(service_id=str(svc.get("id") or ""))
             body = {
                 "type": "web_service",
                 "name": name,
@@ -465,7 +517,7 @@ class Deployer:
                 created = client.post(f"{RENDER_API}/services", headers=headers, json=body)
             except httpx.HTTPError as exc:
                 logger.warning("Render: создать сервис %s: %s", name, exc)
-                return ""
+                return RenderAttempt(reason="service_failed", detail=f"создание: {exc}")
             if created.status_code < 300:
                 try:
                     data = created.json() or {}
@@ -475,14 +527,19 @@ class Deployer:
                 sid = str(svc.get("id") or "")
                 if sid:
                     logger.info("Render: создан сервис %s (%s)", name, sid)
-                return sid
+                return RenderAttempt(service_id=sid)
+            detail = created.text[:RENDER_ERROR_CHARS]
+            refusal = render_refusal(created.text)
             logger.warning(
                 "Render: создать сервис %s -> HTTP %s %s",
-                name, created.status_code, created.text[:200],
+                name, created.status_code, detail,
             )
+            if refusal:
+                # Карта/приватный репо: другое имя сервиса ничего не изменит (L42).
+                return RenderAttempt(reason=refusal, detail=detail)
             if created.status_code not in (400, 409, 422):
-                return ""  # не «имя занято» — другие имена не помогут
-        return ""
+                return RenderAttempt(reason="service_failed", detail=detail)
+        return RenderAttempt(reason="service_failed")
 
     @staticmethod
     def _render_url(client: httpx.Client, headers: dict, service_id: str) -> str:

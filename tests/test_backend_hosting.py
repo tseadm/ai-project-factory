@@ -19,7 +19,7 @@ import pytest
 
 from factory.config import Settings
 from factory.graph.nodes import GraphDeps, reporting_node
-from factory.services.deployer import RENDER_API, Deployer
+from factory.services.deployer import RENDER_API, Deployer, render_refusal
 from factory.services.permissions import GateRegistry
 
 # ---------------------------------------------------------------- проекты
@@ -180,6 +180,8 @@ class _RenderClient:
     calls: list[tuple[str, str, dict]] = []
     existing: list[dict] = []
     fail_get = False
+    # (код, тело) — POST /services отвечает отказом Render (L42).
+    post_reject: tuple[int, dict] | None = None
 
     def __init__(self, *args, **kwargs):
         pass
@@ -207,6 +209,9 @@ class _RenderClient:
     def post(self, url, headers=None, json=None):
         _RenderClient.calls.append(("POST", url, json or {}))
         if url.endswith("/services"):
+            if _RenderClient.post_reject:
+                code, payload = _RenderClient.post_reject
+                return _Resp(code, payload)
             return _Resp(201, {"id": "srv-1", "name": (json or {}).get("name", "")})
         if url.endswith("/deploys"):
             return _Resp(201, {"id": "dep-1"})
@@ -218,6 +223,7 @@ def render_client(monkeypatch):
     _RenderClient.calls = []
     _RenderClient.existing = []
     _RenderClient.fail_get = False
+    _RenderClient.post_reject = None
     monkeypatch.setattr(httpx, "Client", _RenderClient)
     monkeypatch.setattr(
         Deployer, "_git_remote",
@@ -362,6 +368,89 @@ def test_render_owner_lookup_failure_is_reported_not_raised(tmp_path, render_cli
     assert res.reason == "no_owner"
     assert res.url == ""
     assert "FACTORY_RENDER_OWNER_ID" in res.log
+
+
+# -------------------------------------------- отказы Render словами владельца (L42)
+
+_BILLING_REFUSAL = {
+    "message": (
+        "Payment information is required to complete this request. "
+        "To add a card, visit https://dashboard.render.com/billing"
+    )
+}
+_UNFETCHABLE_REFUSAL = {
+    "message": (
+        "passed in repository URL is invalid or unfetchable: "
+        "https://github.com/gafuradm/ai-factory-projects.git. Accepted formats are: "
+        "https://github.com/{namespace}/{repository}, https://gitlab.com/{namespace}/"
+        "{repository}, https://bitbucket.org/{namespace}/{repository}, or "
+        "https://cursor.com/codebase/{namespace}/{repository}. You may pass in a branch "
+        "in the branch field."
+    )
+}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (json.dumps(_BILLING_REFUSAL), "render_billing_required"),
+        (json.dumps(_UNFETCHABLE_REFUSAL), "repo_unfetchable"),
+        ('{"message": "name already in use"}', ""),
+        ("", ""),
+    ],
+)
+def test_render_refusal_is_classified(text, expected):
+    """L42: отказ Render раскладывается на причину, которую не лечит смена имени."""
+    assert render_refusal(text) == expected
+
+
+def _deploy_with_reject(tmp_path, render_client, reject):
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    render_client.post_reject = reject
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok", deploy_dir=tmp_path / "deploy",
+    )
+    return d.deploy("proj"), render_client
+
+
+def test_render_billing_refusal_is_named_and_not_retried(tmp_path, render_client):
+    """L42: 402 «нужна карта» — своя причина, другие имена сервиса не пробуем."""
+    res, client = _deploy_with_reject(tmp_path, render_client, (402, _BILLING_REFUSAL))
+    posts = [c for c in client.calls if c[0] == "POST" and c[1].endswith("/services")]
+
+    assert not res.ok
+    assert res.reason == "render_billing_required"
+    assert len(posts) == 1, "перебор имён при 402 бессмысленен"
+    assert "карту" in res.log
+    assert "dashboard.render.com/billing" in res.log
+
+
+def test_render_private_repo_refusal_is_named_and_not_retried(tmp_path, render_client):
+    """L42: 400 «invalid or unfetchable» — подсказка про GitHub App, один POST."""
+    res, client = _deploy_with_reject(
+        tmp_path, render_client, (400, _UNFETCHABLE_REFUSAL)
+    )
+    posts = [c for c in client.calls if c[0] == "POST" and c[1].endswith("/services")]
+
+    assert not res.ok
+    assert res.reason == "repo_unfetchable"
+    assert len(posts) == 1
+    assert "GitHub App" in res.log
+    # Текст ответа больше не обрезан до 200 символов: суть («Accepted formats…») видна.
+    assert "Accepted formats" in res.log
+
+
+def test_render_name_conflict_still_tries_the_next_name(tmp_path, render_client):
+    """L42: «имя занято» по-прежнему лечится перебором вариантов имени."""
+    res, client = _deploy_with_reject(
+        tmp_path, render_client, (400, {"message": "name already in use"})
+    )
+    posts = [c for c in client.calls if c[0] == "POST" and c[1].endswith("/services")]
+
+    assert not res.ok
+    assert res.reason == "service_failed"
+    assert len(posts) > 1
 
 
 def test_render_deploy_without_key_never_touches_network(tmp_path, monkeypatch):
