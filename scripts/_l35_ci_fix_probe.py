@@ -47,6 +47,7 @@ from factory.graph.builder import create_factory_graph  # noqa: E402
 from factory.services.autofix import fix_tasks_from_report  # noqa: E402
 from factory.services.git_service import GitService  # noqa: E402
 from factory.services.project_check import (  # noqa: E402
+    log_detail,
     run_project_checks,
     strip_warning_noise,
 )
@@ -87,14 +88,19 @@ def main() -> None:
     print(f"failed({len(before.failed)}): {list(before.failed)}")
 
     log = strip_warning_noise(before.detail)
+    # L36: деталь находки = сигнальные строки (исключение + FAILED), как в
+    # verifier._check_functional, а не хвост лога.
+    detail = log_detail(log, 1500) or "<пустой лог>"
+    print(f"деталь находки ({len(detail)} символов):\n{detail[:900]}")
+    print(f"  'no such table' в детали: {'no such table' in detail}")
     finding = Finding(
         area="functional",
         severity="critical",
         title="CI-тесты падают",
-        detail=log[-1500:] or "<пустой лог>",
+        detail=detail,
     )
     report = VerificationReport(
-        project_id=PID, verdict="failed", findings=[finding], test_log=log[-1500:],
+        project_id=PID, verdict="failed", findings=[finding], test_log=detail,
     )
     tasks = fix_tasks_from_report(task_graph, report, round_no=3)
     print(f"\n=== 2. Задача-фикс: {len(tasks)} шт. {stamp()} ===")

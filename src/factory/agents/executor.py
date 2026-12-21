@@ -30,6 +30,7 @@ from factory.services.project_check import (
     ProjectCheckResult,
     autofix_ruff,
     is_regression,
+    log_detail,
     run_project_checks,
 )
 from factory.services.test_spec import (
@@ -286,17 +287,17 @@ class TaskExecutor(Agent):
                 )
                 self.git.apply_patch(response.diff)
                 ci = self._project_checks()
-                if is_regression(ci, baseline):
+                failure, ci_notes = self._ci_gate(task, ci, baseline)
+                if failure:
                     self.git.rollback()
-                    raise ValueError(
-                        f"CI проекта красный ({ci.kind}): {ci.command}\n{ci.detail[-1200:]}"
-                    )
+                    raise ValueError(failure)
                 commit = self.git.commit_all(f"{task.task_id}: {task.title}")
                 run.status = "done"
                 run.commit = commit
                 run.notes = (
                     f"применён diff, коммит {commit[:8]}"
                     + (f" (попытка {attempt})" if attempt > 1 else "")
+                    + (f"; {'; '.join(ci_notes)}" if ci_notes else "")
                 )
                 return ExecutorResult(task, ok=True, run_state=run, message="готово")
 
@@ -383,16 +384,65 @@ class TaskExecutor(Agent):
             notes.append(f"ruff --fix: починено {fix.fixed} замечаний")
             self.log(f"{task.task_id}: ruff --fix починил {fix.fixed} замечаний")
         ci = self._project_checks()
-        if is_regression(ci, baseline):
-            return (
-                f"CI проекта красный ({ci.kind}): {ci.command}\n{ci.detail[-1200:]}",
-                notes,
-            )
-        if not ci.ok:
-            notes.append(f"CI проекта был красным до задачи ({ci.kind}) — не регрессия")
-        else:
+        failure, ci_notes = self._ci_gate(task, ci, baseline)
+        notes.extend(ci_notes)
+        if failure:
+            return failure, notes
+        if ci.ok:
             notes.append(f"CI проекта: ок ({ci.kind})")
         return "", notes
+
+    def _ci_gate(
+        self,
+        task: Task,
+        ci: ProjectCheckResult,
+        baseline: ProjectCheckResult | None,
+    ) -> tuple[str, list[str]]:
+        """Принять или отклонить результат задачи по вердикту проектного CI (L37).
+
+        Обычная задача за чужие падения не отвечает: «как было» — не регрессия.
+        Задача-фикс (`task.fixes`) отвечает иначе, иначе смысл фикса теряется:
+
+          * падений стало строго меньше — правка принимается (частичный
+            прогресс), даже если часть падений переехала на другие тесты: число
+            падений — потенциальная функция, каждая принятая правка приближает
+            зелёный CI (живой прогон real-11: 6 -> 2 -> 1, и все правки
+            откатывались как «регрессия»);
+          * падений столько же или больше — фикс ничего не сдвинул, это провал
+            задачи (в real-11 шесть задач-фиксов закрылись «успешно», а CI
+            остался красным).
+
+        Возвращает `(ошибка, заметки)`. Пустая ошибка = можно коммитить.
+        """
+        if ci.ok:
+            return "", []
+        # L36: в текст ошибки идут сигнальные строки лога, а не его хвост —
+        # иначе модель чинит придуманную причину.
+        detail = (
+            f"CI проекта красный ({ci.kind}): {ci.command}\n{log_detail(ci.detail, 1200)}"
+        )
+        fixed = bool((task.fixes or "").strip())
+        if not fixed:
+            if is_regression(ci, baseline):
+                return detail, []
+            return "", [f"CI проекта был красным до задачи ({ci.kind}) — не регрессия"]
+        if baseline is None or baseline.ok or baseline.kind != ci.kind:
+            # До задачи CI был зелёным (или проверялся иначе) — фикс его сломал.
+            return detail, []
+        was, now = len(baseline.failed), len(ci.failed)
+        if now < was:
+            broken = sorted(set(ci.failed) - set(baseline.failed))
+            note = f"частичный прогресс: падений {was} -> {now}"
+            if broken:
+                note += f" (задето зелёное: {', '.join(broken[:3])})"
+            return "", [note]
+        if baseline.signature() == ci.signature():
+            return (
+                f"фикс не сдвинул CI: те же {now} падений "
+                f"({', '.join(list(ci.failed)[:3])})\n{log_detail(ci.detail, 800)}",
+                [],
+            )
+        return f"падений не меньше, чем было ({was} -> {now})\n{detail}", []
 
     def _repair_syntax(
         self,

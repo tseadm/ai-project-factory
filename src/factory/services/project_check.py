@@ -148,6 +148,45 @@ def strip_warning_noise(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+# Строка-исключение в блоке ошибок pytest: `E   sqlite3.OperationalError: ...`.
+_EXC_LINE_RE = re.compile(r"^E\s+\S*(?:Error|Exception)\b")
+_ASSERT_LINE_RE = re.compile(r"^E\s+assert\b")
+
+
+def signal_lines(text: str, limit: int = 1500) -> str:
+    """Выжимка из лога pytest: причина падения + список упавших тестов (L36).
+
+    Хвост лога причину терял: полный вывод pytest на real-11 — 96 812 символов,
+    а последние 1500 — обрывок SQL-запроса и строки `FAILED`. Модель-исполнитель
+    не видела `sqlite3.OperationalError: no such table: appointments` и чинила
+    придуманную причину (правила `app/models.py` вместо изоляции тестов).
+
+    Возвращает строки исключений (`E   ...Error: ...`, `E   assert ...`) и
+    итоговые `FAILED ...`, без SQL-полотна и трассировок. Пустая строка =
+    сигналов нет (лог не от pytest).
+    """
+    errors: list[str] = []
+    failed: list[str] = []
+    for raw in (text or "").splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith(("FAILED ", "ERROR ")):
+            failed.append(s[:200])
+        elif _EXC_LINE_RE.match(s) or _ASSERT_LINE_RE.match(s):
+            errors.append(s[:300])
+    picked = list(dict.fromkeys([*errors, *failed]))
+    if not picked:
+        return ""
+    return "\n".join(picked)[:limit]
+
+
+def log_detail(text: str, limit: int = 1500) -> str:
+    """Деталь для LLM: сигнальные строки, а если их нет — хвост лога."""
+    sig = signal_lines(text, limit)
+    return sig if sig else (text or "")[-limit:]
+
+
 @dataclass
 class ProjectCheckResult:
     """Итог одной проверки (или всего CI, если все зелёные)."""
@@ -554,7 +593,9 @@ def _run_pytest_once(
         )
     return ProjectCheckResult(
         ok=False, kind="pytest", command=command, returncode=proc.returncode,
-        detail=clean[-1500:],
+        # L36: в деталь идут строки исключений и FAILED, а не хвост лога —
+        # иначе настоящая причина (`no such table: appointments`) срезается.
+        detail=log_detail(clean, 1500),
         failed=failed_test_ids(out),
     )
 

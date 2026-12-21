@@ -34,6 +34,7 @@ from factory.services.plan_contracts import missing_contract_files
 from factory.services.plan_coverage import uncovered_features
 from factory.services.project_check import (
     detect_checks,
+    log_detail,
     run_project_checks,
     strip_warning_noise,
 )
@@ -200,13 +201,16 @@ class IndependentVerifier(Agent):
                         "первый прогон красный, повторный зелёный на том же коде: "
                         "тесты зависят от порядка запуска или от остаточного "
                         "состояния в рабочем каталоге — это не регрессия задачи\n"
-                        + (log or "<пустой лог>")[-800:]
+                        + (log_detail(log, 800) or "<пустой лог>")
                     ),
                 ))
             else:
+                # L36: в находку идут строки исключений и FAILED — по хвосту
+                # лога причина падения не восстанавливалась.
                 report.findings.append(Finding(
                     area="functional", severity="critical",
-                    title="CI-тесты падают", detail=(log or "<пустой лог>")[-1500:],
+                    title="CI-тесты падают",
+                    detail=(log_detail(log, 1500) or "<пустой лог>"),
                 ))
         elif no_tests:
             report.findings.append(Finding(
