@@ -7,7 +7,9 @@ Netlify / Vercel позволяют деплоить статику без би�
   * при наличии токена делает реальный deploy через CLI (Netlify) или REST (Vercel);
   * без токена — "dry-run": пишет манифест и план в data/deploy/ и возвращает URL-заглушку;
   * продукт с бэкендом (FastAPI/Flask) статикой не поднимается — он уходит
-    на Render: render.yaml + Procfile, а с токеном — web service через REST (L32).
+    на Render: render.yaml + Procfile, а с токеном — web service через REST (L32);
+  * если Render отказал (нужна карта, приватный репо, сеть) — бэкенд уезжает
+    в serverless на Vercel: одна функция `api/index.py`, карта не нужна (L43).
 
 Деплой НЕ требует гейта владельца — это free-tier. Перевод на платный хостинг
 регулируется отдельным гейтом MONEY_APPROVAL (трафик-порог).
@@ -21,6 +23,7 @@ import logging
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,6 +90,42 @@ RENDER_REFUSAL_HINTS = {
 # formats…», ссылка на биллинг), поэтому храним 400 (L42).
 RENDER_ERROR_CHARS = 400
 
+# --- бэкенд без карты: serverless на Vercel (L43) ---------------------------
+# Render требует карту (402) и не читает приватный репозиторий (400), а Vercel
+# Hobby карту не просит: FastAPI/Flask живёт как одна serverless-функция
+# `api/index.py`, и весь трафик сводится на неё rewrite'ом из `vercel.json`.
+VERCEL_API = "https://api.vercel.com"
+VERCEL_ADAPTER = "api/index.py"
+VERCEL_JSON_MANIFEST = "vercel.json"
+# Пресет `fastapi` Vercel ставит сам и тогда поднимает `app/main.py` напрямую —
+# мимо адаптера, с CWD=/var/task (только чтение) -> 500. Плюс защита деплоя
+# отвечает 302 «Protected by Vercel Authentication» даже по прод-алиасу.
+# Поэтому настройки проекта снимаются (framework=None) до деплоя.
+VERCEL_PROJECT_SETTINGS = {"framework": None, "ssoProtection": None}
+# Файловая система функции только для чтения, кроме /tmp: продукт с
+# `sqlite:///./salon.db` открывает базу относительно CWD.
+SERVERLESS_WRITABLE_CWD = "/tmp"
+SQLITE_RELATIVE_RE = re.compile(r"sqlite(?:\+\w+)?:///[^/\s]", re.I)
+SERVERLESS_ADAPTER_TEMPLATE = '''"""Vercel serverless адаптер (сгенерировано фабрикой, L43).
+
+Весь трафик продукта сводится сюда rewrite'ом из `vercel.json`. Карта не нужна.
+"""
+
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+{cwd}
+from {module} import {var} as app  # noqa: E402,F401
+'''
+SERVERLESS_CWD_BLOCK = (
+    "import os  # noqa: E402\n"
+    f'os.chdir("{SERVERLESS_WRITABLE_CWD}")  '
+    "# /var/task только для чтения, а база открывается от CWD\n"
+)
+
 
 def render_refusal(text: str) -> str:
     """Класс отказа Render по тексту ответа (L42).
@@ -99,6 +138,55 @@ def render_refusal(text: str) -> str:
         if pattern.search(text or ""):
             return reason
     return ""
+
+
+# Сборка serverless-функции идёт десятки секунд: опрашиваем деплой две минуты.
+VERCEL_POLL_SECONDS = 5.0
+VERCEL_POLL_ATTEMPTS = 24
+# SQLite относительным путём: `sqlite3.connect("app.db")` мимо SQLAlchemy.
+SQLITE_CONNECT_RE = re.compile(r"sqlite3\.connect\(\s*['\"](?!/|[A-Za-z]:)", re.I)
+# Где ищем относительную SQLite: код и конфиги продукта.
+SQLITE_SCAN_SUFFIXES = (".py", ".env", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".json")
+
+
+def serverless_needs_writable_cwd(project_dir: Path | None) -> bool:
+    """Нужен ли адаптеру `os.chdir(/tmp)` ДО импорта приложения (L43).
+
+    В serverless каталог кода смонтирован только для чтения (`/var/task`), а
+    продукт с SQLite открывает базу относительно CWD — `sqlite:///./salon.db`
+    даёт `unable to open database file` и функция отвечает 500. CWD уводим в
+    `/tmp`, но только такому продукту: продукт, который читает свои файлы
+    относительно CWD, от смены каталога бы сломался.
+    """
+    if project_dir is None:
+        return True  # не знаем проект — безопаснее с /tmp
+    skip = {part.lower() for part in BACKEND_SKIP_PARTS}
+    for path in sorted(project_dir.rglob("*")):
+        if path.suffix.lower() not in SQLITE_SCAN_SUFFIXES or not path.is_file():
+            continue
+        rel = path.relative_to(project_dir)
+        if any(part.lower() in skip for part in rel.parts[:-1]):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if SQLITE_RELATIVE_RE.search(text) or SQLITE_CONNECT_RE.search(text):
+            return True
+    return False
+
+
+def serverless_adapter(backend: BackendSpec, project_dir: Path | None = None) -> str:
+    """Текст `api/index.py`: приложение продукта как функция Vercel (L43).
+
+    Весь трафик продукта сводится сюда rewrite'ом из `vercel.json`. Переменная
+    называется `app`: её Vercel и ищет как ASGI/WSGI-приложение. CWD уводится в
+    `/tmp` до импорта, если продукт держит SQLite относительным путём (см.
+    `serverless_needs_writable_cwd`).
+    """
+    module, _, var = backend.entry.partition(":")
+    cwd = SERVERLESS_CWD_BLOCK if serverless_needs_writable_cwd(project_dir) else ""
+    return SERVERLESS_ADAPTER_TEMPLATE.format(module=module, var=var, cwd=cwd)
 
 
 @dataclass
@@ -228,12 +316,27 @@ class Deployer:
         # L32: продукт с бэкендом статикой не поднимается — `/api/...` вернул бы
         # 404 на Netlify/Vercel. Готовим Render-манифест и, если есть ключ,
         # поднимаем web service. Без ключа — честный отказ, а не «сайт-обманка».
+        # L43: если Render отказал (нужна карта / приватный репо), а токен Vercel
+        # есть — бэкенд уезжает в serverless: бесплатно и без карты.
         backend = self.detect_backend(project_dir)
         if backend is not None:
             backend_manifest = self._write_backend_manifest(project_dir, project_id, backend)
             if self.render_api_key:
-                return self._deploy_render(
+                render_result = self._deploy_render(
                     project_dir, project_id, backend, backend_manifest, paid=paid
+                )
+                # Render — первый выбор: постоянный web service. Любой его отказ
+                # (нет карты 402, приватный репо 400, сеть, нет владельца) значит
+                # одно: продукт всё равно должен быть онлайн — уводим бэкенд в
+                # serverless Vercel, он карты не просит (L43).
+                if render_result.ok or not self.vercel_token:
+                    return render_result
+                return self._deploy_serverless_fallback(
+                    project_dir, project_id, backend, render_result, paid=paid
+                )
+            if self.vercel_token:
+                return self._deploy_vercel_backend(
+                    project_dir, project_id, backend, paid=paid
                 )
             return DeployResult(
                 ok=False,
@@ -246,7 +349,8 @@ class Deployer:
                 log=(
                     f"продукту нужен бэкенд ({backend.start_command}); "
                     "статика его не заменит — Render-манифест записан. "
-                    "Задайте FACTORY_RENDER_API_KEY и публичный git remote, "
+                    "Задайте FACTORY_RENDER_API_KEY и публичный git remote "
+                    "(или FACTORY_VERCEL_TOKEN — serverless без карты), "
                     "чтобы поднять бэкенд"
                 ),
                 paid=paid,
@@ -450,6 +554,215 @@ class Deployer:
                 backend=backend.as_dict(), reason="deploy_error",
                 log=f"deploy error: {exc}",
             )
+
+    # --- бэкенд без карты: serverless на Vercel (L43) ------------------------
+
+    def _vercel_headers(self) -> dict:
+        """Заголовок авторизации Vercel REST (токен в лог не попадает)."""
+        return {"Authorization": f"Bearer {self.vercel_token}"}
+
+    def _write_serverless_manifest(self, project_dir: Path, backend: BackendSpec) -> Path:
+        """`api/index.py` + `vercel.json`: весь трафик -> одна функция (L43)."""
+        adapter = project_dir / VERCEL_ADAPTER
+        adapter.parent.mkdir(parents=True, exist_ok=True)
+        adapter.write_text(serverless_adapter(backend, project_dir), encoding="utf-8")
+        manifest = project_dir / VERCEL_JSON_MANIFEST
+        manifest.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    # Не только /api: иначе `/health` и корень отдают 404.
+                    "rewrites": [{
+                        "source": "/(.*)",
+                        "destination": "/" + VERCEL_ADAPTER.removesuffix(".py"),
+                    }],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return manifest
+
+    def _deploy_serverless_fallback(
+        self,
+        project_dir: Path,
+        project_id: str,
+        backend: BackendSpec,
+        render_result: DeployResult,
+        paid: bool = False,
+    ) -> DeployResult:
+        """Render отказал (нет карты / приватный репо) -> бэкенд уезжает в serverless (L43).
+
+        Карта не нужна: Vercel Hobby отдаёт FastAPI/Flask функцией `api/index.py`.
+        Если не вышло и там — в логе остаются оба пути, а причина берётся от
+        Vercel (последний, кто пытался), чтобы владелец видел, куда идти дальше.
+        """
+        result = self._deploy_vercel_backend(project_dir, project_id, backend, paid=paid)
+        if result.ok:
+            result.log = f"Render отказал ({render_result.reason}) -> {result.log}"
+            return result
+        return DeployResult(
+            ok=False,
+            platform="vercel",
+            paid=paid,
+            manifest_path=result.manifest_path,
+            backend=backend.as_dict(),
+            reason=result.reason or render_result.reason,
+            log=(
+                f"Render отказал ({render_result.reason}): {render_result.log[:200]}; "
+                f"serverless Vercel: {result.log or result.reason}"
+            )[:1200],
+        )
+
+    def _deploy_vercel_backend(
+        self,
+        project_dir: Path,
+        project_id: str,
+        backend: BackendSpec,
+        paid: bool = False,
+    ) -> DeployResult:
+        """Бэкенд продукта на Vercel как serverless-функция — без карты (L43).
+
+        Порядок: снять авто-пресет `fastapi` и защиту деплоя у проекта, залить
+        файлы вместе с адаптером `api/index.py`, дождаться READY и вернуть
+        прод-алиас. Свежий проект Vercel заводит сам при первом деплое — уже С
+        пресетом, поэтому такому проекту нужен второй деплой: после снятия
+        настроек (иначе трафик идёт мимо адаптера и функция отдаёт 500).
+        """
+        manifest = self._write_serverless_manifest(project_dir, backend)
+        files, skipped = self._collect_files(project_dir)
+        if not files:
+            return DeployResult(
+                ok=False, platform="vercel", paid=paid, manifest_path=str(manifest),
+                backend=backend.as_dict(), reason="no_files",
+                log=f"нет файлов для деплоя (пропущено: {len(skipped)})",
+            )
+        try:
+            with httpx.Client(timeout=90.0) as client:
+                existed = self._vercel_ensure_project(client, project_id)
+                deployment_id, state, data = self._vercel_deploy_once(
+                    client, project_id, files
+                )
+                if not existed and state != "POST_ERROR":
+                    # Проект создан этим же деплоем: до снятия настроек Vercel
+                    # успел подставить пресет `fastapi` (он поднимает
+                    # `app/main.py` мимо адаптера). Снимаем настройки и публикуем
+                    # ещё раз — теперь трафик идёт через `api/index.py`.
+                    self._vercel_ensure_project(client, project_id)
+                    deployment_id, state, data = self._vercel_deploy_once(
+                        client, project_id, files
+                    )
+        except httpx.HTTPError as exc:
+            return DeployResult(
+                ok=False, platform="vercel", paid=paid, manifest_path=str(manifest),
+                backend=backend.as_dict(), reason="deploy_error",
+                log=f"deploy error: {exc}",
+            )
+        if state != "READY":
+            detail = str(data.get("detail") or data.get("errorMessage") or "")
+            return DeployResult(
+                ok=False, platform="vercel", paid=paid, manifest_path=str(manifest),
+                backend=backend.as_dict(), reason="vercel_build_failed",
+                log=(
+                    f"serverless: деплой {deployment_id or '?'} не готов "
+                    f"({state}) {detail}"
+                )[:800],
+            )
+        return DeployResult(
+            ok=True, platform="vercel", url=self._vercel_url(data),
+            manifest_path=str(manifest), backend=backend.as_dict(), paid=paid,
+            log=(
+                f"serverless {deployment_id or '?'}: {backend.entry} через "
+                f"{VERCEL_ADAPTER}, files={len(files)}, skipped={len(skipped)}"
+            ),
+        )
+
+    def _vercel_ensure_project(self, client: httpx.Client, project_id: str) -> bool:
+        """Снять авто-пресет и защиту деплоя. False -> проекта ещё нет (L43).
+
+        Свежий проект Vercel заводит с пресетом `fastapi`: тогда он поднимает
+        `app/main.py` сам, с CWD=/var/task (только чтение) -> 500 «unable to open
+        database file», а наш адаптер не используется. Плюс «Vercel
+        Authentication» отвечает 302 на SSO даже по прод-алиасу. Оба снимаются
+        PATCH'ем; PATCH 404 значит «проекта ещё нет» — его создаст деплой.
+        """
+        try:
+            r = client.patch(
+                f"{VERCEL_API}/v9/projects/{project_id}",
+                headers=self._vercel_headers(),
+                json=VERCEL_PROJECT_SETTINGS,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("Vercel: настройки проекта %s: %s", project_id, exc)
+            return True  # это сеть, а не «проекта нет»: деплой всё равно пробуем
+        if r.status_code == 404:
+            return False
+        if r.status_code >= 300:
+            logger.warning(
+                "Vercel: PATCH проекта %s -> HTTP %s %s",
+                project_id, r.status_code, r.text[:200],
+            )
+        return True
+
+    def _vercel_deploy_once(
+        self, client: httpx.Client, project_id: str, files: list[dict],
+    ) -> tuple[str, str, dict]:
+        """Опубликовать файлы и дождаться сборки: (id деплоя, состояние, данные)."""
+        try:
+            resp = client.post(
+                f"{VERCEL_API}/v13/deployments?skipAutoDetectionConfirmation=1",
+                headers=self._vercel_headers(),
+                json={
+                    "name": project_id,
+                    "project": project_id,
+                    "files": files,
+                    "target": "production",
+                    # framework=null -> не авто-пресет, а наш адаптер (см. L43).
+                    "projectSettings": {"framework": None},
+                },
+            )
+        except httpx.HTTPError as exc:
+            return "", "POST_ERROR", {"detail": f"deploy error: {exc}"}
+        if resp.status_code >= 400:
+            return "", "POST_ERROR", {
+                "detail": f"HTTP {resp.status_code}: {resp.text[:300]}",
+            }
+        try:
+            created = resp.json() or {}
+        except ValueError:
+            created = {}
+        deployment_id = str(created.get("id") or "")
+        state, data = self._vercel_wait(client, deployment_id)
+        return deployment_id, state, (data or created)
+
+    def _vercel_wait(self, client: httpx.Client, deployment_id: str) -> tuple[str, dict]:
+        """Дождаться сборки: READY | ERROR | CANCELED | TIMEOUT."""
+        if not deployment_id:
+            return "POST_ERROR", {}
+        state, data = "TIMEOUT", {}
+        for attempt in range(VERCEL_POLL_ATTEMPTS):
+            try:
+                r = client.get(
+                    f"{VERCEL_API}/v13/deployments/{deployment_id}",
+                    headers=self._vercel_headers(),
+                )
+                if r.status_code < 300:
+                    data = r.json() or {}
+                    state = str(data.get("readyState") or data.get("status") or state)
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("Vercel: опрос деплоя %s: %s", deployment_id, exc)
+            if state in ("READY", "ERROR", "CANCELED"):
+                return state, data
+            if attempt + 1 < VERCEL_POLL_ATTEMPTS:
+                time.sleep(VERCEL_POLL_SECONDS)
+        return state, data
+
+    @staticmethod
+    def _vercel_url(data: dict) -> str:
+        """Прод-алиас деплоя (иначе deployment-URL) — с `https://` (L43)."""
+        aliases = [a for a in (data.get("alias") or []) if isinstance(a, str) and a]
+        url = aliases[0] if aliases else str(data.get("url") or "")
+        return url if url.startswith("http") or not url else "https://" + url
 
     @staticmethod
     def _render_owner(client: httpx.Client, headers: dict) -> str:

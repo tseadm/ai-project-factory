@@ -19,7 +19,13 @@ import pytest
 
 from factory.config import Settings
 from factory.graph.nodes import GraphDeps, reporting_node
-from factory.services.deployer import RENDER_API, Deployer, render_refusal
+from factory.services.deployer import (
+    RENDER_API,
+    BackendSpec,
+    Deployer,
+    render_refusal,
+    serverless_adapter,
+)
 from factory.services.permissions import GateRegistry
 
 # ---------------------------------------------------------------- проекты
@@ -583,3 +589,271 @@ def test_real_deploy_failure_still_penalised(tmp_path):
     }
     out = reporting_node(state, deps)
     assert any("деплой не удался" in p for p in out["quality_score"]["penalties"])
+
+
+# ------------------------------------ бэкенд без карты: serverless Vercel (L43)
+
+
+class _VercelClient:
+    """Двойник httpx.Client: отвечает и как Vercel REST, и как Render REST."""
+
+    calls: list[tuple[str, str, dict]] = []
+    # PATCH /v9/projects/* -> коды ответов по порядку (404 = проекта ещё нет).
+    patches: list[int] = []
+    # readyState деплоя по одному на опрос (GET /v13/deployments/*).
+    states: list[str] = []
+    alias: str = "proj.vercel.app"
+    post_status: int = 200
+    # Отказ Render на POST /services: (код, тело) — как в L42.
+    render_reject: tuple[int, dict] | None = None
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def patch(self, url, headers=None, json=None):
+        _VercelClient.calls.append(("PATCH", url, json or {}))
+        code = _VercelClient.patches.pop(0) if _VercelClient.patches else 200
+        payload = {"id": "prj_1"} if code < 300 else {"error": {"message": "not found"}}
+        return _Resp(code, payload)
+
+    def post(self, url, headers=None, json=None):
+        _VercelClient.calls.append(("POST", url, json or {}))
+        if url.startswith(RENDER_API):
+            if url.endswith("/services") and _VercelClient.render_reject:
+                code, payload = _VercelClient.render_reject
+                return _Resp(code, payload)
+            return _Resp(201, {"id": "srv-1"})
+        if _VercelClient.post_status >= 400:
+            return _Resp(_VercelClient.post_status, {"error": {"message": "bad"}})
+        return _Resp(200, {"id": "dpl_1", "url": "proj-1.vercel.app"})
+
+    def get(self, url, params=None, headers=None):
+        _VercelClient.calls.append(("GET", url, params or {}))
+        if url.startswith(RENDER_API):
+            if url.endswith("/owners"):
+                return _Resp(200, [{"owner": {"id": "own-1"}}])
+            if url.endswith("/services"):
+                return _Resp(200, [])
+            if f"{RENDER_API}/services/" in url:
+                return _Resp(
+                    200, {"id": "srv-1", "serviceDetails": {"url": "svc1.onrender.com"}}
+                )
+            return _Resp(404, {})
+        state = _VercelClient.states.pop(0) if _VercelClient.states else "READY"
+        return _Resp(
+            200,
+            {
+                "id": "dpl_1",
+                "readyState": state,
+                "alias": [_VercelClient.alias] if state == "READY" else [],
+                "url": "proj-1.vercel.app",
+            },
+        )
+
+
+@pytest.fixture()
+def vercel_client(monkeypatch):
+    import factory.services.deployer as deployer_module
+
+    _VercelClient.calls = []
+    _VercelClient.patches = []
+    _VercelClient.states = []
+    _VercelClient.alias = "proj.vercel.app"
+    _VercelClient.post_status = 200
+    _VercelClient.render_reject = None
+    monkeypatch.setattr(httpx, "Client", _VercelClient)
+    monkeypatch.setattr(deployer_module, "VERCEL_POLL_SECONDS", 0)
+    return _VercelClient
+
+
+def _calls(kind: str) -> list[tuple[str, str, dict]]:
+    return [c for c in _VercelClient.calls if c[0] == kind]
+
+
+def test_serverless_adapter_chdirs_to_tmp_for_relative_sqlite(tmp_path):
+    """Продукт с `sqlite:///./salon.db` получает CWD=/tmp ДО импорта (L43).
+
+    Иначе в serverless (`/var/task` только для чтения) импорт падает
+    `unable to open database file` и функция отвечает 500.
+    """
+    backend = BackendSpec(
+        framework="fastapi", entry="app.main:app",
+        start_command="uvicorn app.main:app", entry_path="app/main.py",
+    )
+    proj = _fastapi_project(tmp_path / "projects")
+    (proj / "app" / "db.py").write_text(
+        'SQLALCHEMY_DATABASE_URL = "sqlite:///./salon.db"\n', encoding="utf-8"
+    )
+    text = serverless_adapter(backend, proj)
+    assert 'os.chdir("/tmp")' in text
+    assert text.index("os.chdir") < text.index("from app.main import app")
+    assert "sys.path.insert" in text
+
+    (proj / "app" / "db.py").unlink()
+    assert "os.chdir" not in serverless_adapter(backend, proj)
+
+
+def test_backend_without_render_key_goes_to_vercel_serverless(tmp_path, vercel_client):
+    """Без карты Render бэкенд всё равно онлайн: одна serverless-функция Vercel."""
+    root = tmp_path / "projects"
+    proj = _fastapi_project(root)
+    d = Deployer(workdir_root=root, vercel_token="vtok", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert res.ok and not res.dry_run
+    assert res.platform == "vercel"
+    assert res.url == "https://proj.vercel.app"
+    assert res.backend["entry"] == "app.main:app"
+    assert res.manifest_path == str(proj / "vercel.json")
+
+    adapter = proj / "api" / "index.py"
+    assert adapter.is_file()
+    assert "from app.main import app" in adapter.read_text(encoding="utf-8")
+    manifest = json.loads((proj / "vercel.json").read_text(encoding="utf-8"))
+    assert manifest["rewrites"] == [{"source": "/(.*)", "destination": "/api/index"}]
+
+    patch = _calls("PATCH")[0]
+    assert patch[1] == "https://api.vercel.com/v9/projects/proj"
+    assert patch[2] == {"framework": None, "ssoProtection": None}
+    posts = _calls("POST")
+    assert len(posts) == 1
+    assert "skipAutoDetectionConfirmation=1" in posts[0][1]
+    assert posts[0][2]["projectSettings"] == {"framework": None}
+    sent = {f["file"] for f in posts[0][2]["files"]}
+    assert {"api/index.py", "vercel.json", "app/main.py"} <= sent
+
+
+def test_new_vercel_project_is_redeployed_after_preset_removal(tmp_path, vercel_client):
+    """Свежий проект Vercel создаётся с пресетом `fastapi` -> нужен второй деплой."""
+    _VercelClient.patches = [404, 200]
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, vercel_token="vtok", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert res.ok
+    assert len(_calls("PATCH")) == 2
+    assert len(_calls("POST")) == 2
+
+
+def test_any_render_failure_falls_back_to_serverless(tmp_path, vercel_client, monkeypatch):
+    """Не только 402/400: сеть/500 у Render тоже не должны оставлять продукт без URL."""
+    _VercelClient.render_reject = (500, {"message": "internal error"})
+    monkeypatch.setattr(
+        Deployer, "_git_remote",
+        staticmethod(lambda project_dir: "https://github.com/owner/proj.git"),
+    )
+    monkeypatch.setattr(Deployer, "_git_branch", staticmethod(lambda project_dir: "main"))
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok", vercel_token="vtok",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert res.ok
+    assert res.platform == "vercel"
+    assert res.url == "https://proj.vercel.app"
+
+
+def test_serverless_polls_until_ready(tmp_path, vercel_client):
+    _VercelClient.states = ["QUEUED", "BUILDING", "READY"]
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, vercel_token="vtok", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert res.ok
+    assert len(_calls("GET")) == 3
+
+
+@pytest.mark.parametrize(
+    "reject",
+    [
+        (402, {"message": "Payment information is required"}),
+        (400, {"message": "Repository URL is invalid or unfetchable"}),
+    ],
+)
+def test_render_refusal_falls_back_to_free_serverless(tmp_path, vercel_client, reject,
+                                                     monkeypatch):
+    """Render отказал (карта/приватный репо) -> бэкенд уезжает в serverless (L43)."""
+    _VercelClient.render_reject = reject
+    monkeypatch.setattr(
+        Deployer, "_git_remote",
+        staticmethod(lambda project_dir: "https://github.com/owner/proj.git"),
+    )
+    monkeypatch.setattr(Deployer, "_git_branch", staticmethod(lambda project_dir: "main"))
+    root = tmp_path / "projects"
+    proj = _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok", vercel_token="vtok",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert res.ok
+    assert res.platform == "vercel"
+    assert res.url == "https://proj.vercel.app"
+    assert "Render отказал (repo_unfetchable" in res.log or (
+        "Render отказал (render_billing_required" in res.log
+    )
+    assert (proj / "api" / "index.py").is_file()
+
+
+def test_serverless_build_error_is_reported_not_raised(tmp_path, vercel_client):
+    _VercelClient.states = ["ERROR"]
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, vercel_token="vtok", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.platform == "vercel"
+    assert res.reason == "vercel_build_failed"
+    assert "ERROR" in res.log
+
+
+def test_serverless_post_failure_is_reported_and_not_retried(tmp_path, vercel_client):
+    """HTTP-отказ на создании деплоя не лечится повтором (нет смысла деплоить дважды)."""
+    _VercelClient.patches = [404]
+    _VercelClient.post_status = 403
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, vercel_token="vtok", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.reason == "vercel_build_failed"
+    assert "403" in res.log
+    assert len(_calls("POST")) == 1
+
+
+def test_serverless_failure_keeps_render_reason_visible(tmp_path, vercel_client,
+                                                        monkeypatch):
+    """Не вышло ни там, ни там — в логе оба пути, а не только последний."""
+    _VercelClient.render_reject = (402, {"message": "Payment information is required"})
+    _VercelClient.post_status = 403
+    monkeypatch.setattr(
+        Deployer, "_git_remote",
+        staticmethod(lambda project_dir: "https://github.com/owner/proj.git"),
+    )
+    monkeypatch.setattr(Deployer, "_git_branch", staticmethod(lambda project_dir: "main"))
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok", vercel_token="vtok",
+        deploy_dir=tmp_path / "deploy",
+    )
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.reason == "vercel_build_failed"
+    assert "render_billing_required" in res.log
+    assert "serverless Vercel" in res.log
