@@ -64,7 +64,7 @@ def main() -> None:
         svcs = c.get(f"{api}/services", params={"limit": 20}, headers=headers)
         print("services:", svcs.status_code, svcs.text[:200])
         # какие ещё пути есть у API (грубая проверка)
-        for path in ("/v1/blueprints", "/v1/git-credentials", "/v1/owners/{}".format(owner_id)):
+        for path in ("/v1/blueprints", "/v1/git-credentials", f"/v1/owners/{owner_id}"):
             r = c.get(f"https://api.render.com{path}", headers=headers)
             print(f"GET {path} -> {r.status_code} {r.text[:160]}")
 

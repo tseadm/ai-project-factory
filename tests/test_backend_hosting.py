@@ -1059,7 +1059,15 @@ class _HfClient(_VercelClient):
         if url == f"{HF_API}/repos/create":
             _VercelClient.calls.append(("POST", url, json or {}))
             if _HfClient.hf_create_status >= 300:
-                return _Resp(_HfClient.hf_create_status, {"error": "Repository already exists"})
+                payload = {"error": "Repository already exists"}
+                if _HfClient.hf_create_status == 402:
+                    # Дословный ответ HF бесплатному аккаунту (живой замер 2025-12).
+                    payload = {
+                        "error": "Static Spaces are free for everyone, but hosting "
+                                 "Gradio and Docker Spaces on free cpu-basic requires "
+                                 "a PRO subscription.",
+                    }
+                return _Resp(_HfClient.hf_create_status, payload)
             owner = (json or {}).get("organization") or _HfClient.hf_owner
             _HfClient.hf_spaces[f"{owner}/{(json or {}).get('name', '')}"] = {}
             return _Resp(200, {"url": f"https://huggingface.co/spaces/{owner}/proj"})
@@ -1258,6 +1266,30 @@ def test_hf_space_runtime_error_stops_polling(tmp_path, hf_client, monkeypatch):
     assert "RUNTIME_ERROR" in res.log
     space_gets = [c for c in hf_client.calls if c[1].startswith(f"{HF_API}/spaces/")]
     assert len(space_gets) == 2  # один GET на «есть ли Space», один — на стадию
+
+
+def test_hf_docker_space_needs_pro_is_named_and_not_claimed_ok(tmp_path, hf_client,
+                                                               monkeypatch):
+    """L45, живой замер 2025-12: бесплатный аккаунт HF получает 402 на docker-Space.
+
+    Это не «не удалось создать»: причина называется отдельно (`hf_pro_required`),
+    чтобы владелец видел, что дело в подписке HF PRO, а не в токене и не в коде.
+    """
+    _no_push(monkeypatch)
+    hf_client.hf_create_status = 402
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    d = Deployer(workdir_root=root, hf_token="hf_secret", deploy_dir=tmp_path / "deploy")
+    res = d.deploy("proj")
+
+    assert not res.ok
+    assert res.reason == "hf_pro_required"
+    assert "402" in res.log and "PRO" in res.log
+    assert "hf_secret" not in res.log
+    # Ни push'а, ни ожидания сборки: Space не создан — идти дальше некуда.
+    # GET /spaces/owner/proj ровно один — проверка «Space уже есть», без опроса стадии.
+    assert len([c for c in hf_client.calls if c[1].startswith(f"{HF_API}/spaces/owner/")]) == 1
+    assert not [c for c in hf_client.calls if c[0] == "POST" and "vercel" in c[1]]
 
 
 def test_hf_space_failure_falls_back_to_serverless(tmp_path, hf_client, monkeypatch):

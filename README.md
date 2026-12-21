@@ -152,8 +152,10 @@ Netlify/Vercel умеют только статику. Продукт с FastAPI
   пустой URL: статикой бэкенд не заменить, и «зелёный» деплой здесь был бы ложью.
   В отчёте потока это сказано отдельной строкой, а штрафа «деплой не удался» в оценке
   качества нет — причина в ключе, а не в сломанном деплое. С `FACTORY_VERCEL_TOKEN`
-  или `FACTORY_HF_TOKEN` (оба — без карты) отказ честным уже не является: бэкенд
-  уходит в serverless (L43) или в docker-контейнер Spaces (L45);
+  или `FACTORY_HF_TOKEN` отказ честным уже не является: бэкенд уходит в serverless
+  (L43) или в docker-контейнер Spaces (L45). Карты не требует только serverless:
+  бесплатный аккаунт HF на `sdk: docker` отвечает `402` («Docker Spaces on free
+  cpu-basic requires a PRO subscription»), и это названо `reason: hf_pro_required`;
 - **реальный деплой** — с ключом: `GET /v1/owners` (или `FACTORY_RENDER_OWNER_ID`),
   поиск сервиса по имени проекта, `POST /v1/services` (free plan, python, ветка
   из git), `POST /v1/services/{id}/deploys`, затем `GET /v1/services/{id}` →
@@ -207,7 +209,7 @@ Netlify/Vercel умеют только статику. Продукт с FastAPI
   а `POST /v1/services` получает адрес без кредов (тот же `_public_repo_url`). Push не
   прошёл → `reason: public_repo_push_failed` с адресом репозитория и без токена в логе,
   и, если задан `FACTORY_VERCEL_TOKEN`, бэкенд всё равно уезжает в serverless (L43);
-- **контейнер без карты на Hugging Face Spaces (L45)** — третий путь для бэкенда:
+- **docker-контейнер на Hugging Face Spaces (L45)** — третий путь для бэкенда:
   если Render требует карту (402), а serverless-лимиты Vercel (10 с на функцию,
   `SQLite` в `/tmp`) не подходят, продукт уезжает docker-контейнером в Space. Фабрика
   сама пишет `Dockerfile`, если у продукта его нет (`python:3.12-slim`,
@@ -223,7 +225,9 @@ Netlify/Vercel умеют только статику. Продукт с FastAPI
   `FACTORY_HF_NAMESPACE` — пусто → владелец токена), затем `GET /api/spaces/...`
   ждёт `runtime.stage == RUNNING` и отдаёт `https://<owner>-<name>.hf.space`.
   Причины отказа честные: `hf_token_rejected`, `hf_space_create_failed`,
-  `hf_space_push_failed`, `hf_space_not_running`, `hf_deploy_error`; токен не попадает
+  `hf_pro_required` (бесплатный аккаунт HF получает `402` на docker-Space — нужна
+  подписка PRO, живой замер 2025-12), `hf_space_push_failed`,
+  `hf_space_not_running`, `hf_deploy_error`; токен не попадает
   ни в тело запросов, ни в лог ([`mask_credentials()`](src/factory/services/git_service.py)
   вырезает `***@` из текста git), `Dockerfile` продукта не перезаписывается, а при
   заданном `FACTORY_VERCEL_TOKEN` отказ HF, как и отказ Render, уводит бэкенд в
@@ -286,19 +290,27 @@ project/real-11`) даёт тот же `HTTP 402`, тогда как прива�
 отдаёт ветку), поэтому ветка была запушена и по SSH (`~/.ssh/gafuradm_key`), а следующий
 `factory deploy` прошёл уже по HTTPS.
 
-Живой замер L45 (Hugging Face Spaces) с этой машины невозможен, и это измерено, а не
-предположено (`scripts/_hf_space_probe.py`): `huggingface.co` отдаётся подменённым DNS
-(`118.193.240.37` и IPv6-префикс Facebook `2a03:2880:f10e:83::` — день прогона), а запрос
-по настоящим адресам CloudFront (`3.165.63.83`, `3.165.63.112`, взятым через
-DNS-over-HTTPS `doh.pub`) рвётся на TLS — `curl: (35) Recv failure: Connection reset by
-peer`; `DoH` у `dns.google`, `1.1.1.1` и `cloudflare-dns.com` заблокирован, `hf.co`
-отвечает 307 на `huggingface.co`. Зонд на `GET /api/whoami-v2` и
-`GET /api/spaces/owner/proj` фиксирует `httpx.ConnectTimeout` за ~30 с и ни одного
-успешного ответа HF API (`FACTORY_HF_TOKEN` в `.env.real` не задан, поэтому оба запроса
-шли без авторизации). Поэтому L45 подтверждён только герметичными тестами
-([`tests/test_backend_hosting.py`](tests/test_backend_hosting.py), 16 проверок):
-живой зелёный деплой на HF не снят, код готов к запуску там, где `huggingface.co`
-доступен.
+Живой замер L45 (Hugging Face Spaces) снят на настоящем аккаунте через системный прокси
+машины (`scutil --proxy`: HTTP/HTTPS/SOCKS на `127.0.0.1:12450`). Напрямую из терминала
+`huggingface.co` не открывается — подменённый DNS (`118.193.240.37` и IPv6-префикс
+Facebook `2a03:2880:f10e:83::`), TLS рвётся по SNI, `DoH` у `dns.google`, `1.1.1.1` и
+`cloudflare-dns.com` заблокирован (`scripts/_hf_space_probe.py`, там же
+`httpx.ConnectTimeout` ~30 с) — но через тот же прокси `GET /api/whoami-v2` отвечает `401`
+без токена и `200` (`gafuradm09`) с токеном владельца. Токен владелец создал в браузере
+(fine-grained, пресет Write, имя `ai-factory-l45`; значение живёт только в `.env.real`,
+в репозиторий и в отчёт не попадает), а замер делает `scripts/_hf_space_live.py`:
+`factory deploy real-11` за 3.9 с возвращает `ok=False platform=huggingface
+reason=hf_pro_required`, в логе — «Render отказал (repo_unfetchable); HF: docker-Space
+требует подписку PRO (HTTP 402, бесплатный cpu-basic закрыт):
+{"error":"Static Spaces are free for everyone, but hosting Gradio and Docker Spaces on
+free cpu-basic requires a PRO subscription…"}», токена в логе нет, Space не создан, ни
+push'а, ни опроса стадии не было. Render в этой цепочке отказал раньше по своей причине:
+`POST /v1/services` → `400 passed in repository URL is invalid or unfetchable` (в замере
+не задавался `FACTORY_RENDER_PUBLIC_REPO`, поэтому поехал приватный remote продукта).
+Итог: код L45 готов и подтверждён герметичными тестами
+([`tests/test_backend_hosting.py`](tests/test_backend_hosting.py)), но бесплатным третий
+путь на 2025-12 не является — `POST /api/repos/create` с `sdk: docker` требует PRO;
+бесплатными у HF остались только Static Spaces, а им бэкенд не отдать.
 
 ### Последняя миля публикации: `factory publish`
 
@@ -838,7 +850,7 @@ pytest
 
 Тесты герметичны: [`tests/conftest.py`](tests/conftest.py) на время сессии отключает чтение `.env`, поэтому значения приходят только из `os.environ`, который выставляют сами тесты. Рабочие ключи 2GIS/Yelp и включённый живой поиск в `.env` владельца на прогон не влияют.
 
-Покрыто (1044 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
+Покрыто (1045 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
 
 Изоляция арендаторов — не только файловая (L29): [`tests/test_tenant_isolation.py`](tests/test_tenant_isolation.py) — у гейта и у потока теперь есть владелец, чужой гейт не читается, не решается и не разблокирует действие, чужой поток не читается и не запускается (`PermissionDenied` + `tenant.access_denied` в аудите), глобальный процесс не читает записи тенанта, а `Settings(tenant_id=…)` уводит в `data/tenants/<slug>/` ещё и журнал отправок, каталог деплоя и снапшоты Notion.
 
@@ -885,7 +897,7 @@ Per-project публичный репозиторий для Render (L44): [`tes
 `reason: public_repo_push_failed`, ни одного запроса к Render и токен, вырезанный из
 текста git (`***@`), а с `FACTORY_VERCEL_TOKEN` — падение в serverless.
 
-Контейнер без карты на Hugging Face Spaces (L45): [`tests/test_backend_hosting.py`](tests/test_backend_hosting.py) —
+Docker-контейнер на Hugging Face Spaces (L45): [`tests/test_backend_hosting.py`](tests/test_backend_hosting.py) —
 хост Space склеивается из владельца и имени (`owner-name.hf.space`, только `a-z0-9-`),
 токен остаётся в userinfo push-адреса, `Dockerfile` фабрики отдаёт `EXPOSE 7860`,
 `ENV PORT=7860` и старт командой продукта (без `requirements.txt` — минимальные
@@ -897,7 +909,9 @@ Space (`sdk: docker`, `app_port: 7860`); деплой создаёт Space (`typ
 организацию, когда токен ей принадлежит; отказ токена (401) даёт
 `reason: hf_token_rejected`, упавший push — `hf_space_push_failed` без токена в логе,
 `runtime.stage: RUNTIME_ERROR` останавливает опрос (`hf_space_not_running`, ровно два
-GET), а отказ HF при заданном `FACTORY_VERCEL_TOKEN` уводит бэкенд в serverless
+GET), `402` на `POST /api/repos/create` назван отдельно — `hf_pro_required` с текстом
+про PRO в логе, без push'а и без опроса стадии (17 проверок L45, 73 в файле), а отказ HF
+при заданном `FACTORY_VERCEL_TOKEN` уводит бэкенд в serverless
 (`HF Spaces отказал (hf_space_push_failed)` в логе).
 
 ## Дорожная карта (из спецификации)
@@ -1052,15 +1066,17 @@ GET), а отказ HF при заданном `FACTORY_VERCEL_TOKEN` уводи
   `E   TypeError …` и `FAILED …` до модели не доходили. Теперь `_spec_detail()` чистит вывод
   `strip_warning_noise()` ДО обрезки и отдаёт сигнальные строки (`log_detail`), с откатом на хвост
   очищенного текста, если сигналов нет; фильтры L33/L34 распространены на путь `test_spec` исполнителя
-- [x] **Фаза 3 (контейнер без карты: Hugging Face Spaces, L45)** — после 402 от Render и
+- [x] **Фаза 3 (docker-контейнер: Hugging Face Spaces, L45)** — после 402 от Render и
   лимитов serverless (10 с, `SQLite` в `/tmp`) остался третий путь для продукта с
   бэкендом: docker-контейнер в Space. Фабрика пишет `Dockerfile` (порт 7860) и
   `README.md` с фронтматтером `sdk: docker`, создаёт Space по API, пушит ветку продукта
   в `huggingface.co/spaces/<owner>/<name>`, ждёт `runtime.stage == RUNNING` и отдаёт
   `https://<owner>-<name>.hf.space`; отказы названы (`hf_token_rejected`,
-  `hf_space_push_failed`, `hf_space_not_running`), токен не светится в логе, а с
-  `FACTORY_VERCEL_TOKEN` отказ HF так же уходит в serverless. Живой замер невозможен:
-  `huggingface.co` в этой сети — подменённый DNS + TLS RST по SNI (`scripts/_hf_space_probe.py`)
+  `hf_pro_required`, `hf_space_push_failed`, `hf_space_not_running`), токен не светится
+  в логе, а с `FACTORY_VERCEL_TOKEN` отказ HF так же уходит в serverless. Живой замер
+  2025-12 через системный прокси (`scripts/_hf_space_live.py`): бесплатный аккаунт HF
+  получает `402` на `sdk: docker` — нужна подписка PRO, поэтому бесплатным этот путь не
+  является (Static Spaces бесплатны, но бэкенд в них не отдать)
 - [x] **Фаза 3 (per-project публичный репозиторий для Render, L44)** — Render REST не
   принимает `gitCredentialId` (`GET /v1/git-credentials` → 404), а GitHub App для
   приватного репозитория подключается только руками в дашборде: приватный

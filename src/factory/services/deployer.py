@@ -852,13 +852,17 @@ class Deployer:
         previous: DeployResult | None = None,
         paid: bool = False,
     ) -> DeployResult:
-        """Бэкенд продукта в docker-контейнере Hugging Face Spaces — без карты (L45).
+        """Бэкенд продукта в docker-контейнере Hugging Face Spaces (L45).
 
         Порядок: владелец токена -> найти/создать Space (`sdk: docker`) -> `git
         push` ветки продукта в репозиторий Space -> дождаться `runtime.stage ==
         RUNNING` -> отдать `https://<owner>-<name>.hf.space`. У каждой неудачи
         своя причина (`hf_token_rejected`, `hf_space_create_failed`,
-        `hf_space_push_failed`, `hf_space_not_running`); токен в лог не попадает.
+        `hf_pro_required`, `hf_space_push_failed`, `hf_space_not_running`); токен
+        в лог не попадает.
+
+        Карта тут не нужна, но подписка HF PRO может понадобиться: живой замер
+        2025-12 показал, что бесплатный аккаунт получает `402` на docker-Space.
         """
         readme, dockerfile = self._write_hf_space_files(project_dir, project_id, backend)
         branch = self._git_branch(project_dir) or "main"
@@ -874,12 +878,13 @@ class Deployer:
                     )
                 space_name = hf_space_name(project_id)
                 space_id = f"{namespace}/{space_name}"
-                created, error = self._hf_ensure_space(
+                created, error, reason = self._hf_ensure_space(
                     client, headers, space_id, space_name, namespace, orgs,
                 )
                 if error:
                     return self._hf_failure(
-                        previous, paid, str(readme), backend, "hf_space_create_failed", error,
+                        previous, paid, str(readme), backend, reason or "hf_space_create_failed",
+                        error,
                     )
                 error = self._push_hf_space(
                     project_dir, hf_space_push_url(space_id, self.hf_token), branch,
@@ -964,22 +969,27 @@ class Deployer:
         space_name: str,
         namespace: str,
         orgs: set[str],
-    ) -> tuple[bool, str]:
-        """Найти или создать Space: `(создан, ошибка)` (L45).
+    ) -> tuple[bool, str, str]:
+        """Найти или создать Space: `(создан, ошибка, причина отказа)` (L45).
 
         `GET /api/spaces/<owner>/<name>` 200 -> Space уже есть, перезальём код.
         Иначе создаём `POST /api/repos/create` с `type=space`, `sdk=docker`; для
         организации добавляется её имя, иначе Space уходит в личный аккаунт.
         `FACTORY_HF_PRIVATE=true` делает Space закрытым (тогда `host` не отдаётся
         анонимно, но адрес всё равно наш).
+
+        Живой замер 2025-12: бесплатный аккаунт получает `402` на docker-Space
+        («Static Spaces are free for everyone, but hosting Gradio and Docker
+        Spaces on free cpu-basic requires a PRO subscription») — это отдельная
+        причина `hf_pro_required`, а не «не удалось создать».
         """
         r = client.get(f"{HF_API}/spaces/{space_id}", headers=headers)
         if r.status_code == 200:
-            return False, ""
+            return False, "", ""
         if r.status_code not in (401, 403, 404):
             return False, (
                 f"HF: GET /api/spaces/{space_id} -> HTTP {r.status_code}: {r.text[:200]}"
-            )
+            ), "hf_space_create_failed"
         payload: dict = {
             "type": "space",
             "name": space_name,
@@ -990,13 +1000,20 @@ class Deployer:
             payload["organization"] = namespace
         r = client.post(f"{HF_API}/repos/create", headers=headers, json=payload)
         if r.status_code in (200, 201):
-            return True, ""
+            return True, "", ""
+        if r.status_code == 402:
+            return False, (
+                "HF: docker-Space требует подписку PRO (HTTP 402, бесплатный "
+                f"cpu-basic закрыт): {r.text[:200]}"
+            ), "hf_pro_required"
         if r.status_code in (401, 403):
             return False, (
                 f"HF: создать Space не вышло (HTTP {r.status_code}) — нужен токен с "
                 f"правом write: {r.text[:200]}"
-            )
-        return False, f"HF: POST /api/repos/create -> HTTP {r.status_code}: {r.text[:200]}"
+            ), "hf_space_create_failed"
+        return False, (
+            f"HF: POST /api/repos/create -> HTTP {r.status_code}: {r.text[:200]}"
+        ), "hf_space_create_failed"
 
     @staticmethod
     def _push_hf_space(project_dir: Path, push_url: str, branch: str) -> str:
