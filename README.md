@@ -168,6 +168,15 @@ Netlify/Vercel умеют только статику. Продукт с FastAPI
 - **статика не тронута** — у продукта с бэкендом `netlify.toml`/`vercel.json`
   больше не пишутся (мусор в репозитории), статический путь прежний.
 
+Живой замер L41 на продукте `real-11`: ветка `project/real-11` запушена в приватный
+репозиторий владельца, `factory deploy real-11` отвечает `FAIL platform=render dry=True`,
+`reason: backend_not_hosted` за 4.6 с (Render-ключ не настроен — сеть не трогается вообще);
+`_public_repo_url(FACTORY_GIT_REMOTE_URL)` сжимает настроенный адрес с токеном 92 → 51 символ
+и не оставляет `@` в netloc; `_git_remote()` продукта возвращает чистый
+`https://github.com/gafuradm/ai-factory-projects.git`, а `_git_branch()` — `project/real-11`
+(та самая ветка, куда пушит `ops_node`; в общем `main` лежит статический продукт другого
+потока, и деплой с веткой `main` собрал бы чужой код).
+
 ### Последняя миля публикации: `factory publish`
 
 Раньше одобрение гейта `public_comm` было только половиной действия: черновик
