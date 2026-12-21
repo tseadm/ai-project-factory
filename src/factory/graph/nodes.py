@@ -857,14 +857,16 @@ def qa_node(state: FactoryState, deps: GraphDeps) -> dict:
         if res.escalated_to_owner:
             escalated = True
             # Один гейт эскалации на проект (L18): иначе каждый провал QA
-            # плодил владельцу новый файл в data/real/gates.
+            # плодил владельцу новый файл в data/real/gates. Проект — тот же,
+            # что у остальных гейтов потока (L38): `graph.project_id` это slug
+            # идеи, и эскалация уезжала в список гейтов чужого имени.
             gate = deps.gates.create_or_reopen(
                 gate_type=GateType.HUMAN_ESCALATION,
-                project_id=graph.project_id,
+                project_id=pid,
                 description=res.escalation_reason,
                 unlocks=["manual_fix"],
             )
-            deps.notify.notify_gate(gate.gate_id, graph.project_id, gate.description)
+            deps.notify.notify_gate(gate.gate_id, pid, gate.description)
         outcomes.append(res.__dict__ if hasattr(res, "__dict__") else {"tid": tid})
         if res.candidates:
             swarm.setdefault("qa", {})[tid] = {
@@ -1063,9 +1065,12 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
         # Один гейт эскалации на проект (L18): real-10 породил 81 файл в
         # data/real/gates, потому что каждый цикл верификации создавал новый
         # HUMAN_ESCALATION. Владелец не мог понять, какое решение актуально.
+        # Проект — как у гейтов публикации/отчёта (L38): `graph.project_id`
+        # это slug идеи («barberflow-ai»), и в `factory gate list -p real-11`
+        # эскалация не показывалась — владелец не видел, что поток стоит.
         gate = deps.gates.create_or_reopen(
             gate_type=GateType.HUMAN_ESCALATION,
-            project_id=graph.project_id,
+            project_id=pid,
             description=(
                 f"Независимая верификация не пройдена за {attempt} попыток "
                 f"({len(report.blocking_findings())} блокирующих замечаний) — нужен человек."
@@ -1073,7 +1078,7 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
             context={"report": report.model_dump()},
             unlocks=["manual_fix"],
         )
-        deps.notify.notify_gate(gate.gate_id, graph.project_id, gate.description)
+        deps.notify.notify_gate(gate.gate_id, pid, gate.description)
         # Решение по эскалации уже есть (auto-approve в dev/demo или владелец
         # одобрил раньше) — останавливать поток не за чем: выдаём новый раунд
         # авто-фикса. Живой прогон real-11 (L30): гейт эскалации одобрен, а

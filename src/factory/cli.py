@@ -102,6 +102,7 @@ def resume(
     try:
         out = g.run(thread_id)
         _print_state(out)
+        _print_blocked_gate(g, out)
     finally:
         g.close()
 
@@ -1026,6 +1027,25 @@ def _channel_of(lead: dict) -> str:
     if lead.get("phone"):
         return "phone"
     return "none"
+
+
+def _print_blocked_gate(g: FactoryGraph, state: dict) -> None:
+    """Поток стоит на нерешённом гейте эскалации — сказать это владельцу (L38).
+
+    До этого `factory resume` при pending-гейте молча прогонял раунд
+    верификации и печатал то же состояние: владелец видел «escalated» и не
+    понимал, что от него ждут решения по конкретному гейту.
+    """
+    gate_id = state.get("verification_gate_id") or ""
+    gate = g.gates.load(gate_id) if gate_id else None
+    if gate is None or gate.status.value != "pending":
+        return
+    console.print(
+        f"\n[yellow]Поток ждёт решения владельца по гейту {gate.gate_id}[/yellow]\n"
+        f"  причина: {gate.description[:200]}\n"
+        f"  решить:  factory gate decide {gate.gate_id} --approve "
+        f"(или --reject), затем снова factory resume"
+    )
 
 
 def _print_state(state: dict) -> None:

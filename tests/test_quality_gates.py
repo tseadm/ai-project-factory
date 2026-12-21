@@ -1344,10 +1344,13 @@ def test_repeated_verification_escalation_reuses_one_gate(graph_env):
             "повторная эскалация переоткрывает тот же гейт, а не создаёт новый"
         )
         gates = [
-            item for item in g.deps.gates.list_gates(project_id=graph.project_id)
+            item for item in g.deps.gates.list_gates(project_id=pid)
             if item.gate_type.value == "human_escalation"
         ]
-        assert len(gates) == 1, "на проект — один гейт эскалации"
+        assert len(gates) == 1, "на проект — один гейт эскалации (L38: проект = поток)"
+        assert g.deps.gates.list_gates(project_id=graph.project_id) == [], (
+            "гейт эскалации не уезжает в проект-слаг идеи"
+        )
         assert gates[0].escalations == 1, "повтор зафиксирован в аудите гейта"
         files = list(Path(g.settings.gates_dir).glob("*.json"))
         assert len(files) == 1, f"на диске один файл гейта, а не {len(files)}"

@@ -15,7 +15,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
 
 from factory.config import Settings, get_settings, get_tenant_settings
-from factory.domain.gate import GateType, PermissionDenied
+from factory.domain.gate import GateStatus, GateType, PermissionDenied
 from factory.domain.task import TaskGraph
 from factory.graph.nodes import (
     design_node,
@@ -569,6 +569,16 @@ class FactoryGraph:
                 if result.get("ok") and not result.get("already"):
                     return self.get_state(thread_id)
             st = self._resume_after_escalation(config, st)
+            pending_escalation = self._pending_escalation(st)
+            if pending_escalation:
+                # L38: resume при нерешённом гейте эскалации — no-op. Раньше он
+                # молча прогонял раунд верификации (real-11: 191 с, +$0.03) и
+                # возвращал то же состояние — владелец платил за пустой запуск.
+                logger.info(
+                    "Поток %s ждёт решения владельца по гейту %s — resume не запускаю",
+                    thread_id, pending_escalation,
+                )
+                return st
             if st.get("phase") == "monitoring":
                 return st
             gate_id = st.get("kill_continue_gate_id") or ""
@@ -620,6 +630,21 @@ class FactoryGraph:
         self.graph.update_state(config, reset)
         logger.info("Эскалация %s одобрена — выдан новый цикл авто-фикса", gate_id)
         return {**st, **reset}
+
+    def _pending_escalation(self, st: dict) -> str:
+        """ID гейта эскалации, который ещё ждёт решения владельца (иначе "").
+
+        Продолжать поток может только решение владельца: `_resume_after_escalation`
+        и авто-раунд срабатывают на APPROVED-гейт. Пока он pending, любой запуск
+        графа — это повторная верификация впустую и тот же самый `escalated`.
+        """
+        gate_id = st.get("verification_gate_id") or ""
+        if not gate_id:
+            return ""
+        gate = self.gates.load(gate_id)
+        if gate is None:
+            return ""
+        return gate_id if gate.status == GateStatus.PENDING else ""
 
     def _raw_state(self, thread_id: str) -> dict:
         """Состояние потока без проверки владельца (пустой dict, если потока нет)."""
