@@ -499,7 +499,13 @@ def test_transient_disk_io_error_is_retried_once(monkeypatch, tmp_path):
     assert result.ok, "валидная задача не должна падать из-за disk I/O error"
 
 
-def test_real_assertion_failure_is_not_retried(monkeypatch, tmp_path):
+def test_real_assertion_failure_is_confirmed_and_still_blocking(monkeypatch, tmp_path):
+    """L35: красный подтверждается повтором, но подтверждённый — блокирует.
+
+    Раньше такой провал вообще не перепроверялся; теперь повтор отличает
+    плавающие тесты (real-11: `salon.db` давал то 49 passed, то 6 падений) от
+    настоящей поломки. Настоящая поломка воспроизводится — задача падает.
+    """
     calls: list[str] = []
 
     def fake(workdir, timeout, command):  # noqa: ANN001, ANN202
@@ -507,14 +513,16 @@ def test_real_assertion_failure_is_not_retried(monkeypatch, tmp_path):
         return ProjectCheckResult(
             ok=False, kind="pytest", command=command, returncode=1,
             detail="tests/test_voice_parser.py:55: AssertionError",
+            failed=("tests/test_voice_parser.py::test_command",),
         )
 
     monkeypatch.setattr(project_check, "_run_pytest_once", fake)
 
     result = project_check._check_pytest(tmp_path, 10.0)
 
-    assert len(calls) == 1, "настоящий красный тест не перезапускаем"
+    assert len(calls) == 2, "красный подтверждается ровно одним повтором"
     assert not result.ok
+    assert not result.flaky, "воспроизводимый провал — не «плавающие тесты»"
 
 
 # ------------------- обрезанный ответ модели (real-10, T3, L12)

@@ -190,10 +190,24 @@ class IndependentVerifier(Agent):
                 detail=(log or "pytest не запустился")[-500:],
             ))
         elif rc != 0 and not no_tests:
-            report.findings.append(Finding(
-                area="functional", severity="critical",
-                title="CI-тесты падают", detail=(log or "<пустой лог>")[-1500:],
-            ))
+            if self._confirm_flaky_ci(rc) is not None:
+                # L35: тот же код, другой вердикт -> плавающие тесты.
+                report.checks_run.append("pytest:flaky")
+                report.findings.append(Finding(
+                    area="functional", severity="warning",
+                    title="CI нестабилен (плавающие тесты)",
+                    detail=(
+                        "первый прогон красный, повторный зелёный на том же коде: "
+                        "тесты зависят от порядка запуска или от остаточного "
+                        "состояния в рабочем каталоге — это не регрессия задачи\n"
+                        + (log or "<пустой лог>")[-800:]
+                    ),
+                ))
+            else:
+                report.findings.append(Finding(
+                    area="functional", severity="critical",
+                    title="CI-тесты падают", detail=(log or "<пустой лог>")[-1500:],
+                ))
         elif no_tests:
             report.findings.append(Finding(
                 area="functional", severity="info",
@@ -228,6 +242,23 @@ class IndependentVerifier(Agent):
                 # grep по файлу и т.п.). Без неё верификатор судит React-проект
                 # по pytest и выдаёт ложные error.
                 self._check_task_test_spec(report, task, runs.get(task.task_id))
+
+    def _confirm_flaky_ci(self, rc: int) -> tuple[int, str] | None:
+        """Перепроверить красный CI один раз (L35).
+
+        Живой прогон real-11: `salon.db` в рабочем каталоге переживал прогоны, и
+        один и тот же код давал то «49 passed», то шесть падений `test_analytics`
+        (`no such table: appointments`). Фабрика считала это регрессией задачи и
+        жгла задачи-фиксы CI впустую. Повторный зелёный прогон на том же коде —
+        плавающие тесты: находка остаётся, но помечается предупреждением.
+        """
+        if rc in (0, 5, -1):
+            return None
+        rc2, log2 = self._run_tests()
+        if rc2 == 0:
+            logger.warning("CI верификатора плавает: красный -> зелёный (%s)", log2[-200:])
+            return rc2, log2
+        return None
 
     def _check_project_dod(self, report: VerificationReport) -> None:
         """DoD проекта: синтаксис всех .py и «жёсткий» линт (ruff).

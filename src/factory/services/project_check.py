@@ -14,6 +14,11 @@
 
 Проверки намеренно не пишут в рабочую копию: `PYTHONDONTWRITEBYTECODE=1`,
 `-p no:cacheprovider`, компиляция — через `compile()` в память.
+
+Сам вердикт тоже обязан быть детерминированным: pytest бежит по ЗАКОММИЧЕННОМУ
+дереву (остаточные SQLite-артефакты рабочего каталога на время прогона уносятся
+в сторону), а красный результат перепроверяется один раз — «красно → зелёный»
+на одном и том же коде означает плавающие тесты, а не регрессию задачи (L35).
 """
 
 from __future__ import annotations
@@ -25,6 +30,8 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -152,6 +159,9 @@ class ProjectCheckResult:
     detail: str = ""
     env_issue: bool = False
     failed: tuple[str, ...] = ()
+    # L35: результат CI не воспроизводится (плавающие тесты: «красно → зелёный»
+    # или разный набор падений на одном коде). Не регрессия задачи.
+    flaky: bool = False
 
     def signature(self) -> str:
         """Короткая подпись состояния: по ней отличаем регрессию от «как было».
@@ -402,21 +412,102 @@ def _is_transient_pytest(detail: str) -> bool:
     return any(marker in low for marker in TRANSIENT_MARKERS)
 
 
-def _check_pytest(workdir: Path, timeout: float) -> ProjectCheckResult:
-    """Провал pytest с транзиентной ошибкой перепроверяется один раз.
+# L35: суффиксы файлов-артефактов состояния (локальная БД продукта). Живой прогон
+# real-11: `salon.db` переживал прогоны CI — с таблицами от предыдущего запуска
+# сюита была зелёной, без них красной, и один и тот же код получал два вердикта.
+_STATE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 
-    Один и тот же набор тестов на одном и том же коде: если «disk I/O error»
-    не повторился — это был сбой окружения, и объявлять регрессию нельзя.
+
+def _untracked_state_files(workdir: Path) -> list[Path]:
+    """Незакоммиченные (в т. ч. игнорируемые) SQLite-артефакты в корне проекта."""
+    found: list[Path] = []
+    for extra in ([], ["--ignored", "--exclude-standard"]):
+        try:
+            proc = subprocess.run(
+                ["git", "ls-files", "--others", *extra],
+                cwd=workdir, capture_output=True, text=True, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0:
+            continue
+        for line in proc.stdout.splitlines():
+            rel = line.strip()
+            if not rel or "/" in rel:
+                continue
+            path = workdir / rel
+            if path.suffix.lower() in _STATE_SUFFIXES and path.is_file():
+                found.append(path)
+    return list(dict.fromkeys(found))
+
+
+@contextmanager
+def _pristine_state(workdir: Path) -> Iterator[None]:
+    """Спрятать остаточные артефакты состояния на время прогона pytest.
+
+    CI судит ЗАКОММИЧЕННОЕ дерево: недокоммиченная локальная БД — не часть
+    продукта, и её содержимое не должно менять вердикт. Исходные файлы
+    возвращаются на место, следы прогона не сохраняются.
+    """
+    saved: list[tuple[Path, Path]] = []
+    try:
+        for path in _untracked_state_files(workdir):
+            backup = path.with_name(path.name + ".factory-ci-bak")
+            try:
+                path.replace(backup)
+            except OSError:
+                continue
+            saved.append((path, backup))
+        yield
+    finally:
+        for path, backup in saved:
+            try:
+                if path.exists():
+                    path.unlink()  # то, что насоздавали тесты, в работу не берём
+                backup.replace(path)
+            except OSError:
+                continue
+
+
+def _check_pytest(workdir: Path, timeout: float) -> ProjectCheckResult:
+    """Красный pytest подтверждается повторным прогоном на том же коде (L35).
+
+    Три исхода повторной проверки:
+      * зелёный — тесты плавают, это НЕ регрессия задачи (`ok=True, flaky=True`);
+      * красный с тем же набором падений — настоящая поломка;
+      * красный с другим набором — тоже нестабильность (`flaky=True`), но
+        находка остаётся блокирующей: тесты падают, чинить надо.
+    Транзиентный сбой окружения (`disk I/O error`) перепроверяется так же
+    одним повтором, но красный после повтора — уже не приговор.
     """
     command = "pytest -q"
-    result = _run_pytest_once(workdir, timeout, command)
-    if result.ok or not _is_transient_pytest(result.detail):
-        return result
-    logger.warning(
-        "pytest упал транзиентно (%s) — перезапускаю один раз",
-        result.detail[-200:].replace("\n", " "),
-    )
-    return _run_pytest_once(workdir, timeout, command)
+    first = _run_pytest_once(workdir, timeout, command)
+    if first.ok or first.env_issue:
+        return first
+    transient = _is_transient_pytest(first.detail)
+    if transient:
+        logger.warning(
+            "pytest упал транзиентно (%s) — перезапускаю один раз",
+            first.detail[-200:].replace("\n", " "),
+        )
+    second = _run_pytest_once(workdir, timeout, command)
+    if second.ok:
+        logger.warning("pytest плавает: первый прогон красный, повторный зелёный")
+        return ProjectCheckResult(
+            ok=True, kind="pytest", command=command, returncode=second.returncode,
+            detail=(
+                "тесты плавают: первый прогон красный, повторный зелёный на том же "
+                f"коде — это не регрессия задачи\n{first.detail[-800:]}"
+            ),
+            flaky=True,
+        )
+    if not transient and first.failed and second.failed != first.failed:
+        logger.warning("набор падающих тестов меняется между прогонами")
+        return ProjectCheckResult(
+            ok=False, kind="pytest", command=command, returncode=second.returncode,
+            detail=second.detail, failed=second.failed, flaky=True,
+        )
+    return second
 
 
 def _run_pytest_once(
@@ -430,10 +521,12 @@ def _run_pytest_once(
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{workdir}{os.pathsep}{existing}" if existing else str(workdir)
     try:
-        proc = subprocess.run(
-            args, cwd=workdir, capture_output=True, text=True,
-            timeout=timeout, env=env,
-        )
+        # `_pristine_state` — прогон идёт по закоммиченному дереву (L35).
+        with _pristine_state(workdir):
+            proc = subprocess.run(
+                args, cwd=workdir, capture_output=True, text=True,
+                timeout=timeout, env=env,
+            )
     except subprocess.TimeoutExpired:
         return ProjectCheckResult(
             ok=True, kind="pytest", command=command, returncode=-1,
