@@ -61,6 +61,10 @@ BACKEND_START = {
     "fastapi": "uvicorn {module}:{var} --host 0.0.0.0 --port $PORT",
     "flask": "gunicorn {module}:{var} --bind 0.0.0.0:$PORT",
 }
+# Логин/токен в URL remote (`https://<token>@github.com/o/r.git`) — это секрет.
+# `FACTORY_GIT_REMOTE_URL` задаётся именно так, чтобы push работал без спроса
+# пароля, а Render получает `repo` в теле запроса: токен туда уходить не должен (L41).
+_REPO_CREDENTIALS_RE = re.compile(r"(https?://)[^/@\s]+@")
 
 
 @dataclass
@@ -344,7 +348,7 @@ class Deployer:
         Render собирает сервис из git-репозитория, поэтому без публичного
         remote деплой невозможен — об этом честно пишем в лог, а не выдумываем URL.
         """
-        repo = self._git_remote(project_dir)
+        repo = self._public_repo_url(self._git_remote(project_dir))
         if not repo:
             return DeployResult(
                 ok=False, platform="render", paid=paid, manifest_path=str(manifest),
@@ -507,6 +511,16 @@ class Deployer:
         except (subprocess.TimeoutExpired, FileNotFoundError):
             return ""
         return r.stdout.strip() if r.returncode == 0 else ""
+
+    @staticmethod
+    def _public_repo_url(repo: str) -> str:
+        """URL репозитория без логина/токена: Render собирает по публичному адресу (L41).
+
+        Remote продукта часто содержит токен (`https://x-access-token:ghp_...@github.com`),
+        а поле `repo` уходит в тело `POST /v1/services` — секрет не должен покидать машину.
+        Прочие формы (ssh `git@github.com:o/r.git`, чистый https) остаются как есть.
+        """
+        return _REPO_CREDENTIALS_RE.sub(r"\1", repo) if repo else repo
 
     @staticmethod
     def _git_branch(project_dir: Path) -> str:

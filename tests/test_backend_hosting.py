@@ -253,6 +253,47 @@ def test_render_deploy_creates_free_service_and_returns_url(tmp_path, render_cli
     assert any(c[1].endswith("/services/srv-1/deploys") for c in render_client.calls)
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "https://x-access-token:ghp_secret@github.com/owner/proj.git",
+            "https://github.com/owner/proj.git",
+        ),
+        ("https://ghp_secret@github.com/owner/proj.git", "https://github.com/owner/proj.git"),
+        ("https://github.com/owner/proj.git", "https://github.com/owner/proj.git"),
+        ("git@github.com:owner/proj.git", "git@github.com:owner/proj.git"),
+        ("", ""),
+    ],
+)
+def test_public_repo_url_strips_credentials(raw, expected):
+    """L41: логин/токен вырезается из URL, форма адреса не меняется."""
+    assert Deployer._public_repo_url(raw) == expected
+
+
+def test_render_service_is_created_without_token_in_repo(tmp_path, render_client, monkeypatch):
+    """L41: токен из remote не уходит в тело `POST /services` и в вызовы Render."""
+    root = tmp_path / "projects"
+    _fastapi_project(root)
+    monkeypatch.setattr(
+        Deployer,
+        "_git_remote",
+        staticmethod(
+            lambda project_dir: "https://x-access-token:ghp_secret@github.com/owner/proj.git"
+        ),
+    )
+    d = Deployer(
+        workdir_root=root, render_api_key="rnd_tok", deploy_dir=tmp_path / "deploy"
+    )
+    d.deploy("proj")
+
+    created = [c for c in render_client.calls if c[0] == "POST" and c[1].endswith("/services")]
+    assert created, "сервис должен создаваться"
+    body = created[0][2]
+    assert body["repo"] == "https://github.com/owner/proj.git"
+    assert "ghp_secret" not in json.dumps(render_client.calls)
+
+
 def test_render_deploy_reuses_existing_service(tmp_path, render_client):
     root = tmp_path / "projects"
     _fastapi_project(root)
