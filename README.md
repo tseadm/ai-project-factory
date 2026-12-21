@@ -269,6 +269,23 @@ not found» (публичного репозитория проекта ещё �
 Payment information is required`), то есть после создания публичного репо остаётся только
 карта в аккаунте Render — до неё сервис не создаётся даже для публичного кода.
 
+Повторный живой замер L44 после того, как публичный репозиторий
+`https://github.com/gafuradm/real-11` создан (ветка `project/real-11`, 41 файл, коммит
+`9f53de1`; секретов и `salon.db` в ветке нет — проверено `git grep` по токенам и именам):
+`factory deploy real-11` отвечает `ok=False platform=render reason=render_billing_required`
+за 5.9 с, лог — «Render требует карту в аккаунте (HTTP 402) — даже для free-плана», push
+ветки в публичный репо прошёл (причина отказа — уже биллинг, а не `public_repo_push_failed`),
+токена в логе нет, `GET /v1/services` до и после — пустой список: `POST /v1/services` был
+один и отклонён по оплате. Отдельная проверка того же репо мимо фабрики
+(`POST /v1/services` с `repo: https://github.com/gafuradm/real-11.git`, `branch:
+project/real-11`) даёт тот же `HTTP 402`, тогда как приватный репозиторий давал
+`400 repository URL is invalid or unfetchable` — значит проверка `repo` на публичном
+репозитории проекта пройдена, и единственный оставшийся блокер — карта в Render.
+Замечание по сети: из этого окружения `github.com:443` отвечает нестабильно (первый push
+упал с `Empty reply from server` за 62 с, `git ls-remote` через HTTPS то висит, то
+отдаёт ветку), поэтому ветка была запушена и по SSH (`~/.ssh/gafuradm_key`), а следующий
+`factory deploy` прошёл уже по HTTPS.
+
 Живой замер L45 (Hugging Face Spaces) с этой машины невозможен, и это измерено, а не
 предположено (`scripts/_hf_space_probe.py`): `huggingface.co` отдаётся подменённым DNS
 (`118.193.240.37` и IPv6-префикс Facebook `2a03:2880:f10e:83::` — день прогона), а запрос
