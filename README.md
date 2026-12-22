@@ -334,6 +334,64 @@ serverless: `Render отказал (render_billing_required) -> serverless
 dpl_F5kmigB3NTGZtJCtpQCPRJPimxjA: app.main:app через api/index.py, files=44, skipped=1`,
 `OK platform=vercel dry=False`, 25.7 с, URL тот же `https://real-11.vercel.app`.
 
+Живой замер L46 (2025-12): дефект корня и эскалация `gate-real-11-031620-2c5339`
+закрыты владельцем — «даю разрешение на гейт и задачи T8–T12/T8, T33, T36, T38».
+Правки в продукте (ветка `project/real-11`, коммит `309cbf4`):
+
+- **корень `/`** — [`app/main.py`](data/real/projects/real-11/app/main.py) поднимает
+  роутеры, `StaticFiles` на `/static` и корневые страницы: `GET /` и
+  `GET /static/index.html` отдают панель **под токеном** (`Authorization: Bearer …`
+  или `?token=…`, иначе `401`), `GET /booking` — публичная страница записи клиента;
+  ассеты в `index.html`/`booking.html` переведены на абсолютные `/static/...`, чтобы
+  страница работала и с корня, и с `/booking`;
+- **T8** — [`sync_appointment_to_calendar()`](data/real/projects/real-11/app/services/calendar_sync.py)
+  (событие с `timezone` салона, `False` без OAuth-токена),
+  [`create_deposit_payment()`](data/real/projects/real-11/app/services/payments.py)
+  (`payment_url` из ЮKassa, `{'error': …}` при отказе) и
+  `POST /api/payments/callback` в [`app/routers/payments.py`](data/real/projects/real-11/app/routers/payments.py)
+  (проверка `X-Signature` HMAC-SHA256 → `403` при неверной подписи, идемпотентность
+  по `payment_id` через `IdempotencyKey`, `deposit_paid=True`);
+- **T9** — `main.py`: FastAPI + 4 роутера + `static/` + CORS из `Settings`
+  (`CORS_ORIGINS`) + `/health`;
+- **T10** — [`app/services/scheduler.py`](data/real/projects/real-11/app/services/scheduler.py):
+  `schedule_reminders()` шлёт переподтверждения за 24 ч и за 2 ч с флагами
+  `reminder_sent_24h/2h`, старт/стоп повешен на `startup`/`shutdown` в `main.py`;
+- **T11** — `Authorization: Bearer <AUTH_TOKEN>:<salon_id>`, PATCH статуса и дашборд
+  без токена → `401`, `dashboard.js` передаёт токен из `localStorage`/URL;
+- **T12** — `salon_id` берётся из токена ([`app/services/tenancy.py`](data/real/projects/real-11/app/services/tenancy.py)),
+  все запросы аналитики/списков/платежей фильтруются по салону, чужой `appointment_id`
+  → `404`, записи без `salon_id` мигрируют в салон по умолчанию, `AppointmentCreate/Out`
+  несут `salon_id`;
+- **T33/T36/T38** — `tests/test_integrations.py` создан (контракт `TaskGraph.contracts`).
+
+Проверка продукта: `/Users/aleighdinara/miniforge3/bin/python -m pytest -q` →
+`103 passed`, `ruff check --select "E9,F63,F7,F82,F811,F821,F822,F823"` → «All checks
+passed!». `state.json` продукта: 39/39 задач `done`, прогресс `100.0%`.
+
+Передеплой штатной командой `factory deploy real-11` (Render → `render_billing_required`):
+`OK platform=vercel dry=False`, `dpl_AYKfweNSbd1SF6QwwFRGQUL1qGoj`, `files=52,
+skipped=0`, URL `https://real-11.vercel.app`. Живая проверка через системный прокси
+машины (`127.0.0.1:12450`):
+
+| запрос | ответ |
+|---|---|
+| `GET /health` | `200 {"status":"ok"}` |
+| `GET /` | `401 {"detail":"Dashboard requires a token: …"}` |
+| `GET /?token=…` | `200` (HTML панели) |
+| `GET /booking` | `200` (публичная страница записи) |
+| `GET /static/css/style.css`, `/static/js/dashboard.js` | `200` |
+| `GET /api/analytics/summary` | `401` без токена, `200 {"salon_id":1,"total":0,…}` с токеном |
+| `GET /api/appointments?date=…` | `401` без токена, `200 []` с токеном |
+| `GET /static/index.html` | `200` **без** токена — см. ниже |
+
+Честные ограничения этого стенда (не лечатся кодом продукта):
+Vercel отдаёт существующие файлы сборки **до** `rewrites`, поэтому
+`/static/index.html` на serverless-стенде открывается и без токена — проверка токена
+работает на `/` и на всех `/api/...`, а не на файле статики; 10-секундный лимит
+функции и SQLite в `/tmp` (база теряется между инстансами) — стенд демонстрационный;
+шедулер напоминаний на serverless не живёт (`SCHEDULER_ENABLED=False`), он
+поднимается только в процессе с постоянным циклом (Render/Docker/локальный uvicorn).
+
 ### Последняя миля публикации: `factory publish`
 
 Раньше одобрение гейта `public_comm` было только половиной действия: черновик
