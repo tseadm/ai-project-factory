@@ -328,7 +328,11 @@ push'а, ни опроса стадии не было. Render в этой цеп
 приложения продукта нет корневого роута (`app/main.py` поднимает только `/health` и
 роутеры `/api/...`): это дефект продукта, а не деплоя, и владельцу он назван отдельно.
 Отсюда порядок площадок для бесплатного аккаунта: Render (нужна карта) → HF (нужна PRO) →
-Vercel serverless (работает).
+Vercel serverless (работает). В рабочем `.env.real` ветка HF выключена (`FACTORY_HF_TOKEN`
+пуст, значение токена лежит в комментарии рядом), поэтому деплой идёт сразу Render →
+serverless: `Render отказал (render_billing_required) -> serverless
+dpl_F5kmigB3NTGZtJCtpQCPRJPimxjA: app.main:app через api/index.py, files=44, skipped=1`,
+`OK platform=vercel dry=False`, 25.7 с, URL тот же `https://real-11.vercel.app`.
 
 ### Последняя миля публикации: `factory publish`
 
