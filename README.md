@@ -392,6 +392,82 @@ Vercel отдаёт существующие файлы сборки **до** `r
 шедулер напоминаний на serverless не живёт (`SCHEDULER_ENABLED=False`), он
 поднимается только в процессе с постоянным циклом (Render/Docker/локальный uvicorn).
 
+Живой замер L47 (2025-12): контракты `TaskGraph.contracts` доведены до кода, а поток
+`real-11` пропущен через оставшиеся фазы пайплайна. Правки в продукте (ветка
+`project/real-11`, коммит `614a14d`):
+
+- **честный лист ожидания** — модели `Waitlist` и `AuditLog` (плюс отдельная таблица
+  `MessengerIdentity`, чтобы существующие БД получали её через `create_all` без
+  миграции колонок) в [`app/models.py`](data/real/projects/real-11/app/models.py),
+  роутер [`app/routers/waitlist.py`](data/real/projects/real-11/app/routers/waitlist.py)
+  (`POST /api/waitlist` → `201` + запись аудита, `GET /api/waitlist` — только свой салон
+  из токена, фильтр `status`, `400` на неизвестный статус, `404` на чужого мастера/салон,
+  `400` без телефона или `client_id`), схемы `WaitlistCreate/WaitlistOut`
+  (`desired_at` принимается как алиас `desired_time`), `waitlist`/`audit_logs`
+  добавлены в `SCOPED_TABLES`;
+- **вебхуки мессенджеров** — `POST /api/webhooks/telegram` и `/whatsapp` в
+  [`app/routers/webhooks.py`](data/real/projects/real-11/app/routers/webhooks.py):
+  понимают и плоский `{user_id, text}`, и вложенный Telegram-апдейт, на мусорное тело
+  отвечают `200` (мессенджеру не `500`); функции из контракта в
+  [`app/services/ai_bot.py`](data/real/projects/real-11/app/services/ai_bot.py):
+  `handle_incoming_message()`, `get_or_create_client_by_messenger_id()`,
+  `reconfirm_appointment()`, `reschedule_appointment()` (сбрасывает флаги напоминаний),
+  `notify_waitlist_on_cancel()` (первая `waiting`-заявка того же мастера/услуги →
+  `notified`);
+- **честные напоминания** — [`app/services/reminders.py`](data/real/projects/real-11/app/services/reminders.py):
+  `send_reminder(appointment_id, channel) -> bool` и `deliver_notification()` реально
+  POST-ят в Telegram Bot API / WhatsApp Cloud API, а без токена возвращают
+  `sent=False` с причиной (`token_configured`, `reason`) вместо прежнего фальшивого
+  `"sent": True`; [`schedule_reminders()`](data/real/projects/real-11/app/services/scheduler.py)
+  ставит флаг `reminder_sent_24h/2h` только когда отправка действительно прошла
+  и считает `not_sent`;
+- **контракты аналитики и настроек** — `GET /api/analytics/summary` отдаёт и старые,
+  и контрактные ключи (`total_appointments`, `confirmed_count`, `no_show_count`,
+  `load_by_master[{master_id, name, count}]`) в
+  [`app/routers/analytics.py`](data/real/projects/real-11/app/routers/analytics.py);
+  у `Appointment` появился алиас `start_time`; в `Settings` добавлены
+  `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `GOOGLE_CREDENTIALS`
+  ([`google_credentials()`](data/real/projects/real-11/app/services/calendar_sync.py)
+  берёт `GOOGLE_OAUTH_TOKEN or GOOGLE_CREDENTIALS`);
+- **тесты** — `tests/test_waitlist.py` переписан на строгие проверки (`201/404/401/400`,
+  изоляция салонов, аудит-запись), `tests/test_messengers.py` проверяет сигнатуры
+  контракта и честную отправку (в том числе отказ шлюза и сетевую ошибку),
+  `tests/test_ai_bot.py` — 17 тестов, новый `tests/test_webhooks_messengers.py`,
+  плюс контрактные проверки в `tests/test_analytics.py` и `tests/test_models.py`.
+
+Проверка продукта: `pytest -q` → `149 passed`, `ruff check --isolated --select
+"E9,F63,F7,F82,F811,F821,F822,F823" .` → «All checks passed!».
+
+`state.json` продукта приведён в порядок по факту, а не на слово: все 25 уникальных
+`test_spec` из `task_graph` прогнаны реально (`pytest` по файлам и `test -f/-d`) —
+0 падений, 39/39 задач `test_result='pass'`, старые `error_log` очищены, прогресс
+`100.0%`.
+
+`factory resume --thread real-11` (`.env.real`, лог `/tmp/resume_real11.log`) прошёл
+оставшиеся фазы до конца: `verification` → вердикт `passed`, `findings=0`;
+`ops` — код запушен в GitHub, лиды собраны (5 через 2gis, зеркала Overpass лежали,
+GoatCounter отдал 404); `growth` → `publish` (гейт `public_comm` ещё не решён,
+публикация пропущена) → `reporting` → `feedback` (петля пуста) → `strategy`
+(цикл 1, `action=iterate`). Итог состояния: `phase=done`, `verification_passed=True`,
+`autofix_rounds=0`, `escalation_rounds=0`, метрики `dau=0, conversion=0.0, mrr=10.0,
+retention=1.0`. Отчёт: качество `90.0/100` с штрафом «деплой не удался (-10)»,
+расход LLM `$1.2201` (224 запроса, 2 050 939 токенов), стадия `pre_seed → seed`.
+
+Честная оговорка про деплой в этом прогоне: шаг `ops` шёл без прокси, и
+`Vercel: настройки проекта real-11: [Errno 60] Operation timed out` →
+`deploy_url=None` в состоянии (отсюда и штраф −10), хотя сам продукт живой на
+`https://real-11.vercel.app` с L46; повторный `factory deploy real-11` с
+`HTTPS_PROXY/HTTP_PROXY=http://127.0.0.1:12450` вернёт URL в запись. Ещё одно
+предупреждение прогона: «Верификатор openrouter упал: провайдер не настроен или
+отключён» — на вердикт не повлияло.
+
+Два новых гейта ждут **решения владельца** (оба `pending`, я их не решал):
+
+| гейт | тип | что разблокирует |
+|---|---|---|
+| `gate-real-11-010330-26b34a` | `public_comm` | `publish:telegram`, `publish:producthunt` — публикация черновика «BarberFlow AI — запись и напоминания на автопилоте» |
+| `gate-real-11-010332-5d4c1f` | `kill_continue` | `continue_project` — рекомендация `continue` (уверенность 0.9), окно наблюдения 0/7 дней |
+
 ### Последняя миля публикации: `factory publish`
 
 Раньше одобрение гейта `public_comm` было только половиной действия: черновик
