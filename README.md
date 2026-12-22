@@ -461,12 +461,25 @@ retention=1.0`. Отчёт: качество `90.0/100` с штрафом «де
 предупреждение прогона: «Верификатор openrouter упал: провайдер не настроен или
 отключён» — на вердикт не повлияло.
 
-Два новых гейта ждут **решения владельца** (оба `pending`, я их не решал):
+Два новых гейта прогон оставил `pending` — их решил **владелец** («двум гейтам даю
+разрешение»), оба одобрены (`decided_by=cli-owner`, комментарий с датой и причиной
+в `decision.comment`):
 
-| гейт | тип | что разблокирует |
-|---|---|---|
-| `gate-real-11-010330-26b34a` | `public_comm` | `publish:telegram`, `publish:producthunt` — публикация черновика «BarberFlow AI — запись и напоминания на автопилоте» |
-| `gate-real-11-010332-5d4c1f` | `kill_continue` | `continue_project` — рекомендация `continue` (уверенность 0.9), окно наблюдения 0/7 дней |
+| гейт | тип | решение | что разблокировал |
+|---|---|---|---|
+| `gate-real-11-010330-26b34a` | `public_comm` | `approved` | `publish:telegram`, `publish:producthunt` — публикация черновика «BarberFlow AI — запись и напоминания на автопилоте» |
+| `gate-real-11-010332-5d4c1f` | `kill_continue` | `approved` | `continue_project` — рекомендация `continue` (уверенность 0.9), окно наблюдения 0/7 дней |
+
+Что произошло после решений:
+
+- `factory gate decide gate-real-11-010330-26b34a --approve` сразу выполнил последнюю
+  милю (`publish_from_gate`): черновик ушёл в Telegram (`telegram — отправлено (id 71)`),
+  Product Hunt — только launch-пакет на диске (`token_verified`, Submit жмёт владелец:
+  у API v2 нет mutation создания поста), письма 5 лидам не отправлены
+  (`channel_unsupported` — у них нет unlock `send_to_customer:<lead_id>`);
+- `factory resume --thread real-11` применил решение KILL_CONTINUE:
+  `KILL_CONTINUE gate-real-11-010332-5d4c1f -> phase=monitoring`, LLM не вызывался
+  (прогон завершается на обработчике решения), прогресс остался `39/39`, `100.0%`.
 
 ### Последняя миля публикации: `factory publish`
 
