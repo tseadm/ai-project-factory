@@ -453,11 +453,23 @@ GoatCounter отдал 404); `growth` → `publish` (гейт `public_comm` ещ
 retention=1.0`. Отчёт: качество `90.0/100` с штрафом «деплой не удался (-10)»,
 расход LLM `$1.2201` (224 запроса, 2 050 939 токенов), стадия `pre_seed → seed`.
 
-Честная оговорка про деплой в этом прогоне: шаг `ops` шёл без прокси, и
-`Vercel: настройки проекта real-11: [Errno 60] Operation timed out` →
-`deploy_url=None` в состоянии (отсюда и штраф −10), хотя сам продукт живой на
-`https://real-11.vercel.app` с L46; повторный `factory deploy real-11` с
-`HTTPS_PROXY/HTTP_PROXY=http://127.0.0.1:12450` вернёт URL в запись. Ещё одно
+Честная оговорка про деплой в этом прогоне: шаг `ops` шёл без прокси и упал —
+`Render отказал (no_owner)`, затем `serverless Vercel: деплой не готов
+(POST_ERROR) deploy error: [Errno 60] Operation timed out`, поэтому в состоянии
+`deploy_result.ok=false`, `reason=vercel_build_failed`, `url=''`, `live_url=None`
+(отсюда и штраф −10). Тот же деплой руками с прокси (`HTTPS_PROXY/HTTP_PROXY=
+http://127.0.0.1:12450`, `factory deploy real-11`) прошёл штатно:
+`Render отказал (render_billing_required) -> serverless
+dpl_21btqnC44fQuz7UMxuzW74ccRuLJ: app.main:app через api/index.py, files=58,
+skipped=0`, `OK platform=vercel dry=False`, URL `https://real-11.vercel.app`.
+Живая проверка новой сборки через прокси: `/health` → `200`, `/api/waitlist/health`
+→ `200` (до передеплоя был `404` — стенд был на L46), `/api/webhooks/health` → `200`,
+`/booking` и `/static/index.html` → `200`, `/` без токена → `401`,
+`POST /api/waitlist` без `desired_time` → `422` (валидация новой схемы),
+с валидным телом → `404 {"detail":"Master not found"}` (в serverless-БД `/tmp`
+мастеров нет — честный ответ, а не 500). Оговорка: `factory deploy` сам в состояние
+потока не пишет — `deploy_result` в чекпоинте остаётся от прогона `ops`
+(`ok=false`, `url=''`), URL живёт в выводе команды и в этом разделе. Ещё одно
 предупреждение прогона: «Верификатор openrouter упал: провайдер не настроен или
 отключён» — на вердикт не повлияло.
 
