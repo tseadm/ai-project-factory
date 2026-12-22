@@ -155,7 +155,9 @@ Netlify/Vercel умеют только статику. Продукт с FastAPI
   или `FACTORY_HF_TOKEN` отказ честным уже не является: бэкенд уходит в serverless
   (L43) или в docker-контейнер Spaces (L45). Карты не требует только serverless:
   бесплатный аккаунт HF на `sdk: docker` отвечает `402` («Docker Spaces on free
-  cpu-basic requires a PRO subscription»), и это названо `reason: hf_pro_required`;
+  cpu-basic requires a PRO subscription»), и это названо `reason: hf_pro_required` —
+  поэтому фактический бесплатный путь бэкенда сейчас Render → serverless Vercel
+  (живой замер 2025-12: `platform=vercel`, продукт `real-11` отвечает 200);
 - **реальный деплой** — с ключом: `GET /v1/owners` (или `FACTORY_RENDER_OWNER_ID`),
   поиск сервиса по имени проекта, `POST /v1/services` (free plan, python, ветка
   из git), `POST /v1/services/{id}/deploys`, затем `GET /v1/services/{id}` →
@@ -311,6 +313,22 @@ push'а, ни опроса стадии не было. Render в этой цеп
 ([`tests/test_backend_hosting.py`](tests/test_backend_hosting.py)), но бесплатным третий
 путь на 2025-12 не является — `POST /api/repos/create` с `sdk: docker` требует PRO;
 бесплатными у HF остались только Static Spaces, а им бэкенд не отдать.
+
+Повторный живой замер L43 после отказа HF (2025-12) — та же штатная команда
+`factory deploy real-11` с публичным репозиторием `gafuradm/real-11` и токеном HF в
+`.env.real`: Render отвечает `402 Payment information is required` →
+`render_billing_required`, HF — `hf_pro_required`, и третьим шагом serverless отдаёт
+`ok=True platform=vercel dry=False time=20.4 c`, лог — «HF Spaces отказал
+(hf_pro_required) -> serverless `dpl_8aogsM7478LnarXCrqP71RkamboJ`: `app.main:app` через
+`api/index.py`, files=44, skipped=1» (пропущен бинарный `salon.db`), URL
+`https://real-11.vercel.app`, токена в логе нет. Публичная проверка того же деплоя:
+`/health` → `200 {"status":"ok"}`, `/api/analytics/summary` → `200 {"total":0,…}`,
+`/api/payments/health` → `200 {"status":"ok"}`, `/docs` → `200`, `/design-preview.html` →
+`200`, `/static/index.html` → `200`. Корень `/` отдаёт `404 {"detail":"Not Found"}` — у
+приложения продукта нет корневого роута (`app/main.py` поднимает только `/health` и
+роутеры `/api/...`): это дефект продукта, а не деплоя, и владельцу он назван отдельно.
+Отсюда порядок площадок для бесплатного аккаунта: Render (нужна карта) → HF (нужна PRO) →
+Vercel serverless (работает).
 
 ### Последняя миля публикации: `factory publish`
 
@@ -1090,7 +1108,9 @@ GET), `402` на `POST /api/repos/create` назван отдельно — `hf_
   для относительного SQLite — иначе 500 на импорте), `vercel.json` с rewrite, `PATCH
   /v9/projects/{name}` снимает авто-пресет `fastapi` и Vercel Authentication, деплой ждёт
   `READY`; живой замер: `ok=True platform=vercel` за 24.7 с, `https://real-11.vercel.app/health`
-  → 200
+  → 200; повторный замер 2025-12 (Render 402 → HF `hf_pro_required` → serverless) за 20.4 с:
+  продукт живой на `https://real-11.vercel.app` (`/health`, `/api/analytics/summary`,
+  `/api/payments/health`, `/docs`, `/static/index.html` → 200)
 - [x] **Фаза 3 (отказ Render объяснён словами владельца, L42)** — `_render_find_or_create()`
   возвращал пустой id при любом отказе: `deploy()` печатал generic `service_failed` и
   перебирал три имени даже когда Render отвечал 402 «нет карты» или 400 «репозиторий
