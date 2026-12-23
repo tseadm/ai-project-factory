@@ -90,8 +90,11 @@ class Settings(BaseSettings):
 
     # --- Платформа ---
     max_parallel_projects: int = Field(default=2, ge=1)
-    # Формат выдачи кода исполнителем: files (полный контент) | diff.
-    executor_write_mode: str = Field(default="files", pattern="^(files|diff)$")
+    # Формат выдачи кода исполнителем: files (полный контент) | diff |
+    # per_file (план файлов + один вызов на файл, L50).
+    executor_write_mode: str = Field(
+        default="files", pattern="^(files|diff|per_file)$",
+    )
     # Провайдер по умолчанию для ролей без явного выбора (идеи, дизайн, план).
     # Пусто -> первый включённый по порядку; задаётся, чтобы роль-фикс кодера
     # (openrouter) не перетягивал на себя все остальные этапы.

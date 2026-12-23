@@ -721,6 +721,37 @@ class LLMClient:
             # Дизайн-агент: уникальный маркер промпта — "JSON DesignSpec".
             # НЕ ловим по "макет"/"conformance_criteria": они есть и в промптах
             # исполнителя/верификатора (блок утверждённого макета).
+            # L50: пофайловая запись — план файлов и «напиши один файл».
+            if '"purpose"' in low:
+                return json.dumps(
+                    {
+                        "files": [
+                            {"path": "index.html", "purpose": "страница продукта"},
+                            {"path": "css/style.css", "purpose": "стили страницы"},
+                            {"path": "js/app.js", "purpose": "поведение формы"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            if "<полное содержимое файла>" in low:
+                found = re.search(r"=== файл \d+ из \d+ ===\n([^\n]+)", low)
+                path = found.group(1).strip() if found else "index.html"
+                if path.endswith(".css"):
+                    content = (
+                        ":root { --primary: #2563EB; }\n"
+                        "body { font-family: system-ui; }\n"
+                    )
+                elif path.endswith(".js"):
+                    content = "document.addEventListener('DOMContentLoaded', () => {});\n"
+                elif path.endswith(".py"):
+                    content = "VALUE = 1\n"
+                else:
+                    content = (
+                        "<!DOCTYPE html>\n<html lang=\"ru\"><head>"
+                        "<meta charset=\"utf-8\">\n<title>Demo</title></head>\n"
+                        "<body>\n<h1>Демо</h1>\n</body></html>\n"
+                    )
+                return json.dumps({"path": path, "content": content}, ensure_ascii=False)
             if "qafilespatch" in low:
                 task_part = low.split("=== утверждённый макет")[0]
                 files = []

@@ -26,6 +26,16 @@ from factory.services.code_validation import (
     validate_many,
 )
 from factory.services.deps_manifest import autofix_requirements, requirements_block
+from factory.services.file_plan import (
+    EXISTING_FILE_CHARS,
+    MAX_EXISTING_LISTED,
+    FilePlan,
+    FilePlanItem,
+    OneFile,
+    normalize_plan,
+    one_file_prompt,
+    plan_files_prompt,
+)
 from factory.services.git_service import GitError, GitService
 from factory.services.import_audit import import_gaps_block
 from factory.services.npm_manifest import package_json_block
@@ -61,6 +71,10 @@ MAX_PREVIOUS_CHARS = 6000
 MAX_PREVIOUS_FILE_CHARS = 1500
 MAX_SYMBOLS_PER_FILE = 15
 
+# L50: сколько попыток даётся на ОДИН файл в пофайловом режиме. Ошибка в пятом
+# файле не переписывает первые четыре: у каждого свой бюджет ответа и свой ретрай.
+PER_FILE_ATTEMPTS = 2
+
 # Объявления верхнего уровня в Python-файле (для подсказки про ImportError).
 _SYMBOL_RE = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)", re.M)
 
@@ -69,6 +83,23 @@ _NON_CODE_DIRS = frozenset({
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
     ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", ".next",
 })
+
+# Правила пофайловой записи (L50): один вызов — один файл, поэтому в фокусе
+# модели ровно этот файл и ничего «см. выше».
+PER_FILE_RULES = (
+    "ПРАВИЛА ФАЙЛА (L50):\n"
+    " - пиши ПРОДУКТ идеи (его экраны/API/модули), а не каркас управления "
+    "задачами: модели TaskGraph, Scheduler, Executor, TestRunner, "
+    "оркестратор конвейера и CLI фабрики — не продукт;\n"
+    " - content — файл целиком: от импортов до последней строки; существующую "
+    "логику сохраняй, многоточием не заканчивай;\n"
+    " - Python-строки не обрывай: кавычки закрыты до конца строки, многострочный "
+    "текст — только в тройных кавычках; незакрытая скобка = файл не принят;\n"
+    " - импортируй только то, что объявлено в уже записанных файлах задачи "
+    "(список выше): выдуманное имя модуля уронит тесты;\n"
+    " - не оставляй TODO и заглушек вместо логики;\n"
+    " - остальные файлы задачи пишут отдельные вызовы: не копируй их код сюда."
+)
 
 # Правила для задачи в проекте-ПРИЛОЖЕНИИ (L48). У лендинга их нет: там только
 # HTML/CSS/JS, и лишние требования к бэкенду давали бы ложные провалы.
@@ -247,10 +278,17 @@ class TaskExecutor(Agent):
 
         write_mode = getattr(settings, "executor_write_mode", "files")
 
-        prompt = self._build_prompt(task, write_mode=write_mode)
+        # L50: в пофайловом режиме общий промпт задачи не нужен — каждый файл
+        # получает свой короткий промпт (см. `_write_per_file`).
+        prompt = (
+            "" if write_mode == "per_file"
+            else self._build_prompt(task, write_mode=write_mode)
+        )
         # Состояние CI до задачи: красная проверка, которая была красной и раньше
         # (например, тесты ещё не написанной задачи), не считается регрессией.
         baseline = self._project_checks()
+        if write_mode == "per_file":
+            return self._write_per_file(task, providers, baseline, run)
         # Патч/файл от LLM часто битый. Ретраим с точной ошибкой (git apply
         # или синтаксис), чтобы модель видела, что именно сломано.
         last_err = ""
@@ -406,6 +444,253 @@ class TaskExecutor(Agent):
         run.status = "failed"
         run.error_log = run.error_log or f"git/patch: {last_err}"
         return ExecutorResult(task, ok=False, run_state=run, message=last_err)
+
+    # ------------------------------------------------------------------
+    # Пофайловая запись задачи (L50)
+    # ------------------------------------------------------------------
+
+    def _task_text(self, task: Task) -> str:
+        """Шапка задачи для пофайловых промптов — то же, что видит files-режим."""
+        return (
+            f"Задача {task.task_id}: {task.title}\n{task.description}\n"
+            f"Критерии приёмки: {'; '.join(task.acceptance_criteria)}\n"
+            f"Тест-спека: {task.test_spec}\n"
+            f"Состояние проекта: {self._state_summary()}"
+        )
+
+    def _design_hint(self) -> str:
+        """Утверждённый макет одной выжимкой (пусто, если макета нет)."""
+        if self.design is None:
+            return ""
+        tokens = ", ".join(f"{t.name}={t.value}" for t in self.design.tokens[:12])
+        criteria = "; ".join(self.design.conformance_criteria)
+        return (
+            "=== УТВЕРЖДЁННЫЙ МАКЕТ (сверяйся с ним при реализации) ===\n"
+            f"Стиль: {self.design.style_guide}\n"
+            f"Токены: {tokens}\n"
+            f"Экраны: {', '.join(s.name for s in self.design.screens)}\n"
+            f"Критерии соответствия: {criteria}\n"
+        )
+
+    def _existing_files(self) -> list[str]:
+        """Файлы репозитория для промпта плана: правим их, а не плодим копии."""
+        try:
+            return sorted(self.git.ls_files())[:MAX_EXISTING_LISTED]
+        except Exception as exc:  # noqa: BLE001 — подсказка вторична
+            logger.warning("Не удалось перечислить файлы репозитория: %s", exc)
+            return []
+
+    def _current_file_head(self, path: str) -> str:
+        """Текущее содержимое файла задачи (его правим, а не пишем с нуля)."""
+        try:
+            full = self.git.workdir / path
+            if full.is_file():
+                text = full.read_text(encoding="utf-8", errors="replace")
+                return text[:EXISTING_FILE_CHARS]
+        except OSError as exc:
+            logger.warning("Не удалось прочитать %s: %s", path, exc)
+        return ""
+
+    def _per_file_rules(self) -> str:
+        """Правила одного файла: макет + приложение + мобильные + сам файл."""
+        blocks = (
+            self._design_hint(),
+            self._app_rules_block(),
+            self._mobile_rules_block(),
+            PER_FILE_RULES,
+        )
+        return "\n".join(b for b in blocks if b)
+
+    def _write_per_file(
+        self,
+        task: Task,
+        providers: list[str],
+        baseline: ProjectCheckResult,
+        run: TaskRunState,
+    ) -> ExecutorResult:
+        """Задача в пофайловом режиме: план → по вызову на файл → гейт → коммит.
+
+        Один ответ модели ограничен `max_tokens`, поэтому объём задачи больше не
+        упирается в один вызов: план файлов стоит десяток строк, а каждый файл
+        получает собственный бюджет ответа и собственные попытки (L50).
+        """
+        task_text = self._task_text(task)
+        rules = self._per_file_rules()
+        required = self._required_paths(task.test_spec)
+        existing = self._existing_files()
+        last_err = ""
+        # Файлы последней откаченной попытки: модель правит свой текст, а не
+        # сочиняет заново (real-10: после отката она повторяла ту же ошибку).
+        previous: dict[str, str] = {}
+        attempt = 0
+        while attempt < self.max_patch_attempts:
+            provider = providers[min(attempt, len(providers) - 1)]
+            attempt += 1
+            try:
+                plan_prompt = plan_files_prompt(
+                    task_text, required=required, existing=existing,
+                )
+                if last_err:
+                    plan_prompt += (
+                        "\n\n=== ПРОШЛАЯ ПОПЫТКА ЗАДАЧИ ПРОВАЛИЛАСЬ ===\n"
+                        f"{last_err[:1200]}"
+                    )
+                plan = self.llm.complete_json(
+                    plan_prompt, schema=FilePlan, provider=provider,
+                )
+                items = normalize_plan(plan, required=required)
+                if not items:
+                    raise ValueError("модель вернула пустой план файлов")
+                self.log(
+                    f"{task.task_id}: план файлов ({len(items)}): "
+                    + ", ".join(i.path for i in items[:6])
+                )
+                files = self._write_each_file(
+                    task, task_text, items, rules, provider, previous=previous,
+                )
+                failure, notes = self._verify_written(task, baseline)
+                if failure:
+                    last_err = failure
+                    run.error_log = failure
+                    self.log(f"{task.task_id}: {last_err[:250]}")
+                    # Битый код не остаётся в рабочей копии, но текст попытки
+                    # запоминаем — следующий заход правит его, а не начинает с нуля.
+                    previous = dict(files)
+                    self.git.rollback()
+                    continue
+                written = list(files)
+                commit_paths = list(
+                    dict.fromkeys([*written, *self.git.changed_paths()])
+                )
+                commit = self.git.commit_all(
+                    f"{task.task_id}: {task.title}", paths=commit_paths,
+                )
+                run.status = "done"
+                run.commit = commit
+                run.notes = "; ".join(
+                    [
+                        f"записаны файлы {', '.join(written[:5])}, "
+                        f"коммит {commit[:8]}"
+                        + (f" (попытка {attempt})" if attempt > 1 else "")
+                    ]
+                    + notes
+                )
+                return ExecutorResult(
+                    task, ok=True, run_state=run, message="готово",
+                    files_changed=written,
+                )
+            except TruncatedOutputError as exc:
+                last_err = str(exc)
+                run.error_log = f"llm: {last_err}"
+                self.log(
+                    f"{task.task_id}: ответ обрезан лимитом ({provider}) — "
+                    "файл не влез в один вызов"
+                )
+                self.git.rollback()
+                continue
+            except (GitError, ValueError) as exc:
+                last_err = str(exc)
+                run.error_log = f"git/validation: {last_err}"
+                self.log(
+                    f"{task.task_id}: попытка {attempt}/{self.max_patch_attempts} "
+                    f"({provider}): {last_err[:200]}"
+                )
+                self.git.rollback()
+                continue
+            except Exception as exc:  # noqa: BLE001 — LLM/JSON ошибки
+                last_err = str(exc)
+                run.error_log = f"llm: {last_err}"
+                self.log(
+                    f"{task.task_id}: LLM/JSON ошибка ({provider}): {last_err[:200]}"
+                )
+                providers = self._healthy(providers)
+                self.git.rollback()
+                continue
+
+        run.status = "failed"
+        run.error_log = run.error_log or f"per_file: {last_err}"
+        return ExecutorResult(task, ok=False, run_state=run, message=last_err)
+
+    def _write_each_file(
+        self,
+        task: Task,
+        task_text: str,
+        items: list[FilePlanItem],
+        rules: str,
+        provider: str,
+        *,
+        previous: dict[str, str],
+    ) -> dict[str, str]:
+        """Пишет файлы по одному: свой вызов и своя запись на каждый файл."""
+        files: dict[str, str] = {}
+        total = len(items)
+        for index, item in enumerate(items, start=1):
+            content = self._generate_one_file(
+                task, task_text, item, items, files, rules, provider,
+                previous=previous, index=index, total=total,
+            )
+            self.git.write_files({item.path: content})
+            files[item.path] = content
+            self.log(
+                f"{task.task_id}: файл {index}/{total} {item.path} "
+                f"({len(content.splitlines())} строк)"
+            )
+        return files
+
+    def _generate_one_file(
+        self,
+        task: Task,
+        task_text: str,
+        item: FilePlanItem,
+        plan: list[FilePlanItem],
+        written: dict[str, str],
+        rules: str,
+        provider: str,
+        *,
+        previous: dict[str, str],
+        index: int,
+        total: int,
+    ) -> str:
+        """Содержимое ОДНОГО файла: свой бюджет ответа, попытки, ремонт синтаксиса."""
+        current = previous.get(item.path) or self._current_file_head(item.path)
+        siblings = self._symbols_block(
+            {p: c for p, c in written.items() if p != item.path},
+        )
+        base = one_file_prompt(
+            task_text, item, plan=plan, written=written, current=current,
+            rules=rules, siblings=siblings, index=index, total=total,
+        )
+        err = ""
+        for _ in range(PER_FILE_ATTEMPTS):
+            prompt = base if not err else (
+                f"{base}\n\n=== ПРОШЛАЯ ПОПЫТКА ЭТОГО ФАЙЛА ПРОВАЛИЛАСЬ ===\n"
+                f"{err[:600]}"
+            )
+            response = self.llm.complete_json(
+                prompt, schema=OneFile, provider=provider,
+            )
+            content = response.content or ""
+            if not content.strip():
+                err = "пустое содержимое файла"
+                continue
+            single = {item.path: content}
+            errors = validate_many(single)
+            if errors:
+                err = format_errors(errors)
+                if has_python_syntax_error(errors):
+                    # Точечный ремонт вместо перегенерации файла целиком.
+                    fixed = self._repair_syntax(single, errors, provider)
+                    if fixed is not single:
+                        content = fixed.get(item.path, content)
+                        errors = validate_many({item.path: content})
+                        err = format_errors(errors) if errors else ""
+                if errors:
+                    continue
+            return content
+        raise ValueError(
+            f"файл {item.path} не сгенерирован за {PER_FILE_ATTEMPTS} попытки: "
+            f"{err[:300]}"
+        )
 
     # ------------------------------------------------------------------
     # Проверки после записи файлов (до коммита)
