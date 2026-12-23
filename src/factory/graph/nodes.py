@@ -87,6 +87,7 @@ class GraphDeps:
         workdir_root: str,
         notion_enabled: bool = True,
         max_retries: int = 3,
+        infra_task_attempts: int = 6,
         hosting_threshold: int = 50,
         signal_sources: list | None = None,
         deployer: Deployer | None = None,
@@ -125,6 +126,8 @@ class GraphDeps:
         self.workdir_root = workdir_root
         self.notion_enabled = notion_enabled
         self.max_retries = max_retries
+        # L52: сколько заходов даётся инфраструктурной задаче (класс — task_class).
+        self.infra_task_attempts = infra_task_attempts
         self.hosting_threshold = hosting_threshold
         self.signal_sources = signal_sources or []
         self.deployer = deployer
@@ -690,6 +693,7 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
         max_patch_attempts=deps.max_retries,
         spend_approved=spend_approved,
         product_kind=detect_product_kind(idea),
+        infra_attempts=deps.infra_task_attempts,
     )
     # Дерево могло «догнать» проваленные задачи: последующие задачи и авто-фиксы
     # дописали код, и test_spec снова зелёный. Перепроверка закрывает такие

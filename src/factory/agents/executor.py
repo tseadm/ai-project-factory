@@ -53,6 +53,12 @@ from factory.services.symbol_index import (
     index_block,
     relevant_paths,
 )
+from factory.services.task_class import (
+    INFRA_PATCH_ATTEMPTS,
+    classify_task,
+    patch_attempts,
+    per_file_attempts,
+)
 from factory.services.test_spec import (
     harden_test_spec,
     is_executable_spec,
@@ -206,6 +212,7 @@ class TaskExecutor(Agent):
         max_patch_attempts: int = 3,
         spend_approved: bool = False,
         product_kind: str = "",
+        infra_attempts: int = INFRA_PATCH_ATTEMPTS,
     ):
         super().__init__(llm)
         self.git = git
@@ -216,6 +223,8 @@ class TaskExecutor(Agent):
         # по одному дереву первый шаг мобильного проекта не отличить от лендинга.
         self.product_kind = product_kind
         self.max_patch_attempts = max(1, max_patch_attempts)
+        # L52: бюджет инфраструктурной задачи (миграции, доступ, идемпотентность).
+        self.infra_attempts = max(1, infra_attempts)
         # Одобренный гейт SPEND_APPROVAL снимает блокировку денежного шага.
         self.spend_approved = spend_approved
 
@@ -307,10 +316,13 @@ class TaskExecutor(Agent):
         # Файлы последней откаченной попытки: их текст уходит в промпт ретрая.
         previous: dict[str, str] = {}
         attempt = 0
+        # L52: инфраструктурной задаче попыток больше — она меняет сквозные
+        # контракты (схему БД, доступ, идемпотентность) и в три захода не влезает.
+        attempts = patch_attempts(task, self.max_patch_attempts, self.infra_attempts)
         # Синтаксис Python лечится отдельным коротким запросом (только битые
         # файлы), поэтому на такой дефект даётся одна дополнительная попытка.
         extra_attempts = 0
-        while attempt < self.max_patch_attempts + extra_attempts:
+        while attempt < attempts + extra_attempts:
             provider = providers[min(attempt, len(providers) - 1)]
             attempt += 1
             try:
@@ -373,7 +385,7 @@ class TaskExecutor(Agent):
                         # с нуля и повторяет ту же ошибку (real-10: T3, T14).
                         previous = dict(files)
                         self.git.rollback()
-                        if attempt < self.max_patch_attempts:
+                        if attempt < attempts:
                             continue
                         break
                     # `paths=written` не покрывает файлы, которые поправил
@@ -389,7 +401,8 @@ class TaskExecutor(Agent):
                         f"записаны файлы {', '.join(written[:5])}, коммит {commit[:8]}"
                         + (f" (попытка {attempt})" if attempt > 1 else "")
                     ]
-                    run.notes = "; ".join(parts + notes)
+                    note = self._class_note(task)
+                    run.notes = "; ".join(parts + ([note] if note else []) + notes)
                     return ExecutorResult(
                         task, ok=True, run_state=run, message="готово",
                         files_changed=written,
@@ -439,7 +452,7 @@ class TaskExecutor(Agent):
             except (GitError, ValueError) as exc:
                 last_err = str(exc)
                 self.log(
-                    f"{task.task_id}: попытка {attempt}/{self.max_patch_attempts} "
+                    f"{task.task_id}: попытка {attempt}/{attempts} "
                     f"({provider}): {last_err[:200]}"
                 )
                 run.error_log = f"git/validation: {last_err}"
@@ -547,7 +560,10 @@ class TaskExecutor(Agent):
         # сочиняет заново (real-10: после отката она повторяла ту же ошибку).
         previous: dict[str, str] = {}
         attempt = 0
-        while attempt < self.max_patch_attempts:
+        # L52: инфраструктурная задача получает больше заходов и больше попыток
+        # на файл (миграция/схема/модель чаще требуют ремонта).
+        attempts = patch_attempts(task, self.max_patch_attempts, self.infra_attempts)
+        while attempt < attempts:
             provider = providers[min(attempt, len(providers) - 1)]
             attempt += 1
             try:
@@ -571,6 +587,7 @@ class TaskExecutor(Agent):
                 )
                 files = self._write_each_file(
                     task, task_text, items, rules, provider, previous=previous,
+                    attempts=per_file_attempts(task, PER_FILE_ATTEMPTS),
                 )
                 failure, notes = self._verify_written(task, baseline)
                 if failure:
@@ -591,12 +608,14 @@ class TaskExecutor(Agent):
                 )
                 run.status = "done"
                 run.commit = commit
+                note = self._class_note(task)
                 run.notes = "; ".join(
                     [
                         f"записаны файлы {', '.join(written[:5])}, "
                         f"коммит {commit[:8]}"
                         + (f" (попытка {attempt})" if attempt > 1 else "")
                     ]
+                    + ([note] if note else [])
                     + notes
                 )
                 return ExecutorResult(
@@ -616,7 +635,7 @@ class TaskExecutor(Agent):
                 last_err = str(exc)
                 run.error_log = f"git/validation: {last_err}"
                 self.log(
-                    f"{task.task_id}: попытка {attempt}/{self.max_patch_attempts} "
+                    f"{task.task_id}: попытка {attempt}/{attempts} "
                     f"({provider}): {last_err[:200]}"
                 )
                 self.git.rollback()
@@ -644,6 +663,7 @@ class TaskExecutor(Agent):
         provider: str,
         *,
         previous: dict[str, str],
+        attempts: int = PER_FILE_ATTEMPTS,
     ) -> dict[str, str]:
         """Пишет файлы по одному: свой вызов и своя запись на каждый файл."""
         files: dict[str, str] = {}
@@ -651,7 +671,7 @@ class TaskExecutor(Agent):
         for index, item in enumerate(items, start=1):
             content = self._generate_one_file(
                 task, task_text, item, items, files, rules, provider,
-                previous=previous, index=index, total=total,
+                previous=previous, index=index, total=total, attempts=attempts,
             )
             self.git.write_files({item.path: content})
             files[item.path] = content
@@ -661,7 +681,13 @@ class TaskExecutor(Agent):
             )
         return files
 
-    def _generate_one_file(
+    @staticmethod
+    def _class_note(task: Task) -> str:
+        """L52: пометка о классе задачи — инфраструктурная она или обычная фича."""
+        verdict = classify_task(task)
+        return verdict.reason() if verdict.is_infrastructure else ""
+
+    def _generate_one_file(  # noqa: PLR0913 — контекст файла собирается из готовых блоков
         self,
         task: Task,
         task_text: str,
@@ -674,6 +700,7 @@ class TaskExecutor(Agent):
         previous: dict[str, str],
         index: int,
         total: int,
+        attempts: int = PER_FILE_ATTEMPTS,
     ) -> str:
         """Содержимое ОДНОГО файла: свой бюджет ответа, попытки, ремонт синтаксиса."""
         current = previous.get(item.path) or self._current_file_head(item.path)
@@ -685,7 +712,7 @@ class TaskExecutor(Agent):
             rules=rules, siblings=siblings, index=index, total=total,
         )
         err = ""
-        for _ in range(PER_FILE_ATTEMPTS):
+        for _ in range(max(1, attempts)):
             prompt = base if not err else (
                 f"{base}\n\n=== ПРОШЛАЯ ПОПЫТКА ЭТОГО ФАЙЛА ПРОВАЛИЛАСЬ ===\n"
                 f"{err[:600]}"
@@ -712,7 +739,7 @@ class TaskExecutor(Agent):
                     continue
             return content
         raise ValueError(
-            f"файл {item.path} не сгенерирован за {PER_FILE_ATTEMPTS} попытки: "
+            f"файл {item.path} не сгенерирован за {attempts} попытки: "
             f"{err[:300]}"
         )
 

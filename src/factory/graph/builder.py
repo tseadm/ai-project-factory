@@ -141,6 +141,7 @@ class FactoryGraph:
             notify=self.notifier,
             workdir_root=str(self.settings.workdir_root),
             max_retries=self.settings.max_task_retries,
+            infra_task_attempts=self.settings.infra_task_attempts,
             hosting_threshold=self.settings.traffic_upgrade_threshold_daily_users,
             signal_sources=self.signal_sources,
             deployer=self.deployer,

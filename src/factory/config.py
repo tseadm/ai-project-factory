@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     # остаётся потолком для всего процесса.
     max_projects_per_tenant: int = Field(default=0, ge=0)
     max_task_retries: int = Field(default=3, ge=1)
+    # L52: бюджет инфраструктурной задачи (миграции, доступ, идемпотентность).
+    # Сквозные контракты не влезают в обычные три захода исполнителя.
+    infra_task_attempts: int = Field(default=6, ge=1)
     default_gate_timeout_hours: int = Field(default=72, ge=1)
     daily_llm_spend_limit_usd: float = Field(default=5.0, ge=0.0)
     # Таймаут одного LLM-вызова (сек): reasoning-модели и qwen3.8-max
