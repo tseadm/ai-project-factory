@@ -106,6 +106,9 @@ class FactoryState(MessagesState):
     # Оценка качества результата (services.quality_score.QualityScore.as_dict()):
     # 0..100 + разложение по компонентам и штрафы. Считается в reporting_node.
     quality_score: dict | None = None
+    # Сложность продукта (services.complexity.ComplexityReport.as_dict(), L54):
+    # модули, связи между ними, сквозные сценарии. Зелёные тесты мерой не были.
+    complexity: dict | None = None
     # Экономика потока (services.economics.ProjectSpend.as_dict()): сколько
     # денег стоил LLM. Заполняется в reporting_node (L27).
     llm_spend: dict | None = None

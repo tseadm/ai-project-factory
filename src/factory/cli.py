@@ -14,6 +14,7 @@
   factory signals     — собрать реальные сигналы трендов (HackerNews/GitHub)
   factory deploy      — деплой проекта на free-tier хостинг (dry-run без токена)
   factory dce-check   — приёмка макета проекта гейтами DCE (ручной прогон)
+  factory complexity  — сложность продукта: модули, связи между ними, e2e (L54)
   factory mail-test   — живая проверка почтового ящика (порт + тестовое письмо)
 """
 
@@ -856,6 +857,43 @@ def dce_check(
     else:
         _print_dce_report(report)
     if report.verdict != "pass":
+        raise typer.Exit(code=1)
+
+
+# ------------------------------------------------------------------ complexity
+
+@app.command("complexity")
+def complexity(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    as_json: bool = typer.Option(False, "--json", help="Печатать замер в JSON"),
+) -> None:
+    """Сложность продукта по фактам кода: модули, связи между ними, сквозные сценарии.
+
+    Зелёные `test_spec` мерой сложности не являются: лендинг из одного файла с
+    двадцатью проверками `test -f index.html` выглядит так же успешно, как
+    продукт из двадцати модулей. Здесь считаются модули продукта, связи между
+    ними (импорты), нарушенные контракты и e2e-сценарии. Код возврата: 0 —
+    сложность подтверждена, 1 — нет, 2 — каталога проекта нет.
+    """
+    _log()
+    from factory.services.complexity import measure_complexity
+
+    s = get_settings()
+    workdir = Path(s.workdir_root) / project_id
+    if not workdir.is_dir():
+        console.print(f"[red]Нет каталога проекта: {workdir}[/red]")
+        raise typer.Exit(code=2)
+    report = measure_complexity(workdir)
+    if as_json:
+        typer.echo(json.dumps(report.as_dict(), ensure_ascii=False, indent=2))
+    else:
+        # soft_wrap: строку замера видно целиком (rich иначе рвёт её по ширине окна,
+        # и «сложность подтверждена» перестаёт грепаться в выводе команды).
+        console.print(f"\n[bold]Сложность продукта {project_id}[/bold]")
+        console.print(report.as_line(), soft_wrap=True)
+        for note in report.notes:
+            console.print(f"[dim]• {note}[/dim]", soft_wrap=True)
+    if not report.confirmed:
         raise typer.Exit(code=1)
 
 

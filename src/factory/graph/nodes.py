@@ -39,6 +39,7 @@ from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
 from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
+from factory.services.complexity import measure_complexity
 from factory.services.deployer import Deployer
 from factory.services.directories import DirectorySource
 from factory.services.economics import spend_line as economics_spend_line
@@ -1731,6 +1732,14 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     report += f"\n\n**Качество результата:** {score.as_line()}"
     for note in score.notes:
         report += f"\n> {note}"
+    # Сложность продукта (L54): мерой готовности было «сколько test_spec зелёные»,
+    # и она врала — лендинг из одного файла с двадцатью проверками `test -f`
+    # выглядел так же успешно, как продукт из двадцати модулей. Теперь считается
+    # по фактам кода: модули, связи между ними, сквозные сценарии.
+    complexity = measure_complexity(project_dir)
+    report += f"\n\n**Сложность продукта:** {complexity.as_line()}"
+    for note in complexity.notes:
+        report += f"\n> {note}"
     # Экономика (L27): расход на LLM в деньгах и окупаемость против MRR.
     # Раньше денежной оценки не было вовсе (est_cost_usd: 0.0), и «сколько
     # стоил этот продукт» посчитать было нельзя.
@@ -1750,6 +1759,7 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
             "recommendation": rec,
             "metrics": snapshot.as_dict(),
             "quality_score": score.as_dict(),
+            "complexity": complexity.as_dict(),
             "observation": window.as_dict(),
             "economics": spend_dict,
         },
@@ -1765,6 +1775,7 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
         "kill_continue_gate_id": gate.gate_id,
         "metrics": snapshot.as_dict(),
         "quality_score": score.as_dict(),
+        "complexity": complexity.as_dict(),
         "llm_spend": spend_dict,
         "phase_review": review.model_dump(),
         # Отчёт — последняя точка, где состояние видит владелец: снимаем ошибки
