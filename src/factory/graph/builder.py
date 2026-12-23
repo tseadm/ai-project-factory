@@ -159,6 +159,7 @@ class FactoryGraph:
             verifier_max_attempts=self.settings.verifier_max_attempts,
             autofix_max_rounds=self.settings.autofix_max_rounds,
             escalation_auto_rounds=self.settings.escalation_auto_rounds,
+            external_checks=self.settings.external_checks,
             market_analysis_enabled=self.settings.market_analysis_enabled,
             market_analysis_top_n=self.settings.market_analysis_top_n,
             feedback_enabled=self.settings.feedback_enabled,

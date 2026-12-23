@@ -30,6 +30,13 @@ from factory.domain.state import ProjectState
 from factory.domain.task import TaskGraph
 from factory.domain.verification import Finding, VerificationReport
 from factory.llm import LLMClient, StructuredOutputError
+from factory.services.external_checks import (
+    DOCKER_BUILD,
+    IDEMPOTENT_INIT,
+    NPM_CI,
+    PLAYWRIGHT_PAGE,
+    run_external_checks,
+)
 from factory.services.plan_contracts import missing_contract_files
 from factory.services.plan_coverage import uncovered_features
 from factory.services.product_kind import APP, LANDING, MOBILE, detect_product_kind
@@ -88,11 +95,16 @@ class IndependentVerifier(Agent):
         workdir: str | Path,
         verifier_provider: str | None = None,
         executor_provider: str = "",
+        external_checks: bool = False,
     ):
         super().__init__(llm)
         self.workdir = Path(workdir)
         self.verifier_provider = verifier_provider
         self.executor_provider = executor_provider
+        # L53: внешние прогоны (npm ci, docker build, схема дважды, браузер).
+        # По умолчанию выключены в самом классе — их включает граф по настройке;
+        # иначе юнит-тесты верификатора тянули бы живой браузер и докер.
+        self.external_checks = external_checks
 
     # ------------------------------------------------------------------
 
@@ -120,6 +132,7 @@ class IndependentVerifier(Agent):
         self._check_artifacts(report)
         self._check_spec(report, idea, task_graph)
         self._check_contracts(report, task_graph, project_state)
+        self._check_external(report)
 
         report.compute_verdict()
         self.log(
@@ -356,6 +369,39 @@ class IndependentVerifier(Agent):
                 area="functional", severity="critical",
                 title=f"DoD проекта нарушен: {kind}",
                 detail=f"{res.command}\n{res.detail[-1200:]}",
+            ))
+
+    # Заголовки находок внешних проверок: провал должен читаться без контекста.
+    _EXTERNAL_TITLES = {
+        NPM_CI: "Зависимости не ставятся с нуля (`npm ci`)",
+        DOCKER_BUILD: "`Dockerfile` не собирается (`docker build`)",
+        IDEMPOTENT_INIT: "Инициализация схемы не идемпотентна: второй запуск падает",
+        PLAYWRIGHT_PAGE: "Стартовая страница падает в браузере",
+    }
+
+    def _check_external(self, report: VerificationReport) -> None:
+        """L53: живые внешние прогоны — то, чего не видит статический проектный CI.
+
+        `npm ci` (зависимости ставятся с нуля), `docker build` (образ едет на
+        хостинг), двойной запуск инициализации схемы (рестарт не ломает продукт)
+        и открытие стартовой страницы в браузере (белый экран и `TypeError` в
+        консоли). Проверка, у которой нет инструмента или повода, честно
+        помечается `не запускалась` и находки не даёт: отсутствие докера или
+        оффлайн — это окружение, а не дефект сгенерированного кода.
+        """
+        if not self.external_checks:
+            return
+        for res in run_external_checks(self.workdir):
+            report.checks_run.append(f"external:{res.name}" + ("" if res.ran else ":skipped"))
+            if not res.ran or res.ok:
+                continue
+            title = self._EXTERNAL_TITLES.get(
+                res.name, f"Внешняя проверка не прошла: {res.name}",
+            )
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title=title,
+                detail=f"{res.command}\n{log_detail(res.detail, 1200)}",
             ))
 
     def _check_task_test_spec(

@@ -104,6 +104,7 @@ class GraphDeps:
         verifier_max_attempts: int = 2,
         autofix_max_rounds: int = 2,
         escalation_auto_rounds: int = 1,
+        external_checks: bool = False,
         metrics: Any = None,
         market_analysis_enabled: bool = True,
         market_analysis_top_n: int = 3,
@@ -147,6 +148,9 @@ class GraphDeps:
         self.autofix_max_rounds = autofix_max_rounds
         # Сколько раз одобренная эскалация выдаёт новый раунд авто-фикса (L30).
         self.escalation_auto_rounds = escalation_auto_rounds
+        # L53: живые внешние проверки в верификации (npm ci, docker build, схема).
+        # В самом GraphDeps по умолчанию выключены — включает граф по настройке.
+        self.external_checks = external_checks
         self.market_analysis_enabled = market_analysis_enabled
         self.market_analysis_top_n = market_analysis_top_n
         self.feedback_enabled = feedback_enabled
@@ -987,6 +991,7 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
                 deps.llm, workdir=workdir,
                 verifier_provider=provider or None,
                 executor_provider=executor_provider,
+                external_checks=deps.external_checks,
             )
             reports.append(
                 verifier.verify(
