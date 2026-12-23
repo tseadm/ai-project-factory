@@ -47,6 +47,12 @@ from factory.services.project_check import (
     run_project_checks,
     strip_warning_noise,
 )
+from factory.services.symbol_index import (
+    build_index,
+    focus_contents_block,
+    index_block,
+    relevant_paths,
+)
 from factory.services.test_spec import (
     harden_test_spec,
     is_executable_spec,
@@ -74,6 +80,12 @@ MAX_SYMBOLS_PER_FILE = 15
 # L50: сколько попыток даётся на ОДИН файл в пофайловом режиме. Ошибка в пятом
 # файле не переписывает первые четыре: у каждого свой бюджет ответа и свой ретрай.
 PER_FILE_ATTEMPTS = 2
+
+# L51: бюджет карты проекта в пофайловом промпте. Каждый файл пишется отдельным
+# вызовом, поэтому карта едет в каждый — она должна быть короткой: только
+# объявления и связи, без списка файлов. Это то, чего пофайловому режиму не
+# хватало: файл B не знал, какие имена уже объявлены в модулях репозитория.
+PER_FILE_INDEX_CHARS = 2500
 
 # Объявления верхнего уровня в Python-файле (для подсказки про ImportError).
 _SYMBOL_RE = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)", re.M)
@@ -491,12 +503,24 @@ class TaskExecutor(Agent):
             logger.warning("Не удалось прочитать %s: %s", path, exc)
         return ""
 
+    def _project_index(self) -> str:
+        """Карта модулей проекта для пофайлового промпта (только объявления)."""
+        try:
+            modules = build_index(self.git.workdir)
+        except Exception as exc:  # noqa: BLE001 — подсказка вторична
+            logger.warning("Карта проекта не построена: %s", exc)
+            return ""
+        if not modules:
+            return ""
+        return index_block(modules, max_chars=PER_FILE_INDEX_CHARS, include_map=False)
+
     def _per_file_rules(self) -> str:
-        """Правила одного файла: макет + приложение + мобильные + сам файл."""
+        """Правила одного файла: макет + приложение + мобильные + карта + сам файл."""
         blocks = (
             self._design_hint(),
             self._app_rules_block(),
             self._mobile_rules_block(),
+            self._project_index(),
             PER_FILE_RULES,
         )
         return "\n".join(b for b in blocks if b)
@@ -871,15 +895,44 @@ class TaskExecutor(Agent):
             "Верни ТОЛЬКО JSON с полем diff."
         )
 
-    def _build_prompt(self, task: Task, write_mode: str = "files") -> str:
-        snapshot = ""
+    @staticmethod
+    def _task_query(task: Task) -> str:
+        """Текст задачи для подбора связанных файлов (без сводки статусов)."""
+        return " ".join(
+            [task.title, task.description, *task.acceptance_criteria, task.test_spec]
+        )
+
+    def _project_context(self, task: Task) -> str:
+        """Карта проекта и полное содержимое файлов задачи (L51).
+
+        Раньше контекст был снапшотом 40×80: 3200 строк обрывков чужих файлов, а
+        файл САМОЙ задачи — только первые 80 строк. Модель, переписывая длинный
+        файл, не видела его продолжения и теряла существующую логику. Теперь она
+        видит карту всего проекта (объявления и связи по импортам) и полное
+        содержимое именно тех файлов, которые задача правит.
+
+        Сбой индекса не роняет задачу: контекст вторичен, откат — к снапшоту.
+        """
+        focus = self._task_paths(task)
         try:
-            snapshot = self.git.snapshot(
-                max_files=40, per_file=80, focus=self._task_paths(task),
-            )
-        except Exception as exc:  # noqa: BLE001 — снапшот вторичен, не должен ронять задачу
-            logger.warning("Не удалось построить снапшот репозитория: %s", exc)
-            snapshot = "<снапшот недоступен>"
+            modules = build_index(self.git.workdir)
+            related = relevant_paths(modules, self._task_query(task))
+            target = list(dict.fromkeys([*focus, *related]))
+            blocks = [
+                index_block(modules, focus=target),
+                focus_contents_block(self.git.workdir, target),
+            ]
+            return "\n".join(b for b in blocks if b)
+        except Exception as exc:  # noqa: BLE001 — контекст вторичен, не роняем задачу
+            logger.warning("Индекс проекта не построен, откат к снапшоту: %s", exc)
+        try:
+            return self.git.snapshot(max_files=40, per_file=80, focus=focus)
+        except Exception as exc:  # noqa: BLE001 — и снапшот может не собраться
+            logger.warning("Снапшот репозитория недоступен: %s", exc)
+            return "<контекст проекта недоступен>"
+
+    def _build_prompt(self, task: Task, write_mode: str = "files") -> str:
+        context = self._project_context(task)
         required_block = self._required_files_block(task)
         gaps_block = ""
         try:
@@ -904,7 +957,9 @@ class TaskExecutor(Agent):
                 "\"content\": str}]}. content — ПОЛНОЕ содержимое файла (не diff!), "
                 "для каждого изменяемого/создаваемого файла. Проект небольшой: "
                 "перепиши затронутые файлы целиком, аккуратно сохрани существующую "
-                "логику и стиль. Пути — относительные, без '..'. "
+                "логику и стиль. Файлы задачи даны полным содержимым выше; про "
+                "остальные известны только объявления — их целиком не переписывай. "
+                "Пути — относительные, без '..'. "
                 "HTML обязан быть валидным: все теги закрыты, контент внутри <body>. "
                 "Не оставляй TODO/заглушек. "
                 "СОБЛЮДАЙ ФАЙЛОВУЮ СТРУКТУРУ ИЗ test_spec: если тест проверяет "
@@ -928,7 +983,7 @@ class TaskExecutor(Agent):
             f"{required_block}"
             f"{gaps_block}"
             f"{app_block}"
-            f"=== ТЕКУЩЕЕ СОДЕРЖИМОЕ РЕПОЗИТОРИЯ ===\n{snapshot}\n"
+            f"{context}\n"
             "ПРАВИЛА КОДА:\n"
             " - пиши ПРОДУКТ идеи (его экраны/API/модули), а не каркас управления "
             "задачами: модели TaskGraph, Scheduler, Executor, TestRunner, "
