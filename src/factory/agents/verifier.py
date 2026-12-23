@@ -32,7 +32,7 @@ from factory.domain.verification import Finding, VerificationReport
 from factory.llm import LLMClient, StructuredOutputError
 from factory.services.plan_contracts import missing_contract_files
 from factory.services.plan_coverage import uncovered_features
-from factory.services.product_kind import APP, LANDING, detect_product_kind
+from factory.services.product_kind import APP, LANDING, MOBILE, detect_product_kind
 from factory.services.project_check import (
     detect_checks,
     log_detail,
@@ -217,7 +217,33 @@ class IndependentVerifier(Agent):
                     detail=(log_detail(log, 1500) or "<пустой лог>"),
                 ))
         elif no_tests:
-            if kind == APP:
+            if kind == MOBILE:
+                # L49: у мобильного приложения тесты — jest-файлы. Прогнать их
+                # без node_modules нельзя (установка пакетов в CI запрещена),
+                # поэтому «тестов нет» и «тесты не запускались» — разные вещи.
+                if self._mobile_tests_present():
+                    report.findings.append(Finding(
+                        area="functional", severity="info",
+                        title="JS-тесты не прогонялись",
+                        detail=(
+                            "jest-тесты в проекте есть, но node_modules не "
+                            "установлены — прогон возможен только там, где "
+                            "зависимости стоят (`npm ci && npm test`)"
+                        ),
+                    ))
+                else:
+                    report.findings.append(Finding(
+                        area="functional", severity="error",
+                        title="У мобильного приложения нет автотестов",
+                        detail=(
+                            "идея определена как мобильное приложение, но в "
+                            "репозитории нет ни одного jest-теста. Нужны "
+                            "`__tests__/*.test.tsx` на @testing-library/"
+                            "react-native: рендер экрана, нажатие по testID, "
+                            "проверка результата."
+                        ),
+                    ))
+            elif kind == APP:
                 # L48: «приложение без тестов» — не придирка, а непроверяемый
                 # продукт: 149 тестов real-11 и есть та планка качества, ниже
                 # которой приложение фабрики не выпускается.
@@ -284,17 +310,40 @@ class IndependentVerifier(Agent):
             return rc2, log2
         return None
 
-    def _check_project_dod(self, report: VerificationReport) -> None:
-        """DoD проекта: синтаксис всех .py и «жёсткий» линт (ruff).
+    def _mobile_tests_present(self) -> bool:
+        """Есть ли в репозитории jest-тесты (без запуска, только файлы)."""
+        skip = {".git", "node_modules", "dist", "build", ".expo", "coverage"}
+        try:
+            for path in self.workdir.rglob("*"):
+                if not path.is_file():
+                    continue
+                name = path.name.lower()
+                if path.suffix.lower() not in (".tsx", ".ts", ".jsx", ".js"):
+                    continue
+                if not (".test." in name or ".spec." in name or name.startswith("test_")):
+                    continue
+                if any(part in skip for part in path.parts):
+                    continue
+                return True
+        except OSError:
+            return False
+        return False
 
-        Пропуск, а не провал, если проверка неприменима (нет .py) или упала по
-        причинам окружения (нет ruff, нет зависимости).
+    def _check_project_dod(self, report: VerificationReport) -> None:
+        """DoD проекта: синтаксис .py/.js, «жёсткий» линт (ruff), манифесты.
+
+        Пропуск, а не провал, если проверка неприменима (нет .py/JS) или упала по
+        причинам окружения (нет ruff, нет node_modules, нет зависимости).
         """
         failed: set[str] = set()
-        for kind in ("syntax", "ruff", "deps"):
+        for kind in ("syntax", "ruff", "deps", "js_syntax", "npm_deps", "npm"):
             if kind == "ruff" and "syntax" in failed:
                 # Синтаксическая поломка уже названа: ruff сообщает о ней же
                 # (`invalid-syntax`), второго критического вывода не нужно.
+                continue
+            if kind == "npm" and ("js_syntax" in failed or "npm_deps" in failed):
+                # Сломанный синтаксис или необъявленные пакеты: прогон jest дал бы
+                # тот же провал второй раз (и без node_modules не запустился бы).
                 continue
             if kind not in detect_checks(self.workdir):
                 continue

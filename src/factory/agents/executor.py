@@ -28,6 +28,7 @@ from factory.services.code_validation import (
 from factory.services.deps_manifest import autofix_requirements, requirements_block
 from factory.services.git_service import GitError, GitService
 from factory.services.import_audit import import_gaps_block
+from factory.services.npm_manifest import package_json_block
 from factory.services.project_check import (
     ProjectCheckResult,
     autofix_ruff,
@@ -91,6 +92,33 @@ APP_RULES = (
 )
 
 
+# Правила для задачи в МОБИЛЬНОМ приложении (L49). Отдельно от APP_RULES:
+# там Python-бэкенд, здесь React Native — общий текст путал бы модель.
+MOBILE_RULES = (
+    " - ЭТО МОБИЛЬНОЕ ПРИЛОЖЕНИЕ (Expo + React Native + TypeScript): файлы "
+    ".tsx/.ts, CSS нет — стили только через StyleSheet.create;\n"
+    " - HTML-тегов (div/span/button) в React Native НЕТ: интерфейс собирается из "
+    "View, Text, Pressable, TextInput, FlatList, ScrollView;\n"
+    " - точка входа `App.tsx`, конфиг Expo `app.json` (name, slug, version, "
+    "orientation, ios.bundleIdentifier, android.package), `tsconfig.json`, "
+    "`babel.config.js`; навигация — @react-navigation/native (native-stack/tabs);\n"
+    " - каждый сторонний импорт объявляй в package.json с ТОЧНОЙ версией "
+    "(`\"react-native\": \"0.76.5\"`): библиотеки в dependencies, а jest, "
+    "jest-expo, typescript, @testing-library/react-native, @types/react — в "
+    "devDependencies; версию не выдумывай: неизвестный пакет не используй;\n"
+    " - интерактивным элементам давай testID и текстовую подпись — по ним "
+    "пишутся тесты (`testID=\"booking-submit\"`);\n"
+    " - данные держи на устройстве: `src/storage/*.ts` поверх AsyncStorage "
+    "(JSON-сериализация, функции-репозитории); никаких выдуманных URL и сети;\n"
+    " - тесты — `__tests__/<тема>.test.tsx` на @testing-library/react-native: "
+    "render(<Screen />) -> fireEvent.press(getByTestId(...)) -> "
+    "expect(getByText(...)); пресет jest объявляется в package.json "
+    "(`\"jest\": {\"preset\": \"jest-expo\"}`);\n"
+    " - НЕ используй нативные модули вне managed Expo и не пытайся собрать "
+    "APK/IPA: Xcode/Android SDK в фабрике нет, сборка не проверяется.\n"
+)
+
+
 class DiffSchema(BaseModel):
     """Fallback-контракт: unified diff (используется для правок)."""
 
@@ -134,12 +162,16 @@ class TaskExecutor(Agent):
         design: DesignSpec | None = None,
         max_patch_attempts: int = 3,
         spend_approved: bool = False,
+        product_kind: str = "",
     ):
         super().__init__(llm)
         self.git = git
         self.router = router
         self.state = state
         self.design = design
+        # Тип продукта из идеи (L49): нужен, пока в репозитории ещё нет файлов —
+        # по одному дереву первый шаг мобильного проекта не отличить от лендинга.
+        self.product_kind = product_kind
         self.max_patch_attempts = max(1, max_patch_attempts)
         # Одобренный гейт SPEND_APPROVAL снимает блокировку денежного шага.
         self.spend_approved = spend_approved
@@ -601,7 +633,7 @@ class TaskExecutor(Agent):
                 "Изменяй ТОЛЬКО существующие файлы из списка выше либо создавай новые "
                 "с 'new file mode'. Только patch для git apply."
             )
-        app_block = self._app_rules_block()
+        app_block = self._app_rules_block() + self._mobile_rules_block()
         return (
             f"Задача {task.task_id}: {task.title}\n{task.description}\n"
             f"Критерии приёмки: {'; '.join(task.acceptance_criteria)}\n"
@@ -643,6 +675,43 @@ class TaskExecutor(Agent):
         except Exception as exc:  # noqa: BLE001 — подсказка вторична
             logger.warning("Аудит зависимостей не выполнен: %s", exc)
         return f"=== ПРИЛОЖЕНИЕ: ПРАВИЛА И ЗАВИСИМОСТИ ===\n{APP_RULES}{block}\n"
+
+    def _mobile_code_present(self) -> bool:
+        """Есть ли в рабочей копии мобильное приложение (Expo/React Native).
+
+        Признаки: `app.json` Expo, объявленные `expo`/`react-native` в
+        package.json или файлы `.tsx/.ts` (веб-лендинги фабрики — HTML/CSS/JS,
+        TypeScript в них не появляется).
+        """
+        if self.product_kind == "mobile":
+            return True
+        workdir = self.git.workdir
+        if (workdir / "app.json").is_file():
+            return True
+        try:
+            for path in workdir.rglob("*"):
+                if path.suffix.lower() not in (".tsx", ".ts"):
+                    continue
+                if any(part in _NON_CODE_DIRS for part in path.relative_to(workdir).parts):
+                    continue
+                return True
+        except OSError:
+            return False
+        return False
+
+    def _mobile_rules_block(self) -> str:
+        """Правила мобильного приложения + состояние package.json (L49)."""
+        if not self._mobile_code_present():
+            return ""
+        block = ""
+        try:
+            block = package_json_block(self.git.workdir)
+        except Exception as exc:  # noqa: BLE001 — подсказка вторична
+            logger.warning("Аудит npm-зависимостей не выполнен: %s", exc)
+        return (
+            "=== МОБИЛЬНОЕ ПРИЛОЖЕНИЕ: ПРАВИЛА И ЗАВИСИМОСТИ ===\n"
+            f"{MOBILE_RULES}{block}\n"
+        )
 
     def _app_code_present(self) -> bool:
         """Есть ли в рабочей копии код приложения (Python или манифест)."""
@@ -706,8 +775,12 @@ class TaskExecutor(Agent):
     # Расширения файлов, которые test_spec может назвать явно. До L48 здесь были
     # только html/css/js/json/py — `requirements.txt` и `pyproject.toml`
     # (обязательные для приложения) в промпт не попадали.
+    # L49: добавлены `.tsx/.ts/.jsx` — иначе файлы экранов мобильного
+    # приложения из test_spec не попадали в промпт как обязательные. Длинные
+    # суффиксы идут первыми, а справа стоит граница слова: иначе `App.tsx`
+    # обрезался до `App.ts`, а `config.json` — до `config.js`.
     _REQUIRED_PATH_SUFFIXES = (
-        r"(?:html|css|js|mjs|cjs|json|py|txt|toml|cfg|ini|yaml|yml|sql|md)"
+        r"(?:tsx|jsx|mjs|cjs|json|html|toml|yaml|css|yml|cfg|ini|sql|txt|ts|js|py|md)"
     )
 
     @staticmethod
@@ -719,7 +792,7 @@ class TaskExecutor(Agent):
         pattern = (
             r"([A-Za-z0-9_./-]+\.(?:"
             + TaskExecutor._REQUIRED_PATH_SUFFIXES[3:-1]
-            + r"))"
+            + r"))(?![A-Za-z0-9])"
         )
         for m in re.finditer(pattern, spec):
             paths.add(m.group(1))

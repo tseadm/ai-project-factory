@@ -15,7 +15,11 @@ Netlify / Vercel позволяют деплоить статику без би�
     репозиторий по шаблону `FACTORY_RENDER_PUBLIC_REPO` (L44);
   * третий путь без карты — docker-контейнер на Hugging Face Spaces: фабрика
     сама пишет `Dockerfile` (порт 7860) и README с `sdk: docker`, затем пушит
-    ветку продукта в Space и отдаёт `https://<owner>-<name>.hf.space` (L45).
+    ветку продукта в Space и отдаёт `https://<owner>-<name>.hf.space` (L45);
+  * мобильное приложение (Expo/React Native) не выкладывается никуда: у него
+    нет веб-версии, а магазины требуют аккаунты Apple/Google и подпись сборки.
+    Вместо «сайта-обманки» фабрика пишет `MOBILE_RELEASE.md` с шагами
+    публикации и возвращает честный отказ `mobile_store_not_configured` (L49).
 
 Деплой НЕ требует гейта владельца — это free-tier. Перевод на платный хостинг
 регулируется отдельным гейтом MONEY_APPROVAL (трафик-порог).
@@ -470,6 +474,55 @@ class Deployer:
 
     # ------------------------------------------------------------------
 
+    # Зависимости, по которым проект — мобильное приложение, а не сайт (L49).
+    _MOBILE_DEPS = ("expo", "react-native", "expo-router")
+
+    def is_mobile_project(self, project_dir: Path) -> bool:
+        """Мобильное ли это приложение (Expo/React Native), а не веб-сайт."""
+        if (project_dir / "app.json").is_file():
+            return True
+        data = self._package_json(project_dir)
+        deps: dict = {}
+        for section in ("dependencies", "devDependencies"):
+            block = data.get(section)
+            if isinstance(block, dict):
+                deps.update(block)
+        return any(name in deps for name in self._MOBILE_DEPS)
+
+    @staticmethod
+    def _package_json(project_dir: Path) -> dict:
+        path = project_dir / "package.json"
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_mobile_manifest(self, project_dir: Path) -> Path:
+        """Инструкция публикации мобильного приложения (L49)."""
+        manifest = project_dir / "MOBILE_RELEASE.md"
+        manifest.write_text(
+            "# Публикация мобильного приложения (Expo)\n\n"
+            "Продукт собран как мобильное приложение (Expo + React Native): "
+            "веб-версии у него нет, поэтому Netlify/Vercel/Render его не поднимут, "
+            "а магазины требуют аккаунт разработчика и подписанную сборку.\n\n"
+            "## Шаги владельца\n"
+            "1. `npm ci` — установить зависимости.\n"
+            "2. `npx expo start` — открыть на телефоне через Expo Go (проверка без "
+            "сборки).\n"
+            "3. `npx eas build --platform android` — сборка AAB (нужен аккаунт "
+            "Expo и Google Play Console).\n"
+            "4. `npx eas build --platform ios` + `npx eas submit` — сборка IPA "
+            "(нужен Apple Developer Program).\n\n"
+            "Фабрика не хранит ключи Apple/Google и не собирает бинарники "
+            "(Xcode/Android SDK на машине фабрики не установлены) — эти шаги "
+            "остаются за владельцем.\n",
+            encoding="utf-8",
+        )
+        return manifest
+
     def detect_platform(self, project_dir: Path) -> str:
         """Определить хостинг по содержимому проекта (детерминированно)."""
         if self.platform in ("vercel", "netlify"):
@@ -499,6 +552,25 @@ class Deployer:
                 ok=False,
                 platform="?",
                 log=f"папка проекта не найдена: {project_dir}",
+            )
+
+        # L49: мобильное приложение — честный отказ вместо «сайта-обманки».
+        # Публикация в App Store/Google Play требует аккаунтов владельца и
+        # сборки на его машине; выкладывать React Native на Netlify бессмысленно.
+        if self.is_mobile_project(project_dir):
+            manifest = self._write_mobile_manifest(project_dir)
+            return DeployResult(
+                ok=False,
+                platform="mobile",
+                manifest_path=str(manifest),
+                reason="mobile_store_not_configured",
+                paid=paid,
+                log=(
+                    "Мобильное приложение (Expo/React Native): веб-хостинг не "
+                    "подходит, а магазины требуют аккаунты Apple Developer / "
+                    f"Google Play. Шаги публикации — в {manifest.name}. "
+                    "В сеть продукт НЕ выложен."
+                ),
             )
 
         platform = self.detect_platform(project_dir)

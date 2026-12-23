@@ -52,6 +52,7 @@ from factory.services.observation import mark_launch, window_for
 from factory.services.optout import OptOutStore, SuppressedError
 from factory.services.permissions import GateRegistry
 from factory.services.places import LeadQuery, PlacesSource
+from factory.services.product_kind import detect_product_kind
 from factory.services.producthunt import ProductHuntPublisher
 from factory.services.quality_score import compute_quality_score
 from factory.services.reality_filter import RealityFilter
@@ -681,10 +682,14 @@ def execution_node(state: FactoryState, deps: GraphDeps) -> dict:
         except PermissionDenied as exc:
             logger.warning("Платный LLM не разрешён гейтом %s: %s", spend_gate_id, exc)
 
+    # Тип продукта (L49): пока в репозитории нет файлов, мобильный проект и
+    # лендинг по дереву не отличить — исполнителю нужна подсказка из идеи.
+    idea = Idea.model_validate(state["shortlisted"][0]) if state.get("shortlisted") else None
     executor = TaskExecutor(
         deps.llm, git, deps.router, ps, design=design,
         max_patch_attempts=deps.max_retries,
         spend_approved=spend_approved,
+        product_kind=detect_product_kind(idea),
     )
     # Дерево могло «догнать» проваленные задачи: последующие задачи и авто-фиксы
     # дописали код, и test_spec снова зелёный. Перепроверка закрывает такие
@@ -1677,12 +1682,24 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     # Бэкенд-продукт без настроенного хостинга (L32) — не провал фабрики, а
     # отсутствие ключа: штраф за деплой тут нечестный, но продукт НЕ онлайн,
     # и это сказано в отчёте отдельной строкой.
+    # L49: мобильное приложение не выкладывается в веб по определению (нужны
+    # аккаунты магазинов) — штраф за деплой тут тоже нечестный, но факт
+    # «продукт не в сети» сказан отдельной строкой ниже.
     deploy_ok: bool | None = None
     if isinstance(deploy, dict):
         if deploy.get("ok"):
             deploy_ok = True
-        elif deploy.get("reason") != "backend_not_hosted":
+        elif deploy.get("reason") not in ("backend_not_hosted",
+                                          "mobile_store_not_configured"):
             deploy_ok = False
+    if isinstance(deploy, dict) and deploy.get("reason") == "mobile_store_not_configured":
+        report += (
+            "\n\n> Мобильное приложение (Expo/React Native): веб-хостинг ему не "
+            "подходит, а App Store/Google Play требуют аккаунты разработчика и "
+            "подписанную сборку — в сеть продукт НЕ выложен. "
+            f"Шаги публикации: {deploy.get('manifest_path') or 'MOBILE_RELEASE.md'}"
+            " (`npx expo start` для проверки на телефоне, затем `npx eas build`)."
+        )
     if isinstance(deploy, dict) and deploy.get("reason") == "backend_not_hosted":
         backend_info = deploy.get("backend") or {}
         report += (

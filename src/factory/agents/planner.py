@@ -16,7 +16,7 @@ from factory.domain.task import TaskGraph
 from factory.llm import LLMClient
 from factory.services.plan_contracts import contract_feedback, repair_dependencies
 from factory.services.plan_coverage import coverage_feedback, uncovered_features
-from factory.services.product_kind import ProductKind, classify, is_app
+from factory.services.product_kind import ProductKind, classify, is_app, is_mobile
 from factory.services.test_spec import ALLOWED_COMMANDS, spec_problems
 
 logger = logging.getLogger("factory.agents.planner")
@@ -233,6 +233,48 @@ class PlanningCouncil:
         приложения нужны другие задачи — и они перечислены явно, а не выводятся
         моделью из слова «SaaS».
         """
+        if kind.is_mobile:
+            return (
+                "ТИП ПРОДУКТА: МОБИЛЬНОЕ ПРИЛОЖЕНИЕ (Expo + React Native + "
+                "TypeScript + jest). Задачи обязаны создать работающее мобильное "
+                "приложение, а не лендинг и не веб-SPA. Определено "
+                f"детерминированно: {kind.reason()}.\n"
+                " - СТЕК: Expo (managed) + React Native + TypeScript. Не Flutter, "
+                "не Kotlin/Swift, не Ionic/Capacitor;\n"
+                " - КАРКАС обязателен: `package.json` (скрипты `test`: `jest`, "
+                "`start`: `expo start`), `app.json` (Expo: name, slug, version, "
+                "orientation, ios.bundleIdentifier, android.package), `App.tsx` "
+                "(регистрация навигации), `tsconfig.json` (extends "
+                "`expo/tsconfig.base`), `babel.config.js` (`babel-preset-expo`);\n"
+                " - ЭКРАНЫ: по файлу на экран в `src/screens/<Name>Screen.tsx`; "
+                "навигация — `@react-navigation/native` + `native-stack` (или "
+                "bottom-tabs) в `src/navigation/RootNavigator.tsx`;\n"
+                " - ДАННЫЕ НА УСТРОЙСТВЕ: слой хранения `src/storage/*.ts` поверх "
+                "`@react-native-async-storage/async-storage` (сериализация JSON, "
+                "функции-репозитории). Никаких выдуманных серверных URL: продукт "
+                "работает офлайн, внешний сервис — только за честным флагом "
+                "«нет ключа -> честный отказ»;\n"
+                " - КАЖДАЯ ФУНКЦИЯ ИДЕИ — это экран или действие на экране ПЛЮС "
+                "тест в `__tests__/<тема>.test.tsx`; интерактивные элементы "
+                "обязаны иметь `testID` и текстовые подписи (по ним идут проверки);\n"
+                " - МАНИФЕСТ ЗАВИСИМОСТЕЙ: отдельная задача создаёт `package.json` "
+                "с ТОЧНЫМИ версиями (`\"react-native\": \"0.76.5\"`): библиотеки в "
+                "`dependencies` (expo, react, react-native, @react-navigation/*, "
+                "async-storage), инструменты в `devDependencies` (jest, jest-expo, "
+                "typescript, @testing-library/react-native, @types/react, "
+                "@types/jest). Версии не выдумывай: не знаешь точную версию "
+                "пакета — не используй этот пакет;\n"
+                " - ТЕСТЫ ОБЯЗАТЕЛЬНЫ: минимум один `__tests__/*.test.tsx` на "
+                "`@testing-library/react-native` (рендер экрана, нажатие, "
+                "проверка появившегося текста/testID) и jest-конфиг в "
+                "`package.json` (`\"jest\": {\"preset\": \"jest-expo\"}`);\n"
+                " - объём плана 6-12 задач; каждая — вертикальный срез (экран + "
+                "хранение + тест) либо каркас. Не разбивай на «все экраны» и «все "
+                "репозитории» отдельными задачами;\n"
+                " - СБОРКА НЕ ЗАПУСКАЕТСЯ: Xcode/Android SDK и эмулятора в фабрике "
+                "нет — не планируй задачи про сборку APK/IPA, публикацию в App "
+                "Store/Google Play и реальные push через FCM/APNs.\n"
+            )
         if not kind.is_app:
             return (
                 "ТИП ПРОДУКТА: ОДНОСТРАНИЧНАЯ ВИТРИНА (лендинг).\n"
@@ -281,7 +323,28 @@ class PlanningCouncil:
 
     @staticmethod
     def test_spec_rules_block(kind: ProductKind) -> str:
-        """Правила test_spec: свои для витрины, свои для приложения."""
+        """Правила test_spec: свои для витрины, приложения и мобильного (L49)."""
+        if kind.is_mobile:
+            return (
+                "ПРАВИЛА test_spec для МОБИЛЬНОГО ПРИЛОЖЕНИЯ (иначе проверка ложно "
+                "падает):\n"
+                " - ЗАПРЕЩЕНЫ `npm test`, `npx jest`, `npx tsc`: node_modules в "
+                "окружении фабрики не установлены (установка пакетов запрещена), "
+                "такая команда падает ВСЕГДА и валит задачу. Jest-тесты всё равно "
+                "обязательны в плане — их прогонит проектный CI там, где "
+                "зависимости стоят;\n"
+                " - проверяй по файлам: `test -f src/screens/BookingScreen.tsx`, "
+                "`test -f __tests__/booking.test.tsx`, "
+                "`grep -q 'testID=\"booking-submit\"' src/screens/BookingScreen.tsx`;\n"
+                " - `grep -q` по TS/TSX — только дословная подстрока (имя "
+                "компонента, testID, ключ AsyncStorage), без требований к "
+                "форматированию и стилям;\n"
+                " - указывай в test_spec РОВНО те имена и testID, которые "
+                "объявлены в contracts: проверка идёт по буквам;\n"
+                " - ЗАПРЕЩЕНЫ интерпретаторы с inline-кодом (`python -c`, "
+                "`node -e`) и установка пакетов (`npm install`, `npm ci`);\n"
+                " - test_spec идемпотентен: только чтение файлов и код выхода.\n"
+            )
         if kind.is_app:
             return (
                 "ПРАВИЛА test_spec для ПРИЛОЖЕНИЯ (иначе проверка ложно падает):\n"
@@ -325,15 +388,12 @@ class PlanningCouncil:
         ни проверить. Проверка идёт по тексту задач (title + description +
         acceptance_criteria + test_spec), а не по мнению критика.
         """
-        if not is_app(idea):
+        mobile = is_mobile(idea)
+        if not mobile and not is_app(idea):
             return ""
-        parts: list[str] = []
-        for task in draft.tasks:
-            parts.append(task.title)
-            parts.append(task.description)
-            parts.extend(task.acceptance_criteria or [])
-            parts.append(task.test_spec)
-        haystack = "\n".join(parts)
+        haystack = "\n".join(PlanningCouncil._plan_haystack(draft))
+        if mobile:
+            return PlanningCouncil._mobile_structure_feedback(haystack)
         missing: list[str] = []
         if not re.search(r"tests?/test_\w+\.py|pytest", haystack):
             missing.append(
@@ -359,6 +419,53 @@ class PlanningCouncil:
         return (
             "ПЛАН НЕ СОБИРАЕТ ПРИЛОЖЕНИЕ (детерминированная проверка структуры):\n"
             + lines
+        )
+
+    @staticmethod
+    def _plan_haystack(draft: TaskGraph) -> list[str]:
+        """Текст плана, по которому работает гейт структуры (без мнения критика)."""
+        parts: list[str] = []
+        for task in draft.tasks:
+            parts.append(task.title)
+            parts.append(task.description)
+            parts.extend(task.acceptance_criteria or [])
+            parts.append(task.test_spec)
+        return parts
+
+    @staticmethod
+    def _mobile_structure_feedback(haystack: str) -> str:
+        """Гейт структуры плана мобильного приложения (L49).
+
+        У мобильного продукта другой обязательный минимум: npm-манифест,
+        точка входа Expo и jest-тесты. Плана без них фабрика не примет: это
+        набор файлов, а не приложение.
+        """
+        missing: list[str] = []
+        if not re.search(r"package\.json", haystack):
+            missing.append(
+                "нет задачи, создающей манифест зависимостей (`package.json` с "
+                "точными версиями react-native/expo/jest и скриптом `test`)"
+            )
+        if not re.search(r"App\.(?:tsx|jsx|ts|js)\b|app\.json|expo-router", haystack):
+            missing.append(
+                "нет задачи с точкой входа мобильного приложения (`App.tsx` + "
+                "`app.json` Expo с name/slug/ios/android)"
+            )
+        if not re.search(r"__tests__/|\.test\.(?:tsx?|jsx?)|jest\b", haystack):
+            missing.append(
+                "нет ни одной задачи с тестом поведения (`__tests__/<тема>.test.tsx` "
+                "на @testing-library/react-native, jest-expo)"
+            )
+        if not re.search(r"экра[нн]|screen", haystack, re.I):
+            missing.append(
+                "нет задачи с экранами приложения (`src/screens/<Name>Screen.tsx`)"
+            )
+        if not missing:
+            return ""
+        lines = "\n".join(f" - {item}" for item in missing)
+        return (
+            "ПЛАН НЕ СОБИРАЕТ МОБИЛЬНОЕ ПРИЛОЖЕНИЕ (детерминированная проверка "
+            "структуры):\n" + lines
         )
 
     @staticmethod

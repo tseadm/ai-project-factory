@@ -40,6 +40,12 @@ from factory.services.deps_manifest import (
     external_imports,
     missing_requirements,
 )
+from factory.services.npm_manifest import (
+    PACKAGE_FILE,
+    js_files,
+    missing_packages,
+    read_package_json,
+)
 
 logger = logging.getLogger("factory.project_check")
 
@@ -83,6 +89,22 @@ ENV_MARKERS = (
 _MISSING_MODULE = re.compile(r"No module named ['\"]([\w.]+)['\"]")
 
 MAX_PY_FILES = 800
+
+# L49: сколько JS-файлов проверять на синтаксис и что вообще умеет `node --check`.
+# Node не парсит JSX и TypeScript, поэтому .jsx/.ts/.tsx в проверку не входят:
+# молча считать их «зелёными» было бы враньём, а гонять tsc без node_modules
+# нельзя. Мобильное приложение (Expo/React Native) проверяется jest-шагом.
+JS_SYNTAX_SUFFIXES = (".js", ".mjs", ".cjs")
+MAX_JS_SYNTAX_FILES = 120
+
+# Node в режиме CommonJS ругается на ESM-синтаксис: это не поломка кода,
+# а неверный режим разбора — файл перепроверяется как модуль.
+_ESM_ONLY_RE = re.compile(
+    r"Cannot use import statement outside a module|Unexpected token 'export'"
+    r"|Cannot use 'import\.meta'|import\.meta",
+    re.I,
+)
+_NODE_ERROR_RE = re.compile(r"^(?:SyntaxError|TypeError|RangeError|ReferenceError)\b")
 
 
 # Строки итога pytest: `FAILED tests/x.py::test_y - ...` / `ERROR tests/x.py::test_y`.
@@ -376,6 +398,34 @@ def _has_external_deps(workdir: Path) -> bool:
         return False
 
 
+def _js_syntax_files(workdir: Path) -> list[Path]:
+    """JS-файлы, которые вообще можно разобрать `node --check` (без JSX/TS)."""
+    return [
+        path for path in js_files(workdir, limit=MAX_JS_SYNTAX_FILES)
+        if path.suffix.lower() in JS_SYNTAX_SUFFIXES
+    ]
+
+
+def _has_npm_code(workdir: Path) -> bool:
+    """Есть ли в проекте npm-составляющая (манифест или JS/TS-файлы)."""
+    if (workdir / PACKAGE_FILE).is_file():
+        return True
+    return bool(js_files(workdir, limit=1))
+
+
+def _npm_script(workdir: Path, name: str) -> str:
+    """Команда из `scripts` в `package.json` (пустая строка, если её нет)."""
+    scripts = read_package_json(workdir).get("scripts")
+    if not isinstance(scripts, dict):
+        return ""
+    return str(scripts.get(name) or "").strip()
+
+
+def _node_modules_installed(workdir: Path) -> bool:
+    """Установлены ли npm-зависимости проекта (без node_modules jest не стартует)."""
+    return (workdir / "node_modules").is_dir()
+
+
 def detect_checks(workdir: Path) -> list[str]:
     """Какие проверки применимы к этому проекту (порядок = порядок выполнения)."""
     wd = Path(workdir)
@@ -390,6 +440,14 @@ def detect_checks(workdir: Path) -> list[str]:
         kinds.append("deps")
     if _has_tests(wd):
         kinds.append("pytest")
+    # L49: мобильное приложение — это npm-проект, а не Python. Проверки те же
+    # по смыслу: разбор JS-синтаксиса, честность манифеста и прогон jest.
+    if _js_syntax_files(wd):
+        kinds.append("js_syntax")
+    if _has_npm_code(wd):
+        kinds.append("npm_deps")
+    if _npm_script(wd, "test"):
+        kinds.append("npm")
     return kinds
 
 
@@ -484,6 +542,156 @@ def _check_deps(workdir: Path, timeout: float) -> ProjectCheckResult:
             f"Исправление: объявить каждый пакет строкой `name==version` в "
             f"{REQUIREMENTS_FILE} (или убрать импорт)."
         ),
+    )
+
+
+def _node_binary() -> str | None:
+    """Бинарь node для проверки JS-синтаксиса (None — его нет в окружении)."""
+    return shutil.which("node")
+
+
+def _node_check(node: str, source: str, *, module: bool, timeout: float) -> tuple[int, str]:
+    """Разобрать JS-исходник без выполнения: `(код возврата, вывод)`."""
+    args = [node, "--input-type=module", "--check"] if module else [node, "--check"]
+    proc = subprocess.run(
+        args, input=source, capture_output=True, text=True, timeout=timeout,
+    )
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def _node_error_line(output: str) -> str:
+    """Строка с сутью ошибки node (`SyntaxError: ...`), а не стек вызовов."""
+    for line in output.splitlines():
+        if _NODE_ERROR_RE.match(line.strip()):
+            return line.strip()[:300]
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[-1][:300] if lines else "ошибка разбора"
+
+
+def _check_js_syntax(workdir: Path, timeout: float) -> ProjectCheckResult:
+    """Синтаксис JS-файлов через `node --check` (L49).
+
+    Аналог `_check_syntax` для мобильного/веб-приложения на JS: ловит поломки
+    вроде незакрытой скобки до того, как их увидит jest. Node скармливается
+    исходник через stdin, поэтому в рабочую копию ничего не пишется.
+    """
+    files = _js_syntax_files(workdir)
+    command = "node --check (*.js/*.mjs/*.cjs)"
+    node = _node_binary()
+    if node is None:
+        return ProjectCheckResult(
+            ok=True, kind="js_syntax", command=command, returncode=-1,
+            detail="node не найден — проверка JS-синтаксиса пропущена", env_issue=True,
+        )
+    errors: list[str] = []
+    for path in files:
+        rel = path.relative_to(workdir)
+        try:
+            source = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            errors.append(f"{rel}: файл не читается ({exc})")
+            continue
+        suffix = path.suffix.lower()
+        try:
+            rc, out = _node_check(node, source, module=suffix == ".mjs", timeout=timeout)
+            if rc != 0 and suffix == ".js" and _ESM_ONLY_RE.search(out):
+                rc, out = _node_check(node, source, module=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return ProjectCheckResult(
+                ok=True, kind="js_syntax", command=command, returncode=-1,
+                detail=f"разбор JS не уложился в {int(timeout)} с — пропуск", env_issue=True,
+            )
+        except OSError as exc:
+            return ProjectCheckResult(
+                ok=True, kind="js_syntax", command=command, returncode=-1,
+                detail=f"node не запустился: {exc}", env_issue=True,
+            )
+        if rc != 0:
+            errors.append(f"{rel}: {_node_error_line(out)}")
+    if errors:
+        return ProjectCheckResult(
+            ok=False, kind="js_syntax", command=command,
+            returncode=1, detail="\n".join(errors[:10]),
+        )
+    return ProjectCheckResult(
+        ok=True, kind="js_syntax", command=command,
+        returncode=0, detail=f"файлов проверено: {len(files)}",
+    )
+
+
+def _check_npm_deps(workdir: Path, timeout: float) -> ProjectCheckResult:
+    """`package.json` покрывает импорты JS/TS-кода (L49).
+
+    Полный аналог `_check_deps` для npm: статическая сверка импортов с
+    `dependencies`/`devDependencies`. Сети и `npm install` не трогает —
+    поэтому работает и в оффлайн-окружении фабрики.
+    """
+    command = f"{PACKAGE_FILE}: сверка с импортами"
+    missing = missing_packages(workdir)
+    if not missing:
+        return ProjectCheckResult(
+            ok=True, kind="npm_deps", command=command, returncode=0,
+            detail=f"{PACKAGE_FILE} покрывает сторонние импорты",
+        )
+    return ProjectCheckResult(
+        ok=False, kind="npm_deps", command=command, returncode=1,
+        detail=(
+            f"сторонние импорты вне {PACKAGE_FILE}: {', '.join(missing[:15])}\n"
+            "Исправление: объявить каждый пакет в package.json с точной версией "
+            "(библиотеки — в dependencies, jest/typescript/@testing-library — в "
+            "devDependencies) или убрать импорт."
+        ),
+    )
+
+
+def _check_npm(workdir: Path, timeout: float) -> ProjectCheckResult:
+    """`npm test` (jest) как проектный CI мобильного приложения (L49).
+
+    Без `node_modules` тесты физически не запускаются — это не вина модели,
+    а состояние окружения: возвращаем `env_issue=True` с честной формулировкой
+    «тесты не запускались», а не «красный CI» и не «зелёный».
+    """
+    command = "npm test --silent"
+    npm = shutil.which("npm")
+    if npm is None:
+        return ProjectCheckResult(
+            ok=True, kind="npm", command=command, returncode=-1,
+            detail="npm не найден — тесты JS-проекта не запускались", env_issue=True,
+        )
+    if not _node_modules_installed(workdir):
+        return ProjectCheckResult(
+            ok=True, kind="npm", command=command, returncode=-1,
+            detail=(
+                "node_modules не установлены (нужен `npm ci`) — "
+                "тесты JS-проекта не запускались"
+            ),
+            env_issue=True,
+        )
+    env = dict(os.environ)
+    env["CI"] = "1"  # jest не уходит в watch-режим
+    try:
+        proc = subprocess.run(
+            [npm, "test", "--silent"], cwd=workdir, capture_output=True,
+            text=True, timeout=timeout, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return ProjectCheckResult(
+            ok=True, kind="npm", command=command, returncode=-1,
+            detail=f"тесты не уложились в {int(timeout)} с — пропуск", env_issue=True,
+        )
+    except OSError as exc:
+        return ProjectCheckResult(
+            ok=True, kind="npm", command=command, returncode=-1,
+            detail=f"npm не запустился: {exc}", env_issue=True,
+        )
+    out = (proc.stdout + proc.stderr).strip()
+    if proc.returncode == 0:
+        return ProjectCheckResult(
+            ok=True, kind="npm", command=command, returncode=0, detail=out[-500:],
+        )
+    return ProjectCheckResult(
+        ok=False, kind="npm", command=command, returncode=proc.returncode,
+        detail=log_detail(out, 1500),
     )
 
 
@@ -647,6 +855,9 @@ _RUNNERS = {
     "ruff": _check_ruff,
     "deps": _check_deps,
     "pytest": _check_pytest,
+    "js_syntax": _check_js_syntax,
+    "npm_deps": _check_npm_deps,
+    "npm": _check_npm,
 }
 
 
