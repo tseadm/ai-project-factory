@@ -32,6 +32,7 @@ from factory.domain.verification import Finding, VerificationReport
 from factory.llm import LLMClient, StructuredOutputError
 from factory.services.plan_contracts import missing_contract_files
 from factory.services.plan_coverage import uncovered_features
+from factory.services.product_kind import APP, LANDING, detect_product_kind
 from factory.services.project_check import (
     detect_checks,
     log_detail,
@@ -112,7 +113,9 @@ class IndependentVerifier(Agent):
             attempts=attempt,
         )
 
-        self._check_functional(report, task_graph, project_state)
+        # Тип продукта (L48): лендингу тесты не обязательны, приложению — да.
+        kind = detect_product_kind(idea)
+        self._check_functional(report, task_graph, project_state, kind)
         self._check_design(report, design, design_contract)
         self._check_artifacts(report)
         self._check_spec(report, idea, task_graph)
@@ -167,6 +170,7 @@ class IndependentVerifier(Agent):
         report: VerificationReport,
         task_graph: TaskGraph | None,
         project_state: ProjectState | None,
+        kind: str = LANDING,
     ) -> None:
         # 1. CI-прогон. Различаем три исхода, иначе пустой лог превращается в
         # ложный critical (наблюдалось: detail="\n" при rc=5):
@@ -213,11 +217,27 @@ class IndependentVerifier(Agent):
                     detail=(log_detail(log, 1500) or "<пустой лог>"),
                 ))
         elif no_tests:
-            report.findings.append(Finding(
-                area="functional", severity="info",
-                title="Тесты не обнаружены",
-                detail="CI не нашёл тестов — проверка по acceptance criteria",
-            ))
+            if kind == APP:
+                # L48: «приложение без тестов» — не придирка, а непроверяемый
+                # продукт: 149 тестов real-11 и есть та планка качества, ниже
+                # которой приложение фабрики не выпускается.
+                report.findings.append(Finding(
+                    area="functional", severity="error",
+                    title="У приложения нет автотестов",
+                    detail=(
+                        "идея определена как приложение (backend/API/БД/интеграции), "
+                        "но CI не нашёл ни одного теста: поведение ничем не "
+                        "подтверждено. Нужны tests/test_*.py на роуты и границы "
+                        "(201/400/401/404/409), данные в tmp_path и честный отказ "
+                        "внешних сервисов без ключей."
+                    ),
+                ))
+            else:
+                report.findings.append(Finding(
+                    area="functional", severity="info",
+                    title="Тесты не обнаружены",
+                    detail="CI не нашёл тестов — проверка по acceptance criteria",
+                ))
 
         # 1b. Definition of Done проекта: код обязан компилироваться и не иметь
         # неопределённых имён. Это объективные проверки, не зависящие от LLM-спеки.
@@ -271,7 +291,7 @@ class IndependentVerifier(Agent):
         причинам окружения (нет ruff, нет зависимости).
         """
         failed: set[str] = set()
-        for kind in ("syntax", "ruff"):
+        for kind in ("syntax", "ruff", "deps"):
             if kind == "ruff" and "syntax" in failed:
                 # Синтаксическая поломка уже названа: ruff сообщает о ней же
                 # (`invalid-syntax`), второго критического вывода не нужно.

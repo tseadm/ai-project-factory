@@ -60,7 +60,12 @@ def _graph(tag: str, tasks: list[tuple[str, str, list[str], str]]) -> TaskGraph:
 
 
 def _good_plan() -> TaskGraph:
-    """Покрывает обе функции идеи, но с прозаичным test_spec — критик не молчит."""
+    """Покрывает обе функции идеи, но с прозаичным test_spec — критик не молчит.
+
+    L48: идея «VoiceOps API» — приложение, поэтому годный план обязан нести не
+    только продуктовые задачи, но и структуру приложения: точку входа, манифест
+    зависимостей и тест поведения (иначе совет обязан эскалировать).
+    """
     return _graph(
         "GOOD",
         [
@@ -75,6 +80,24 @@ def _good_plan() -> TaskGraph:
                 "Напоминания и уведомления в Telegram по расписанию",
                 ["POST /api/reminders -> 201"],
                 "Проверить, что роут напоминаний подключён",
+            ),
+            (
+                "Каркас приложения",
+                "Точка входа app/main.py: app = FastAPI(), init_db(), подключение роутеров",
+                ["GET /health -> 200"],
+                "test -f app/main.py",
+            ),
+            (
+                "Манифест зависимостей",
+                "requirements.txt с точными версиями fastapi, uvicorn, sqlalchemy",
+                ["requirements.txt существует"],
+                "test -f requirements.txt",
+            ),
+            (
+                "Тесты поведения",
+                "tests/test_voice.py: POST /api/voice/command -> 201 и напоминания в Telegram",
+                ["pytest зелёный"],
+                "python3 -m pytest -q tests/test_voice.py",
             ),
         ],
     )
@@ -127,7 +150,7 @@ def test_worse_round_does_not_erase_better_draft():
     assert graph is not None, f"годный черновик раунда 1 потерян: {note}"
     titles = [t.title for t in graph.tasks]
     assert all(t.endswith("[GOOD]") for t in titles), titles
-    assert len(graph.tasks) == 2, "в плане остались обе продуктовые задачи"
+    assert len(graph.tasks) == len(_good_plan().tasks), "в плане остались все задачи черновика"
 
 
 def test_beats_escalation_when_best_draft_covers_product():

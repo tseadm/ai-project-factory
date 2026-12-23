@@ -35,6 +35,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from factory.services.deps_manifest import (
+    REQUIREMENTS_FILE,
+    external_imports,
+    missing_requirements,
+)
+
 logger = logging.getLogger("factory.project_check")
 
 # Каталоги, которые не являются исходниками проекта.
@@ -361,6 +367,15 @@ def _looks_like_env_issue(text: str, workdir: Path) -> bool:
     return False
 
 
+def _has_external_deps(workdir: Path) -> bool:
+    """Импортирует ли код проекта сторонние пакеты (значит, нужен манифест)."""
+    try:
+        return bool(external_imports(workdir))
+    except Exception as exc:  # noqa: BLE001 — аудит импортов вторичен
+        logger.warning("Аудит импортов не выполнен: %s", exc)
+        return False
+
+
 def detect_checks(workdir: Path) -> list[str]:
     """Какие проверки применимы к этому проекту (порядок = порядок выполнения)."""
     wd = Path(workdir)
@@ -371,6 +386,8 @@ def detect_checks(workdir: Path) -> list[str]:
         kinds.append("syntax")
     if _ruff_enabled(wd):
         kinds.append("ruff")
+    if _has_external_deps(wd):
+        kinds.append("deps")
     if _has_tests(wd):
         kinds.append("pytest")
     return kinds
@@ -442,6 +459,31 @@ def _check_ruff(workdir: Path, timeout: float) -> ProjectCheckResult:
     return ProjectCheckResult(
         ok=False, kind="ruff", command=command, returncode=proc.returncode,
         detail=out[-1500:],
+    )
+
+
+def _check_deps(workdir: Path, timeout: float) -> ProjectCheckResult:
+    """Манифест зависимостей покрывает импорты проекта (L48).
+
+    Приложение без `requirements.txt` (или с неполным манифестом) на деплое
+    падает на сборке: Render выполняет `pip install -r requirements.txt`, а
+    тесты в CI зелёные только потому, что пакет случайно стоит в окружении
+    фабрики. Проверка статическая (по AST), сети и pip не трогает.
+    """
+    command = f"{REQUIREMENTS_FILE}: сверка с импортами"
+    missing = missing_requirements(workdir)
+    if not missing:
+        return ProjectCheckResult(
+            ok=True, kind="deps", command=command, returncode=0,
+            detail=f"{REQUIREMENTS_FILE} покрывает сторонние импорты",
+        )
+    return ProjectCheckResult(
+        ok=False, kind="deps", command=command, returncode=1,
+        detail=(
+            f"сторонние импорты вне {REQUIREMENTS_FILE}: {', '.join(missing[:15])}\n"
+            f"Исправление: объявить каждый пакет строкой `name==version` в "
+            f"{REQUIREMENTS_FILE} (или убрать импорт)."
+        ),
     )
 
 
@@ -603,6 +645,7 @@ def _run_pytest_once(
 _RUNNERS = {
     "syntax": _check_syntax,
     "ruff": _check_ruff,
+    "deps": _check_deps,
     "pytest": _check_pytest,
 }
 

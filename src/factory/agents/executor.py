@@ -25,6 +25,7 @@ from factory.services.code_validation import (
     python_error_window,
     validate_many,
 )
+from factory.services.deps_manifest import autofix_requirements, requirements_block
 from factory.services.git_service import GitError, GitService
 from factory.services.import_audit import import_gaps_block
 from factory.services.project_check import (
@@ -61,6 +62,33 @@ MAX_SYMBOLS_PER_FILE = 15
 
 # Объявления верхнего уровня в Python-файле (для подсказки про ImportError).
 _SYMBOL_RE = re.compile(r"^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)", re.M)
+
+# Каталоги, которые не являются кодом продукта (для определения «это приложение»).
+_NON_CODE_DIRS = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", ".next",
+})
+
+# Правила для задачи в проекте-ПРИЛОЖЕНИИ (L48). У лендинга их нет: там только
+# HTML/CSS/JS, и лишние требования к бэкенду давали бы ложные провалы.
+APP_RULES = (
+    " - ЭТО ПРИЛОЖЕНИЕ (Python): код исполняют тесты проекта через pytest в этом "
+    "же интерпретаторе — импортировать можно только то, что установлено в "
+    "окружении или объявлено в requirements.txt;\n"
+    " - каждый сторонний импорт объявляй в requirements.txt строкой "
+    "`name==version` (stdlib и модули самого продукта — нет, pytest/ruff — нет); "
+    "если пакета нет в окружении, не используй его, а возьми доступный;\n"
+    " - приложение обязано подниматься: `app/main.py` с `app = FastAPI()`, "
+    "создание таблиц при старте (`init_db()`), подключённые роутеры, `/health`;\n"
+    " - поведение — в роутах и сервисах: валидация входа, коды ответа "
+    "(201/400/401/404/409), идемпотентность повторного запроса, изоляция данных "
+    "арендатора; без заглушек вместо логики и без выдуманных токенов;\n"
+    " - тест проверяет РЕЗУЛЬТАТ (код ответа + поля/записи в БД), а не только что "
+    "объект «существует»; своя БД в tmp_path, `with TestClient(app) as client:`, "
+    "сеть подменяется monkeypatch;\n"
+    " - HTML/JS/CSS — только если задача прямо требует UI: backend-задача не "
+    "обязана добавлять страницу.\n"
+)
 
 
 class DiffSchema(BaseModel):
@@ -291,6 +319,9 @@ class TaskExecutor(Agent):
                     provider=provider,
                 )
                 self.git.apply_patch(response.diff)
+                # Манифест зависимостей синхронизируем и в diff-режиме: без него
+                # проверка deps объявит регрессией появление нового импорта (L48).
+                autofix_requirements(self.git.workdir)
                 ci = self._project_checks()
                 failure, ci_notes = self._ci_gate(task, ci, baseline)
                 if failure:
@@ -388,6 +419,13 @@ class TaskExecutor(Agent):
         if fix.fixed:
             notes.append(f"ruff --fix: починено {fix.fixed} замечаний")
             self.log(f"{task.task_id}: ruff --fix починил {fix.fixed} замечаний")
+        # Манифест зависимостей — тоже детерминированно и до CI (L48): импорты
+        # берём из AST, версии — из установленных дистрибутивов. Приложение без
+        # requirements.txt деплой не соберёт.
+        deps = autofix_requirements(self.git.workdir)
+        if deps.added or deps.unresolved:
+            notes.append(deps.note())
+            self.log(f"{task.task_id}: {deps.note()}")
         ci = self._project_checks()
         failure, ci_notes = self._ci_gate(task, ci, baseline)
         notes.extend(ci_notes)
@@ -553,8 +591,9 @@ class TaskExecutor(Agent):
                 "HTML обязан быть валидным: все теги закрыты, контент внутри <body>. "
                 "Не оставляй TODO/заглушек. "
                 "СОБЛЮДАЙ ФАЙЛОВУЮ СТРУКТУРУ ИЗ test_spec: если тест проверяет "
-                "css/style.css, js/app.js или js/config.js — создай именно эти файлы "
-                "и НЕ инлайни CSS/JS в index.html. Не удаляй существующие файлы."
+                "css/style.css, js/app.js, js/config.js, app/main.py или "
+                "tests/test_*.py — создай именно эти файлы и НЕ инлайни CSS/JS в "
+                "index.html. Не удаляй существующие файлы."
             )
         else:
             instruction = (
@@ -562,6 +601,7 @@ class TaskExecutor(Agent):
                 "Изменяй ТОЛЬКО существующие файлы из списка выше либо создавай новые "
                 "с 'new file mode'. Только patch для git apply."
             )
+        app_block = self._app_rules_block()
         return (
             f"Задача {task.task_id}: {task.title}\n{task.description}\n"
             f"Критерии приёмки: {'; '.join(task.acceptance_criteria)}\n"
@@ -570,6 +610,7 @@ class TaskExecutor(Agent):
             f"{design_block}"
             f"{required_block}"
             f"{gaps_block}"
+            f"{app_block}"
             f"=== ТЕКУЩЕЕ СОДЕРЖИМОЕ РЕПОЗИТОРИЯ ===\n{snapshot}\n"
             "ПРАВИЛА КОДА:\n"
             " - пиши ПРОДУКТ идеи (его экраны/API/модули), а не каркас управления "
@@ -586,6 +627,36 @@ class TaskExecutor(Agent):
             "делай — иначе соседние тест-файлы упадут после тебя.\n"
             f"{instruction}"
         )
+
+    def _app_rules_block(self) -> str:
+        """Правила приложения + состояние зависимостей (пусто для лендинга).
+
+        Признак приложения берётся из рабочей копии (есть Python-код или
+        requirements.txt), а не из идеи: промпт задачи не знает идеи, а состав
+        файлов знает точно.
+        """
+        if not self._app_code_present():
+            return ""
+        block = ""
+        try:
+            block = requirements_block(self.git.workdir)
+        except Exception as exc:  # noqa: BLE001 — подсказка вторична
+            logger.warning("Аудит зависимостей не выполнен: %s", exc)
+        return f"=== ПРИЛОЖЕНИЕ: ПРАВИЛА И ЗАВИСИМОСТИ ===\n{APP_RULES}{block}\n"
+
+    def _app_code_present(self) -> bool:
+        """Есть ли в рабочей копии код приложения (Python или манифест)."""
+        workdir = self.git.workdir
+        if (workdir / "requirements.txt").is_file():
+            return True
+        try:
+            for path in workdir.rglob("*.py"):
+                if any(part in _NON_CODE_DIRS for part in path.relative_to(workdir).parts):
+                    continue
+                return True
+        except OSError:
+            return False
+        return False
 
     def _required_files_block(self, task: Task) -> str:
         """Файлы, которых test_spec требует, а в репозитории их ещё нет (L39).
@@ -632,13 +703,25 @@ class TaskExecutor(Agent):
             rows.append(line)
         return f"прогресс {self.state.overall_progress_pct:.0f}%; " + ", ".join(rows)
 
+    # Расширения файлов, которые test_spec может назвать явно. До L48 здесь были
+    # только html/css/js/json/py — `requirements.txt` и `pyproject.toml`
+    # (обязательные для приложения) в промпт не попадали.
+    _REQUIRED_PATH_SUFFIXES = (
+        r"(?:html|css|js|mjs|cjs|json|py|txt|toml|cfg|ini|yaml|yml|sql|md)"
+    )
+
     @staticmethod
     def _required_paths(spec: str) -> set[str]:
         """Пути, которые test_spec явно проверяет (test -f / grep по файлу)."""
         paths: set[str] = set()
         for m in re.finditer(r"test\s+-f\s+([^\s;&|]+)", spec):
             paths.add(m.group(1))
-        for m in re.finditer(r"([A-Za-z0-9_./-]+\.(?:html|css|js|json|py))", spec):
+        pattern = (
+            r"([A-Za-z0-9_./-]+\.(?:"
+            + TaskExecutor._REQUIRED_PATH_SUFFIXES[3:-1]
+            + r"))"
+        )
+        for m in re.finditer(pattern, spec):
             paths.add(m.group(1))
         return {p for p in paths if not p.startswith("-")}
 

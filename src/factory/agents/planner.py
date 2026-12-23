@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from factory.agents.base import Agent
 from factory.domain.design import DesignSpec
@@ -15,6 +16,7 @@ from factory.domain.task import TaskGraph
 from factory.llm import LLMClient
 from factory.services.plan_contracts import contract_feedback, repair_dependencies
 from factory.services.plan_coverage import coverage_feedback, uncovered_features
+from factory.services.product_kind import ProductKind, classify, is_app
 from factory.services.test_spec import ALLOWED_COMMANDS, spec_problems
 
 logger = logging.getLogger("factory.agents.planner")
@@ -49,7 +51,7 @@ class PlanningCouncil:
         # состояния, где половина функций идеи потеряна (real-10: раунд 1 покрывал
         # 4 из 5 функций, раунд 3 — ни одной). Худший раунд не должен затирать лучший.
         best: TaskGraph | None = None
-        best_rank: tuple[int, int] | None = None
+        best_rank: tuple[int, ...] | None = None
 
         for rnd in range(1, self.max_rounds + 1):
             # 1. Архитектор пишет план (первая итерация) или правит с учётом критики
@@ -136,6 +138,9 @@ class PlanningCouncil:
         feedback: str,
         design: DesignSpec | None = None,
     ) -> str:
+        # Тип продукта определяется детерминированно (L48): от него зависят и
+        # требования к задачам (витрина или приложение), и правила test_spec.
+        kind = classify(idea)
         base = (
             f"Идея: {idea.title}\nОписание: {idea.description}\n"
             f"Целевой рынок: {idea.target_market}\n"
@@ -150,8 +155,6 @@ class PlanningCouncil:
             "идея про голосового ассистента для сервисных команд — задачи про приём "
             "звонков, распознавание речи, сценарии, интеграцию с CRM и биллинг, "
             "а не про запуск задач по графу;\n"
-            " - если продукт — лендинг/SaaS, задачи должны создавать UI-файлы продукта "
-            "(index.html, style.css, app.js, страницы записи/напоминаний и т.п.);\n"
             " - каждая задача 15-60 минут работы; id T1..Tn;\n"
             " - обязателен machine-checkable acceptance criteria и test_spec; test_spec — "
             "РОВНО одна исполняемая shell-команда без описаний и без префикса 'pytest:'. "
@@ -163,11 +166,10 @@ class PlanningCouncil:
             "(>, >>), backticks, $(...), установка пакетов (pip/npm install), "
             "rm/mv и любые многострочные команды. Команда только читает и возвращает "
             "код выхода: 0 — проверка прошла;\n"
-            " - для одностраничного лендинга — не более 6 задач (объединяй секции), "
-            "иначе модель теряет структуру файлов;\n"
             " - depends_on формируют DAG без циклов;\n"
             " - assigned_tier: free|paid.\n"
         )
+        base += PlanningCouncil.product_kind_block(kind)
         features = list(getattr(idea, "core_features", None) or [])
         if features:
             listed = "\n".join(f"   * {item}" for item in features)
@@ -189,7 +191,116 @@ class PlanningCouncil:
             "задача, то она обязана быть в depends_on у задачи-создателя;\n"
             " - в test_spec путь к файлу пишется ровно так же, как в contracts.\n"
         )
-        base += (
+        base += PlanningCouncil.test_spec_rules_block(kind)
+        if design is not None:
+            tokens = ", ".join(f"{t.name}={t.value}" for t in design.tokens[:12])
+            base += (
+                "\nУТВЕРЖДЁННЫЙ МАКЕТ (реализация обязана ему соответствовать):\n"
+                f" - стиль: {design.style_guide}\n"
+                f" - токены: {tokens}\n"
+                f" - экраны: {', '.join(s.name for s in design.screens)}\n"
+                f" - компоненты: {', '.join(design.components)}\n"
+                f" - критерии соответствия: {'; '.join(design.conformance_criteria)}\n"
+                "Включи задачи реализации дизайна (у приложения это его UI-экраны: "
+                "дашборд, форма записи, страницы) и укажи в acceptance_criteria "
+                "проверки соответствия макету (наличие элементов, цвета токенов). "
+                "Для backend-задач (API, БД, фоновые задачи) критерии макета не нужны.\n"
+            )
+        if current:
+            base += (
+                f"\nПредыдущая версия:\n{current.model_dump_json(indent=2)}\n"
+                f"Критика, которую нужно учесть:\n{feedback}\n"
+                "ПРАВИЛО ПРАВКИ (обязательно): верни предыдущую версию КАК ЕСТЬ, "
+                "исправив ТОЛЬКО перечисленное в критике. Не переписывай план с нуля "
+                "и не удаляй задачи, о которых в критике ничего не сказано: удалённая "
+                "задача = потерянная функция продукта (за это план заворачивают). "
+                "Новые задачи добавляй только под непокрытые функции из критики и "
+                "называй функцию в title/description/acceptance_criteria дословно.\n"
+            )
+        return base
+
+    # ------------------------------------------------------------------
+    # Тип продукта: витрина или приложение (L48)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def product_kind_block(kind: ProductKind) -> str:
+        """Жёсткие требования к плану по типу продукта (L48).
+
+        До L48 единственным продуктом фабрики был лендинг: промпт требовал
+        `index.html`/`style.css`/`app.js`, ограничивал план шестью задачами и не
+        знал ни бэкенда, ни тестов поведения, ни манифеста зависимостей. Для
+        приложения нужны другие задачи — и они перечислены явно, а не выводятся
+        моделью из слова «SaaS».
+        """
+        if not kind.is_app:
+            return (
+                "ТИП ПРОДУКТА: ОДНОСТРАНИЧНАЯ ВИТРИНА (лендинг).\n"
+                " - задачи создают UI-файлы продукта (index.html, style.css, "
+                "app.js, страницы записи/напоминаний и т.п.);\n"
+                " - не более 6 задач (объединяй секции), иначе модель теряет "
+                "структуру файлов;\n"
+                " - серверная часть не нужна: форму принимает внешний сервис либо "
+                "она демонстрационная (честно скажи это в acceptance_criteria).\n"
+            )
+        return (
+            "ТИП ПРОДУКТА: ПРИЛОЖЕНИЕ (backend + API + база данных + тесты "
+            "поведения). Задачи обязаны создать работающее приложение, а не "
+            f"витрину. Определено детерминированно: {kind.reason()}.\n"
+            " - КАРКАС ПРИЛОЖЕНИЯ обязателен: точка входа `app/main.py` с "
+            "`app = FastAPI()` (или flask/django — что выбрано в tech_stack), "
+            "инициализация БД и создание таблиц при старте (`init_db()`), "
+            "подключение роутеров, `GET /health` -> 200;\n"
+            " - СЛОЙ ДАННЫХ: модели ORM в `app/models.py`, сессии в `app/db.py`, "
+            "схемы запросов/ответов в `app/schemas.py`; хранилище — SQLite-файл "
+            "(в тестах `tmp_path`), без внешних сервисов;\n"
+            " - КАЖДАЯ ФУНКЦИЯ ИДЕИ — это роут (HTTP-эндпоинт) или фоновая "
+            "операция ПЛЮС тест на её поведение в `tests/test_<тема>.py`;\n"
+            " - ГРАНИЦЫ ПОВЕДЕНИЯ обязательны в acceptance_criteria: коды ответа "
+            "(201 создано, 400 невалидные данные, 401 без токена, 404 чужой или "
+            "несуществующий объект, 409 конфликт), идемпотентность повторного "
+            "запроса, изоляция данных арендатора (если в идее несколько "
+            "салонов/аккаунтов);\n"
+            " - ВНЕШНИЕ СЕРВИСЫ (платежи, мессенджеры, календарь) — только за "
+            "честным флагом «нет ключа -> честный отказ», без выдуманных токенов "
+            "и без реальной сети в тестах (сеть подменяется monkeypatch);\n"
+            " - МАНИФЕСТ ЗАВИСИМОСТЕЙ обязателен: отдельная задача создаёт "
+            "`requirements.txt` с ТОЧНЫМИ версиями всего, что импортирует код "
+            "(`fastapi==0.115.0`), без диапазонов; stdlib и модули самого продукта "
+            "в манифест не идут, pytest/ruff в манифест продукта не входят;\n"
+            " - ТЕСТЫ ОБЯЗАТЕЛЬНЫ: минимум один `tests/test_*.py` с реальными "
+            "проверками поведения через `TestClient`; тест проверяет результат "
+            "(код ответа + поля/записи в БД), а не только «файл существует»;\n"
+            " - объём плана 6-12 задач; каждая — вертикальный срез (модель + роут "
+            "+ тест) либо каркас. Не разбивай на «все модели» и «все роуты» "
+            "отдельными задачами;\n"
+            " - test_spec задачи-функции — `python3 -m pytest -q tests/test_<тема>.py`; "
+            "`test -f` допустим только для задач-файлов (каркас, манифест), но не "
+            "как единственная проверка поведения.\n"
+        )
+
+    @staticmethod
+    def test_spec_rules_block(kind: ProductKind) -> str:
+        """Правила test_spec: свои для витрины, свои для приложения."""
+        if kind.is_app:
+            return (
+                "ПРАВИЛА test_spec для ПРИЛОЖЕНИЯ (иначе проверка ложно падает):\n"
+                " - поведение проверяется только тестом: `python3 -m pytest -q "
+                "tests/test_<тема>.py`; НЕ подменяй проверку поведения командой "
+                "`test -f`;\n"
+                " - `test -f <файл>` допустим для задач, которые создают только "
+                "файл (каркас, requirements.txt, README);\n"
+                " - `grep -q` по Python-файлу допустим как быстрая проверка "
+                "контракта (имя класса/роута), но не вместо теста поведения;\n"
+                " - ЗАПРЕЩЕНЫ интерпретаторы с inline-кодом (`python -c`, `node -e`): "
+                "test_spec только читает файлы, запускает тесты и возвращает код "
+                "выхода;\n"
+                " - тесты обязаны быть изолированными: своя БД в `tmp_path`, "
+                "`with TestClient(app) as client:`, никаких обращений в сеть;\n"
+                " - test_spec идемпотентен: повторный запуск на том же коде даёт "
+                "тот же вердикт (никаких `rm`, подчисток и записей в файлы).\n"
+            )
+        return (
             "ПРАВИЛА test_spec (иначе проверка ложно падает):\n"
             " - проверяй то, что не зависит от CSS-фреймворка: наличие файлов, id/секций, "
             "семантических тегов, ключевых CSS-токенов (--color-primary: #2563EB);\n"
@@ -204,30 +315,51 @@ class PlanningCouncil:
             "не требуй подстроку без кавычки;\n"
             " - test_spec должен быть идемпотентным и не зависеть от node_modules/dist.\n"
         )
-        if design is not None:
-            tokens = ", ".join(f"{t.name}={t.value}" for t in design.tokens[:12])
-            base += (
-                "\nУТВЕРЖДЁННЫЙ МАКЕТ (реализация обязана ему соответствовать):\n"
-                f" - стиль: {design.style_guide}\n"
-                f" - токены: {tokens}\n"
-                f" - экраны: {', '.join(s.name for s in design.screens)}\n"
-                f" - компоненты: {', '.join(design.components)}\n"
-                f" - критерии соответствия: {'; '.join(design.conformance_criteria)}\n"
-                "Включи задачи реализации дизайна и укажи в acceptance_criteria проверки "
-                "соответствия макету (наличие элементов, цвета токенов).\n"
+
+    @staticmethod
+    def structure_feedback(idea: Idea, draft: TaskGraph) -> str:
+        """Детерминированный гейт структуры плана приложения (L48).
+
+        План без тестов, без манифеста зависимостей или без точки входа — это не
+        приложение, а набор файлов: продукт нельзя ни запустить, ни задеплоить,
+        ни проверить. Проверка идёт по тексту задач (title + description +
+        acceptance_criteria + test_spec), а не по мнению критика.
+        """
+        if not is_app(idea):
+            return ""
+        parts: list[str] = []
+        for task in draft.tasks:
+            parts.append(task.title)
+            parts.append(task.description)
+            parts.extend(task.acceptance_criteria or [])
+            parts.append(task.test_spec)
+        haystack = "\n".join(parts)
+        missing: list[str] = []
+        if not re.search(r"tests?/test_\w+\.py|pytest", haystack):
+            missing.append(
+                "нет ни одной задачи с тестом поведения (`tests/test_*.py`, "
+                "`python3 -m pytest -q ...`)"
             )
-        if current:
-            base += (
-                f"\nПредыдущая версия:\n{current.model_dump_json(indent=2)}\n"
-                f"Критика, которую нужно учесть:\n{feedback}\n"
-                "ПРАВИЛО ПРАВКИ (обязательно): верни предыдущую версию КАК ЕСТЬ, "
-                "исправив ТОЛЬКО перечисленное в критике. Не переписывай план с нуля "
-                "и не удаляй задачи, о которых в критике ничего не сказано: удалённая "
-                "задача = потерянная функция продукта (за это план заворачивают). "
-                "Новые задачи добавляй только под непокрытые функции из критики и "
-                "называй функцию в title/description/acceptance_criteria дословно.\n"
+        if not re.search(r"requirements\.txt|pyproject\.toml", haystack):
+            missing.append(
+                "нет задачи, создающей манифест зависимостей (`requirements.txt` "
+                "с точными версиями импортируемых пакетов)"
             )
-        return base
+        if not re.search(
+            r"(?:app/)?(?:main|asgi|wsgi|server|application)\.py|FastAPI\(|Flask\(|Django",
+            haystack,
+        ):
+            missing.append(
+                "нет задачи с точкой входа приложения (`app/main.py` с "
+                "`app = FastAPI()`, создание таблиц, подключение роутеров)"
+            )
+        if not missing:
+            return ""
+        lines = "\n".join(f" - {item}" for item in missing)
+        return (
+            "ПЛАН НЕ СОБИРАЕТ ПРИЛОЖЕНИЕ (детерминированная проверка структуры):\n"
+            + lines
+        )
 
     @staticmethod
     def _spec_feedback(draft: TaskGraph) -> str:
@@ -261,11 +393,16 @@ class PlanningCouncil:
         """Задачи используют файлы друг друга без зависимости (детерминированно)."""
         return contract_feedback(draft)
 
-    def _blocker_rank(self, idea: Idea, draft: TaskGraph) -> tuple[int, int]:
-        """(непокрытые функции идеи, порванные контракты) — меньше значит лучше."""
+    def _blocker_rank(self, idea: Idea, draft: TaskGraph) -> tuple[int, ...]:
+        """(непокрытые функции, порванные контракты, дыры структуры) — меньше лучше."""
         contracts = contract_feedback(draft)
         gaps = sum(1 for line in contracts.splitlines() if line.strip().startswith("- "))
-        return len(uncovered_features(idea, draft)), gaps
+        structure = sum(
+            1
+            for line in PlanningCouncil.structure_feedback(idea, draft).splitlines()
+            if line.strip().startswith("- ")
+        )
+        return len(uncovered_features(idea, draft)), gaps, structure
 
     def _hard_blockers(self, idea: Idea, draft: TaskGraph) -> str:
         """Детерминированные блокеры плана: функции идеи и контракты задач.
@@ -279,6 +416,7 @@ class PlanningCouncil:
             part for part in (
                 self._coverage_feedback(idea, draft),
                 self._contract_feedback(draft),
+                PlanningCouncil.structure_feedback(idea, draft),
             ) if part
         )
 
@@ -287,12 +425,16 @@ class PlanningCouncil:
         spec_notes = self._spec_feedback(draft)
         cov_notes = self._coverage_feedback(idea, draft)
         contract_notes = self._contract_feedback(draft)
+        structure_notes = PlanningCouncil.structure_feedback(idea, draft)
         # Mock-режим: детерминированно считаем план валидным (DAG уже проверен).
         # Пустая строка = консенсус достигнут (plan() проверяет not feedback.strip()).
         if getattr(self.llm, "settings", None) and self.llm.settings.llm_backend == "mock":
             errors = draft.validate_dependencies()
             return "\n".join(
-                p for p in ("; ".join(errors), spec_notes, cov_notes, contract_notes) if p
+                p for p in (
+                    "; ".join(errors), spec_notes, cov_notes, contract_notes,
+                    structure_notes,
+                ) if p
             )
 
         prompt = (
@@ -310,7 +452,9 @@ class PlanningCouncil:
             text = "" if feedback.lower() == "ok" else feedback
         except Exception:  # noqa: BLE001
             text = ""
-        return "\n".join(p for p in (text, spec_notes, cov_notes, contract_notes) if p)
+        return "\n".join(
+            p for p in (text, spec_notes, cov_notes, contract_notes, structure_notes) if p
+        )
 
     def _finalize(self, finalizer: Agent, idea: Idea, draft: TaskGraph) -> TaskGraph:
         prompt = (
