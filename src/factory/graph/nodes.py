@@ -37,7 +37,14 @@ from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.strategy import StrategyReport
 from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
-from factory.services import content_kit, niche_templates, release, showcase, video_promo
+from factory.services import (
+    content_kit,
+    niche_templates,
+    referrals,
+    release,
+    showcase,
+    video_promo,
+)
 from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
 from factory.services.complexity import measure_complexity
@@ -1890,6 +1897,38 @@ def publish_node(state: FactoryState, deps: GraphDeps) -> dict:
     return {"published": published, "outreach_log": _publish_outreach(state, deps, gate)}
 
 
+def _award_referral(state: FactoryState, deps: GraphDeps, project_id: str) -> str:
+    """Начислить бесплатный забег пригласившему (L65). Пусто — не за что.
+
+    Работает только для тенанта-аккаунта: приглашённый — это аккаунт, который
+    вошёл по реферальной ссылке, а не анонимный поток. Если релиз не первый,
+    `claim_release` вернёт `None` и кредитов не прибавится.
+    """
+    slug = str(state.get("tenant_id") or "").strip().lower()
+    if not slug:
+        return ""
+    settings = getattr(getattr(deps, "llm", None), "settings", None)
+    store = referrals.ReferralStore(
+        getattr(settings, "referrals_path", referrals.DEFAULT_PATH),
+        reward=int(getattr(settings, "referral_reward", referrals.DEFAULT_REWARD) or 0),
+    )
+    owner = store.claim_release(slug, project_id)
+    if not owner:
+        return ""
+    if store.reward > 0:
+        from factory.services.accounts import DEFAULT_PATH as ACCOUNTS_PATH
+        from factory.services.accounts import AccountStore
+
+        AccountStore(getattr(settings, "accounts_path", ACCOUNTS_PATH)).add_credits(
+            owner, store.reward,
+        )
+    logger.info(
+        "Реферал: %s дошёл до релиза (%s), %s получил +%d забег(ов)",
+        slug, project_id, owner, store.reward,
+    )
+    return owner
+
+
 def release_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Появление продукта в свет — обязательный шаг конвейера (L58).
 
@@ -1965,6 +2004,12 @@ def release_node(state: FactoryState, deps: GraphDeps) -> dict:
     except Exception as exc:  # noqa: BLE001 — шаблон не должен ронять граф
         logger.warning("template.json не записан: %s", exc)
     if report.released:
+        # Реферальная петля (L65): приглашённый дошёл до релиза — пригласивший
+        # получает бесплатный забег. Начисляем один раз за приглашённого.
+        try:
+            _award_referral(state, deps, pid)
+        except Exception as exc:  # noqa: BLE001 — учёт не должен ронять граф
+            logger.warning("Реферальный забег не начислен: %s", exc)
         logger.info("Продукт в свете: %s", report.as_line())
         return {
             "release": data,

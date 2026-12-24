@@ -55,6 +55,8 @@ storage_app = typer.Typer(help="Хранилище чекпоинтов: отч�
 app.add_typer(storage_app, name="storage")
 account_app = typer.Typer(help="Аккаунты, ключи и кредиты забегов (L63).")
 app.add_typer(account_app, name="account")
+referral_app = typer.Typer(help="Реферальная петля: приглашения и бесплатные забеги (L65).")
+app.add_typer(referral_app, name="referral")
 
 console = Console()
 
@@ -677,6 +679,111 @@ def account_rotate(email: str = typer.Argument(..., help="E-mail аккаунт�
     )
 
 
+def _loop_k(settings: Any) -> Any:
+    """Множитель петли роста (L65) по фактам на диске.
+
+    Звенья те же, что в плане: релизов на владельца × показов на релиз ×
+    конверсия показа в новый забег. Аккаунты — владельцы фабрики, витрины в
+    свете — релизы, переходы по `/r/<id>` — показы, приглашения — новые забеги.
+    """
+    from factory.services.accounts import AccountStore
+    from factory.services.clicks import total as clicks_total
+    from factory.services.gallery import cards as gallery_cards
+    from factory.services.referrals import ReferralStore, loop_k
+
+    return loop_k(
+        owners=len(AccountStore(settings.accounts_path).list()) or 1,
+        releases=len(gallery_cards(settings.workdir_root)),
+        views=clicks_total(settings.clicks_path),
+        invites=ReferralStore(
+            settings.referrals_path, reward=settings.referral_reward,
+        ).total()["invited"],
+    )
+
+
+@referral_app.command("link")
+def referral_link(
+    email: str = typer.Argument(..., help="E-mail владельца"),
+    json_out: bool = typer.Option(False, "--json", help="Печатать как JSON"),
+) -> None:
+    """Реферальная ссылка владельца: `/login?ref=<код>` (L65)."""
+    _log()
+    from factory.services.accounts import slug_of
+    from factory.services.referrals import ReferralStore, invite_path, invite_url
+
+    slug = slug_of(email)
+    if not slug:
+        console.print("[red]Некорректный e-mail.[/red]")
+        raise typer.Exit(code=2)
+    s = get_settings()
+    store = ReferralStore(s.referrals_path, reward=s.referral_reward)
+    code = store.code_for(slug)
+    payload = {
+        "slug": slug,
+        "code": code,
+        "path": invite_path(code),
+        "url": invite_url(code, str(getattr(s, "factory_url", "") or "")),
+        "reward": store.reward,
+    }
+    if json_out:
+        console.print_json(json.dumps(payload, ensure_ascii=False))
+        return
+    console.print(f"[bold]{email}[/bold] ({slug})")
+    console.print(f"  ссылка:  [cyan]{payload['url']}[/cyan]")
+    console.print(
+        f"  награда: {store.reward} бесплатных забег(ов) за приглашённого, "
+        "который дошёл до релиза"
+    )
+
+
+@referral_app.command("stats")
+def referral_stats(
+    json_out: bool = typer.Option(False, "--json", help="Печатать как JSON"),
+) -> None:
+    """Рефералы по владельцам и множитель петли K (L65)."""
+    _log()
+    from factory.services.referrals import ReferralStore
+
+    s = get_settings()
+    store = ReferralStore(s.referrals_path, reward=s.referral_reward)
+    owners = [store.stats(slug).as_dict() for slug in store.owners()]
+    total = store.total()
+    k = _loop_k(s)
+    if json_out:
+        console.print_json(json.dumps(
+            {"owners": owners, "total": total, "k": k.as_dict()},
+            ensure_ascii=False,
+        ))
+        return
+    if not owners:
+        console.print(
+            "[yellow]Приглашений пока нет.[/yellow] Ссылка владельца: "
+            "`factory referral link EMAIL` → `/login?ref=<код>`."
+        )
+    else:
+        table = Table(title="Рефералы")
+        table.add_column("Владелец")
+        table.add_column("Ссылка")
+        table.add_column("Приглашено", justify="right")
+        table.add_column("До релиза", justify="right")
+        table.add_column("Забегов", justify="right")
+        for row in owners:
+            table.add_row(
+                row["slug"],
+                row["path"] or "—",
+                str(row["invited"]),
+                str(row["released"]),
+                str(row["credits"]),
+            )
+        console.print(table)
+    console.print(
+        f"[bold]Итого:[/bold] владельцев {total['owners']}, приглашений "
+        f"{total['invited']}, дошли до релиза {total['released']}, "
+        f"начислено забегов {total['credits']}"
+    )
+    console.print(k.as_line())
+
+
 @app.command()
 def demo() -> None:
     """Полный прогон с auto-approve гейтов (ТОЛЬКО для демо/тестов)."""
@@ -1040,6 +1147,12 @@ def report(
         spend = g.llm.spend_for_project(pid)
         if spend is not None:
             text += f"\n\n{spend_line(spend, mrr_usd=snapshot.mrr)}"
+        # Множитель петли (L65): та же формула, что в `factory referral stats`.
+        # Без данных звено даёт ноль — и в отчёте видно, что петля ещё не замкнута.
+        try:
+            text += f"\n\n**Петля роста:** {_loop_k(s).as_line()}"
+        except Exception:  # noqa: BLE001 — счётчик не должен ломать отчёт
+            pass
 
         console.print(text)
         console.print(f"[dim]source={snapshot.source}[/dim]")

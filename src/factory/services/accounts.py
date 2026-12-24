@@ -43,6 +43,8 @@ MAX_TOKENS = 200
 MAX_ACCOUNTS = 1000
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[A-Za-z0-9][A-Za-z0-9.-]{0,190}\.[A-Za-z]{2,12}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+# Реферальный код приглашения (L65): ссылка `/login?ref=<код>`.
+REF_RE = re.compile(r"^[a-z0-9]{4,24}$")
 
 
 def _now() -> str:
@@ -75,6 +77,12 @@ def slug_of(email: str) -> str:
     digest = hashlib.sha256(mail.encode("utf-8")).hexdigest()[:6]
     slug = f"{base}-{digest}"
     return slug if SLUG_RE.match(slug) else ""
+
+
+def clean_ref(value: Any) -> str:
+    """Код приглашения из ссылки `?ref=…`: пусто, если это не похоже на код."""
+    code = str(value or "").strip().lower()
+    return code if REF_RE.match(code) else ""
 
 
 def new_api_key() -> str:
@@ -243,8 +251,12 @@ class AccountStore:
             return False
         return moment > datetime.now(UTC)
 
-    def request_login(self, email: str) -> LoginLink | None:
-        """Выдать одноразовую ссылку входа. Неверный e-mail -> None."""
+    def request_login(self, email: str, *, ref: str = "") -> LoginLink | None:
+        """Выдать одноразовую ссылку входа. Неверный e-mail -> None.
+
+        `ref` — реферальный код приглашения (L65): он едет вместе со ссылкой,
+        чтобы подтверждение входа засчитало приглашение, а не потеряло его.
+        """
         mail = valid_email(email)
         if not mail:
             return None
@@ -258,13 +270,28 @@ class AccountStore:
         expires = (datetime.now(UTC) + timedelta(minutes=self.ttl_minutes)).isoformat(
             timespec="seconds",
         )
-        tokens[token] = {"email": mail, "expires_at": expires}
+        row: dict[str, Any] = {"email": mail, "expires_at": expires}
+        code = clean_ref(ref)
+        if code:
+            row["ref"] = code
+        tokens[token] = row
         if len(tokens) > MAX_TOKENS:
             ordered = sorted(tokens.items(), key=lambda kv: str(kv[1].get("expires_at") or ""))
             tokens = dict(ordered[-MAX_TOKENS:])
         data["tokens"] = tokens
         self._write(data)
         return LoginLink(token=token, expires_at=expires)
+
+    def token_info(self, token: str) -> dict[str, str]:
+        """Что лежит в живой ссылке входа: e-mail и реф-код (L65).
+
+        Читается до `confirm_login`, чтобы отличить регистрацию по приглашению
+        от повторного входа уже существующего аккаунта.
+        """
+        row = self._read()["tokens"].get(str(token or "").strip())
+        if not isinstance(row, dict) or not self._alive(row):
+            return {}
+        return {"email": valid_email(row.get("email")), "ref": clean_ref(row.get("ref"))}
 
     def confirm_login(self, token: str, *, credits: int | None = None) -> Account | None:
         """Подтвердить ссылку: создать аккаунт с ключом или обновить вход.
@@ -341,6 +368,10 @@ class AccountStore:
         if account is None:
             return None
         return self._add_credits(account.slug, max(0, int(credits)))
+
+    def add_credits(self, slug: str, credits: int) -> Account | None:
+        """Начислить кредиты по slug тенанта (реферальный забег, L65)."""
+        return self._add_credits(str(slug or "").strip().lower(), max(0, int(credits)))
 
     def spend(self, slug: str, n: int = 1) -> tuple[bool, int]:
         """Списать забеги: `(получилось, остаток)`. Нет кредитов — не списываем."""

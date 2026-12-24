@@ -269,6 +269,13 @@ class Settings(BaseSettings):
     accounts_path: Path = Path("data/accounts.json")
     # Сколько забегов даётся новому аккаунту (каждый новый поток списывает один).
     auth_credits: int = Field(default=3, ge=0, le=1000)
+    # --- Реферальная петля (L65) ---
+    # Файл рефералов: кто кого пригласил, дошёл ли приглашённый до релиза и
+    # начислены ли за это кредиты. Общий для всех тенантов: он их и связывает.
+    referrals_path: Path = Path("data/referrals.json")
+    # Сколько бесплатных забегов получает пригласивший за приглашённого,
+    # который дошёл до релиза (не за регистрацию — иначе выгодны пустые входы).
+    referral_reward: int = Field(default=1, ge=0, le=100)
     # --- Product Hunt (Фаза 4+) ---
     # true -> гейт PUBLIC_COMMUNICATION получает unlock publish:producthunt и
     # publish_node собирает launch-пакет. У Product Hunt API v2 НЕТ mutation
@@ -396,6 +403,7 @@ class Settings(BaseSettings):
         "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
         "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
         "notion_snapshot_dir", "backup_dir", "clicks_path", "accounts_path",
+        "referrals_path",
         mode="before",
     )
     @classmethod

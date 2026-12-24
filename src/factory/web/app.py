@@ -414,6 +414,20 @@ def _account_store(settings: Any) -> Any:
     )
 
 
+def _referral_store(settings: Any) -> Any:
+    """Хранилище рефералов (L65): коды владельцев и приглашённые.
+
+    Отдельно от аккаунтов: реферальный учёт не даёт доступа, поэтому он
+    работает и тогда, когда вход из UI выключен.
+    """
+    from factory.services.referrals import ReferralStore
+
+    return ReferralStore(
+        getattr(settings, "referrals_path", "data/referrals.json"),
+        reward=int(getattr(settings, "referral_reward", 1) or 0),
+    )
+
+
 def _tenant_from_key(settings: Any, token: str) -> str:
     """Тенант по ключу, выданному аккаунтом из UI (L63). Нет ключа -> пусто."""
     store = _account_store(settings)
@@ -1502,31 +1516,51 @@ def _auth_page(title: str, body: str, *, status_code: int = 200) -> HTMLResponse
 
 # Письмо фабрика не отправляет (наружу ничего без гейта владельца), поэтому
 # страница входа показывает ссылку прямо в ответе — как и `POST /api/auth/login`.
-_LOGIN_FORM = (
-    "<p>Введите e-mail: фабрика выдаст одноразовую ссылку входа и собственный "
-    "ключ доступа к API. Письмо никуда не уходит — ссылка появится здесь же.</p>"
-    "<form id=\"f\"><input id=\"e\" type=\"email\" name=\"email\" "
-    "placeholder=\"you@example.com\" autocomplete=\"email\" required>"
-    "<button type=\"submit\">Получить ссылку входа</button></form>"
-    "<pre id=\"out\" hidden></pre>"
-    "<script>"
-    "document.getElementById('f').addEventListener('submit',async function(ev){"
-    "ev.preventDefault();"
-    "var out=document.getElementById('out');"
-    "var res=await fetch('/api/auth/login',{method:'POST',"
-    "headers:{'Content-Type':'application/json'},"
-    "body:JSON.stringify({email:document.getElementById('e').value})});"
-    "var data=await res.json().catch(function(){return {};});"
-    "out.hidden=false;"
-    "if(!res.ok){out.textContent=data.detail||'Не получилось';return;}"
-    "out.textContent='Ссылка входа (действует 15 минут): '+data.url;"
-    "});"
-    "</script>"
-)
+def _login_form(ref: str = "") -> str:
+    """Форма входа; `ref` — реферальный код приглашения (L65).
+
+    Код едет вместе с формой: иначе приглашение терялось бы на первом же шаге
+    (человек пришёл по ссылке, а фабрика не помнит, кто его позвал).
+    """
+    from factory.services.referrals import valid_code
+
+    code = valid_code(ref)
+    note = (
+        "<p>Вы пришли по приглашению: после входа у вас будет свой ключ и кредиты "
+        "на забеги. Пригласивший получит бесплатный забег, когда ваш продукт "
+        "выйдет в свет.</p>"
+        if code
+        else ""
+    )
+    return (
+        "<p>Введите e-mail: фабрика выдаст одноразовую ссылку входа и собственный "
+        "ключ доступа к API. Письмо никуда не уходит — ссылка появится здесь же.</p>"
+        f"{note}"
+        "<form id=\"f\"><input id=\"e\" type=\"email\" name=\"email\" "
+        "placeholder=\"you@example.com\" autocomplete=\"email\" required>"
+        "<button type=\"submit\">Получить ссылку входа</button></form>"
+        "<pre id=\"out\" hidden></pre>"
+        "<script>"
+        f"var REF = {json.dumps(code)};"
+        "document.getElementById('f').addEventListener('submit',async function(ev){"
+        "ev.preventDefault();"
+        "var out=document.getElementById('out');"
+        "var res=await fetch('/api/auth/login',{method:'POST',"
+        "headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({email:document.getElementById('e').value,ref:REF})});"
+        "var data=await res.json().catch(function(){return {};});"
+        "out.hidden=false;"
+        "if(!res.ok){out.textContent=data.detail||'Не получилось';return;}"
+        "out.textContent='Ссылка входа (действует 15 минут): '+data.url;"
+        "});"
+        "</script>"
+    )
 
 
-def _auth_ok_page(account: Any) -> HTMLResponse:
-    """Страница после перехода по ссылке: тенант, кредиты и ключ (один раз)."""
+def _auth_ok_page(account: Any, ref_code: str = "") -> HTMLResponse:
+    """Страница после перехода по ссылке: тенант, кредиты, ключ и приглашение."""
+    from factory.services.referrals import invite_path
+
     key = html.escape(str(account.api_key))
     slug = html.escape(str(account.slug))
     mail = html.escape(str(account.email))
@@ -1536,6 +1570,13 @@ def _auth_ok_page(account: Any) -> HTMLResponse:
         "-d '{\"thread_id\": \"my-app\", \"idea\": \"...\"}' "
         "http://127.0.0.1:8000/api/threads/run"
     )
+    path = invite_path(ref_code)
+    invite = (
+        f"<p>Пригласите друга: <code>{html.escape(path)}</code> — бесплатный забег "
+        "начислится, когда его продукт выйдет в свет (L65).</p>"
+        if path
+        else ""
+    )
     body = (
         f"<p>Вы вошли как <b>{mail}</b>. Тенант: <code>{slug}</code>, "
         f"кредитов забегов: {int(account.credits)}.</p>"
@@ -1543,6 +1584,7 @@ def _auth_ok_page(account: Any) -> HTMLResponse:
         f"<pre>{key}</pre>"
         "<p>Проверить ключ и остаток кредитов: <code>GET /api/account</code>.</p>"
         f"<pre>{html.escape(curl)}</pre>"
+        f"{invite}"
         f"<p>Кредиты пополняет владелец: "
         f"<code>factory account grant {mail} 5</code></p>"
     )
@@ -1550,14 +1592,15 @@ def _auth_ok_page(account: Any) -> HTMLResponse:
 
 
 class LoginRequest(BaseModel):
-    """Запрос одноразовой ссылки входа (L63)."""
+    """Запрос одноразовой ссылки входа (L63) и реферального кода (L65)."""
 
     email: str = Field(default="", max_length=254)
+    ref: str = Field(default="", max_length=64)
 
 
 @app.get("/login", response_class=HTMLResponse)
-async def login_page() -> HTMLResponse:
-    """Страница входа по e-mail (L63). Выключенные аккаунты -> 403."""
+async def login_page(ref: str = Query(default="", max_length=64)) -> HTMLResponse:
+    """Страница входа по e-mail (L63) и по приглашению `?ref=<код>` (L65)."""
     if not get_settings().accounts_enabled:
         return _auth_page(
             "Вход выключен",
@@ -1565,7 +1608,7 @@ async def login_page() -> HTMLResponse:
             "и перезапустите <code>factory web</code>.</p>",
             status_code=403,
         )
-    return _auth_page("Вход в AI Factory", _LOGIN_FORM)
+    return _auth_page("Вход в AI Factory", _login_form(ref))
 
 
 @app.post("/api/auth/login", status_code=202)
@@ -1586,7 +1629,7 @@ async def auth_login(body: LoginRequest) -> dict:
     mail = valid_email(body.email)
     if not mail:
         raise HTTPException(status_code=400, detail="Нужен корректный e-mail")
-    link = store.request_login(mail)
+    link = store.request_login(mail, ref=body.ref)
     if link is None:
         raise HTTPException(status_code=400, detail="Нужен корректный e-mail")
     base = str(getattr(settings, "public_url", "") or "").rstrip("/")
@@ -1595,6 +1638,7 @@ async def auth_login(body: LoginRequest) -> dict:
         "path": link.path,
         "url": f"{base}{link.path}" if base else link.path,
         "expires_at": link.expires_at,
+        "ref": _referral_store(settings).owner_of_code(body.ref),
         "detail": "Письмо фабрика не отправляет: откройте ссылку сами",
     }
 
@@ -1613,6 +1657,10 @@ async def auth_confirm(token: str) -> HTMLResponse:
             "<p>Аккаунты не включены: ссылка входа не работает.</p>",
             status_code=403,
         )
+    # Приглашение (L65): засчитываем только новую регистрацию, а не повторный
+    # вход уже существующего аккаунта, — иначе приглашали бы своих же.
+    info = store.token_info(token)
+    existed = bool(info.get("email")) and store.by_email(info["email"]) is not None
     account = store.confirm_login(token)
     if account is None:
         return _auth_page(
@@ -1621,12 +1669,20 @@ async def auth_confirm(token: str) -> HTMLResponse:
             "<a href=\"/login\">/login</a>.</p>",
             status_code=410,
         )
-    return _auth_ok_page(account)
+    referrals = _referral_store(settings)
+    if not existed and info.get("ref"):
+        try:
+            invite = referrals.register(info["ref"], account.slug)
+            if invite is not None:
+                logger.info("Приглашение: %s → %s", invite.slug, invite.by)
+        except Exception as exc:  # noqa: BLE001 — учёт не должен ломать вход
+            logger.warning("Приглашение не записано: %s", exc)
+    return _auth_ok_page(account, referrals.code_for(account.slug))
 
 
 @app.get("/api/account")
 async def account_view(request: Request) -> dict:
-    """Свой аккаунт по предъявленному ключу (L63): кредиты и подсказка ключа."""
+    """Свой аккаунт по предъявленному ключу (L63): кредиты, ключ и приглашения."""
     settings = get_settings()
     store = _account_store(settings)
     if store is None:
@@ -1638,7 +1694,30 @@ async def account_view(request: Request) -> dict:
         raise HTTPException(
             status_code=401, detail="Нужен ключ аккаунта в заголовке Authorization: Bearer",
         )
-    return account.as_public_dict()
+    payload = account.as_public_dict()
+    base = str(getattr(settings, "public_url", "") or "").rstrip("/")
+    payload["referral"] = _referral_store(settings).stats(account.slug).as_dict(base)
+    return payload
+
+
+@app.get("/api/referral")
+async def referral_view(request: Request) -> dict:
+    """Своя реферальная ссылка и её результат (L65): приглашённые и релизы."""
+    settings = get_settings()
+    store = _account_store(settings)
+    if store is None:
+        raise HTTPException(
+            status_code=404, detail="Аккаунты выключены (FACTORY_ACCOUNTS_ENABLED)",
+        )
+    account = store.by_key(_bearer_token(request))
+    if account is None:
+        raise HTTPException(
+            status_code=401, detail="Нужен ключ аккаунта в заголовке Authorization: Bearer",
+        )
+    referrals = _referral_store(settings)
+    referrals.code_for(account.slug)
+    base = str(getattr(settings, "public_url", "") or "").rstrip("/")
+    return referrals.stats(account.slug).as_dict(base)
 
 
 @app.get("/api/unsubscribe", response_class=HTMLResponse)
