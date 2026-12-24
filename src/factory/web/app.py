@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -1398,6 +1398,87 @@ async def showcase_card(project_id: str) -> dict:
     data = card.as_dict()
     data["remix_idea"] = showcase_service.remix_idea(card)
     return data
+
+
+# ------------------------------------------- галерея, шаблоны, sitemap (L64)
+
+
+def _public_base(request: Request) -> str:
+    """Публичный адрес фабрики: `FACTORY_PUBLIC_URL`, иначе — из запроса.
+
+    Абсолютные ссылки нужны `sitemap.xml` и `canonical`: их краулер читает без
+    браузера. Адрес не выдумывается — берётся из настроек, а если владелец его
+    не задал, используется тот, по которому пришёл сам запрос.
+    """
+    base = str(getattr(get_settings(), "factory_url", "") or "").rstrip("/")
+    if base:
+        return base
+    return f"{request.url.scheme}://{request.url.netloc}"
+
+
+@app.get("/gallery", response_class=HTMLResponse)
+async def gallery_page(request: Request) -> HTMLResponse:
+    """Публичная галерея релизов в свете (L64): SSR-список, без API-ключа."""
+    from factory.services import gallery as gallery_service
+
+    root = Path(get_settings().workdir_root)
+    return HTMLResponse(
+        gallery_service.render_gallery(
+            gallery_service.items(root),
+            templates=gallery_service.niche_catalog(root),
+            base_url=_public_base(request),
+        )
+    )
+
+
+@app.get("/templates", response_class=HTMLResponse)
+async def templates_page(request: Request) -> HTMLResponse:
+    """Каталог шаблонов ниш из `NicheThesis` (L64): только релизы в свете."""
+    from factory.services import gallery as gallery_service
+
+    root = Path(get_settings().workdir_root)
+    return HTMLResponse(
+        gallery_service.render_niches(
+            gallery_service.niche_catalog(root), base_url=_public_base(request),
+        )
+    )
+
+
+@app.get("/t/{slug}", response_class=HTMLResponse)
+async def template_page(slug: str, request: Request) -> HTMLResponse:
+    """Страница одного шаблона ниши; неизвестный slug — 404 без чужих данных."""
+    from factory.services import gallery as gallery_service
+
+    root = Path(get_settings().workdir_root)
+    for template in gallery_service.niche_catalog(root):
+        if template.slug == slug:
+            return HTMLResponse(gallery_service.render_niche(template))
+    return HTMLResponse(gallery_service.render_missing(), status_code=404)
+
+
+@app.get("/sitemap.xml")
+async def sitemap_xml(request: Request) -> Response:
+    """Карта сайта (L64): главная, галерея, каталог ниш и публичные страницы."""
+    from factory.services import gallery as gallery_service
+
+    root = Path(get_settings().workdir_root)
+    xml = gallery_service.sitemap(
+        base_url=_public_base(request),
+        cards_items=gallery_service.items(root),
+        templates=gallery_service.niche_catalog(root),
+    )
+    return Response(content=xml, media_type="application/xml")
+
+
+@app.get("/robots.txt")
+async def robots_txt(request: Request) -> Response:
+    """`robots.txt` (L64): пускает краулеров на витрины, не на API и `/r/`."""
+    from factory.services import gallery as gallery_service
+
+    return Response(
+        content=gallery_service.robots(_public_base(request)),
+        media_type="text/plain",
+    )
 
 
 # ------------------------------------------------------- аккаунты и вход (L63)

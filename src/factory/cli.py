@@ -908,6 +908,75 @@ def kit(
 
 
 @app.command()
+def gallery(
+    json_out: bool = typer.Option(False, "--json", help="Печатать галерею как JSON"),
+    limit: int = typer.Option(20, "--limit", "-n", help="Сколько карточек показать"),
+) -> None:
+    """Публичная галерея релизов: что уже в свете и что видно людям (L64)."""
+    _log()
+    from factory.services import gallery as gallery_service
+
+    s = get_settings()
+    root = Path(s.workdir_root)
+    cards_items = gallery_service.items(root, limit=max(1, limit))
+    templates = gallery_service.niche_catalog(root)
+    if json_out:
+        console.print_json(
+            json.dumps(
+                {
+                    "count": len(cards_items),
+                    "items": [item.as_dict() for item in cards_items],
+                    "templates": [t.slug for t in templates],
+                    "base_url": s.factory_url,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+    if not cards_items:
+        console.print(
+            "[yellow]В галерее пусто: ни один релиз ещё не вышел в свет.[/yellow]\n"
+            "Галерея и /templates наполняются из showcase.json и template.json."
+        )
+        return
+    for item in cards_items:
+        console.print(item.as_line())
+    console.print(
+        f"[dim]всего в галерее: {len(cards_items)}, шаблонов ниш: {len(templates)}; "
+        "страницы: /gallery, /templates, /sitemap.xml (при `factory web`)[/dim]"
+    )
+
+
+@app.command()
+def templates(
+    json_out: bool = typer.Option(False, "--json", help="Печатать шаблоны как JSON"),
+    limit: int = typer.Option(20, "--limit", "-n", help="Сколько шаблонов показать"),
+) -> None:
+    """Шаблоны ниш из NicheThesis: готовые нишевые стратегии релизов (L64)."""
+    _log()
+    from factory.services import gallery as gallery_service
+
+    root = Path(get_settings().workdir_root)
+    rows = gallery_service.niche_catalog(root)[: max(1, limit)]
+    if json_out:
+        console.print_json(
+            json.dumps(
+                {"count": len(rows), "templates": [t.as_dict() for t in rows]},
+                ensure_ascii=False,
+            )
+        )
+        return
+    if not rows:
+        console.print(
+            "[yellow]Шаблонов нет: ни у одного релиза в свете нет нишевой "
+            "стратегии выше порога.[/yellow]"
+        )
+        return
+    for template in rows:
+        console.print(template.as_line())
+
+
+@app.command()
 def report(
     thread_id: str = typer.Option("default", "--thread", "-t", help="ID потока"),
     notify: bool = typer.Option(False, "--notify", help="Отправить отчёт в Telegram владельцу"),

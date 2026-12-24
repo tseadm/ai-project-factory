@@ -37,7 +37,7 @@ from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.strategy import StrategyReport
 from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
-from factory.services import content_kit, release, showcase, video_promo
+from factory.services import content_kit, niche_templates, release, showcase, video_promo
 from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
 from factory.services.complexity import measure_complexity
@@ -1950,6 +1950,20 @@ def release_node(state: FactoryState, deps: GraphDeps) -> dict:
             content_kit.write_kit(pdir, kit)
     except Exception as exc:  # noqa: BLE001 — кит не должен ронять граф
         logger.warning("content_kit.json не записан: %s", exc)
+    # Шаблон ниши (L64): `NicheThesis` идеи -> публичная карточка каталога
+    # `/templates`. Наружу попадает только у релиза в свете (нужен живой адрес),
+    # иначе кнопка «собрать такой же» вела бы на пустоту.
+    try:
+        idea_data = (state.get("ideas") or [{}])[0] or {}
+        template = niche_templates.build(
+            pid, idea_data, live_url=str(data.get("live_url") or ""),
+        )
+        if template is not None:
+            niche_templates.write_template(
+                release.project_dir(deps.workdir_root, pid), template,
+            )
+    except Exception as exc:  # noqa: BLE001 — шаблон не должен ронять граф
+        logger.warning("template.json не записан: %s", exc)
     if report.released:
         logger.info("Продукт в свете: %s", report.as_line())
         return {
