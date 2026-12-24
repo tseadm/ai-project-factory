@@ -15,6 +15,7 @@
   factory deploy      — деплой проекта на free-tier хостинг (dry-run без токена)
   factory dce-check   — приёмка макета проекта гейтами DCE (ручной прогон)
   factory complexity  — сложность продукта: модули, связи между ними, e2e (L54)
+  factory promo       — промо-ролик продукта через aicon: канал, рендер, очередь (L55)
   factory mail-test   — живая проверка почтового ящика (порт + тестовое письмо)
 """
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
@@ -43,6 +45,7 @@ from factory.services.storage import (
     storage_report,
     vacuum_checkpoints,
 )
+from factory.services.video_promo import PromoProfile
 
 app = typer.Typer(help="AI Project Factory — мультиагентная фабрика цифровых продуктов.")
 gate_app = typer.Typer(help="Гейты (human-in-the-loop).")
@@ -894,6 +897,189 @@ def complexity(
         for note in report.notes:
             console.print(f"[dim]• {note}[/dim]", soft_wrap=True)
     if not report.confirmed:
+        raise typer.Exit(code=1)
+
+
+# ------------------------------------------------------------------ promo
+
+def _promo_spec_for(project_id: str, workdir: Path, *, handles: str = "") -> PromoProfile | None:
+    """Спецификация канала: из `promo/video_promo.json`, иначе из `pitch.json`.
+
+    Сам граф сюда не зовём: команда должна работать и тогда, когда потока в
+    чекпоинтах уже нет, а артефакты проекта на диске остались.
+    """
+    from dataclasses import replace
+
+    from factory.services.video_promo import (
+        build_profile,
+        parse_handles,
+        profile_from_dict,
+        read_promo,
+    )
+
+    merged = parse_handles(handles)
+    saved = read_promo(workdir).get("spec")
+    if isinstance(saved, dict) and saved.get("profile_id"):
+        spec = profile_from_dict(saved)
+        return replace(spec, handles=tuple(merged.items())) if merged else spec
+    try:
+        pitch = json.loads((workdir / "pitch.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pitch = {}
+    if not isinstance(pitch, dict) or not pitch:
+        return None
+    return build_profile(project_id, pitch=pitch, handles=merged)
+
+
+def _promo_status(ok: bool, dry_run: bool, done: str, planned: str = "") -> str:
+    """Статус шага: сухой прогон не имеет права называться сделанным."""
+    if not ok:
+        return "failed"
+    if dry_run:
+        return planned or f"{done}_planned"
+    return done
+
+
+def _print_promo_run(step: str, run: Any, *, note: str = "") -> None:
+    mark = "OK" if run.ok else "FAIL"
+    tail = f" · {note}" if note else ""
+    console.print(f"[bold]{mark}[/bold] {step}: {' '.join(run.command[1:])}{tail}", soft_wrap=True)
+    if run.output:
+        console.print(run.output[-1200:], soft_wrap=True)
+
+
+@app.command("promo")
+def promo(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    create: bool = typer.Option(False, "--create", help="Завести канал продукта в aicon"),
+    render: bool = typer.Option(False, "--render", help="Собрать ролик (минуты: TTS + FFmpeg)"),
+    enqueue: bool = typer.Option(False, "--enqueue", help="Поставить ролик в очередь публикаций"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Показать команды, ничего не запускать"),
+    as_json: bool = typer.Option(False, "--json", help="Печатать состояние в JSON"),
+) -> None:
+    """Промо-ролик продукта через aicon: канал → рендер → очередь (L55).
+
+    Ничего не публикуется: `publish.auto_publish` в aicon выключен, кнопку
+    «Опубликовать» жмёт человек. Без `FACTORY_AICON_DIR` мост молчит. Код
+    возврата: 0 — шаг прошёл, 1 — шаг не прошёл, 2 — нет каталога проекта или
+    не задан каталог aicon.
+    """
+    _log()
+    from factory.services import video_promo as vp
+
+    s = get_settings()
+    workdir = Path(s.workdir_root) / project_id
+    if not workdir.is_dir():
+        console.print(f"[red]Нет каталога проекта: {workdir}[/red]")
+        raise typer.Exit(code=2)
+
+    aicon_dir = str(getattr(s, "aicon_dir", "") or "").strip()
+    if not aicon_dir:
+        console.print(
+            "[red]Не задан FACTORY_AICON_DIR — мост к aicon выключен.[/red]\n"
+            "[dim]Каталог соседнего проекта: FACTORY_AICON_DIR=~/Downloads/aicon[/dim]",
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=2)
+    python = str(getattr(s, "aicon_python", "") or "").strip()
+
+    spec = _promo_spec_for(
+        project_id, workdir, handles=str(getattr(s, "aicon_handles", "") or ""),
+    )
+    if spec is None:
+        console.print(
+            f"[red]Не из чего собрать канал: нет {vp.PROMO_DIR}/{vp.PROMO_FILE} и pitch.json[/red]",
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=1)
+    state = vp.read_promo(workdir)
+    if not state.get("spec"):
+        vp.request_promo(workdir, spec)
+        state = vp.read_promo(workdir)
+    state["profile"] = spec.profile_id
+    state["gaps"] = spec.missing()
+
+    failed = 0
+    if create:
+        run = vp.create_channel(
+            spec,
+            aicon_dir=aicon_dir,
+            python=python,
+            timeout=s.aicon_create_timeout_seconds,
+            dry_run=dry_run,
+        )
+        state.update(
+            {
+                "status": _promo_status(run.ok, dry_run, "profile_created", "profile_planned"),
+                "create": run.as_dict(),
+            },
+        )
+        _print_promo_run("канал", run)
+        failed += 0 if run.ok else 1
+    if render and not failed:
+        run = vp.render_video(
+            spec.profile_id,
+            aicon_dir=aicon_dir,
+            python=python,
+            timeout=s.aicon_render_timeout_seconds,
+            dry_run=dry_run,
+        )
+        manifest = vp.latest_manifest(aicon_dir, spec.profile_id) if not dry_run else None
+        compose = vp.compose_summary(vp.read_manifest(manifest)) if manifest else {}
+        # Код 2 у run_slot — «нечего делать» (очередь уже полна), это не поломка.
+        empty = run.code == 2 and not dry_run
+        ok = run.ok or empty
+        state.update(
+            {
+                "status": _promo_status(ok, dry_run, "rendered"),
+                "render": run.as_dict(),
+                "compose": compose,
+                "manifest": str(manifest or ""),
+            },
+        )
+        _print_promo_run(
+            "ролик", run, note="очередь уже полна — рендер пропущен" if empty else "",
+        )
+        failed += 0 if ok else 1
+    if enqueue and not failed:
+        target = Path(str(state.get("manifest") or "")) if state.get("manifest") else None
+        if target is None or not target.is_file():
+            target = vp.latest_manifest(aicon_dir, spec.profile_id)
+        if target is None:
+            console.print("[red]Готового ролика нет: сначала `factory promo <id> --render`[/red]")
+            raise typer.Exit(code=1)
+        run = vp.enqueue(
+            spec.profile_id,
+            target,
+            aicon_dir=aicon_dir,
+            python=python,
+            timeout=s.aicon_enqueue_timeout_seconds,
+            dry_run=dry_run,
+        )
+        state.update(
+            {
+                "status": _promo_status(run.ok, dry_run, "enqueued"),
+                "enqueue": run.as_dict(),
+                "enqueued": target.parent.parent.name if run.ok else "",
+            },
+        )
+        _print_promo_run("очередь", run)
+        failed += 0 if run.ok else 1
+
+    path = vp.write_promo(workdir, state)
+    if as_json:
+        typer.echo(json.dumps(state, ensure_ascii=False, indent=2))
+    else:
+        console.print(f"\n[bold]Промо-ролик {project_id}[/bold]")
+        console.print(vp.promo_line(state), soft_wrap=True)
+        console.print(f"[dim]{path}[/dim]", soft_wrap=True)
+        if not spec.ready:
+            console.print(
+                "[yellow]Канал не готов: aicon оставит его выключенным, пока не заполнено: "
+                f"{', '.join(spec.missing())}[/yellow]",
+                soft_wrap=True,
+            )
+    if failed:
         raise typer.Exit(code=1)
 
 

@@ -332,6 +332,22 @@ class Settings(BaseSettings):
     outreach_twogis_api_key: str = ""
     outreach_yelp_api_key: str = ""
 
+    # --- Промо-ролик продукта через aicon (L55) ---
+    # Каталог соседнего проекта aicon (конвейер вертикальных видео под TikTok /
+    # Instagram Reels / LinkedIn). Пусто -> мост молчит: ни один подпроцесс не
+    # запускается, `factory promo` честно скажет, что каталог не задан.
+    aicon_dir: str = ""
+    # Интерпретатор aicon: у конвейера своё окружение (.venv). Пусто -> тот же,
+    # которым запущена фабрика.
+    aicon_python: str = ""
+    # Аккаунты канала по платформам: "tiktok=@name,instagram=@name,linkedin=name".
+    # Пусто -> канал заводится без аккаунтов и остаётся в aicon выключенным.
+    aicon_handles: str = ""
+    # Таймауты шагов моста, секунды: завести канал / собрать ролик / очередь.
+    aicon_create_timeout_seconds: float = Field(default=120.0, gt=0)
+    aicon_render_timeout_seconds: float = Field(default=3600.0, gt=0)
+    aicon_enqueue_timeout_seconds: float = Field(default=300.0, gt=0)
+
     # --- Провайдеры ---
     ollama: ProviderSettings = ProviderSettings()
     openrouter: ProviderSettings = ProviderSettings()
