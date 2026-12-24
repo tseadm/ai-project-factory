@@ -53,6 +53,8 @@ gate_app = typer.Typer(help="Гейты (human-in-the-loop).")
 app.add_typer(gate_app, name="gate")
 storage_app = typer.Typer(help="Хранилище чекпоинтов: отчёт, бэкап, сжатие.")
 app.add_typer(storage_app, name="storage")
+account_app = typer.Typer(help="Аккаунты, ключи и кредиты забегов (L63).")
+app.add_typer(account_app, name="account")
 
 console = Console()
 
@@ -595,6 +597,85 @@ def storage_vacuum_cmd(
 
 
 # ------------------------------------------------------------------ demo
+
+@account_app.command("list")
+def account_list(
+    json_out: bool = typer.Option(False, "--json", help="Печатать аккаунты как JSON"),
+) -> None:
+    """Аккаунты фабрики: e-mail, тенант, кредиты на забеги (L63)."""
+    _log()
+    from factory.services.accounts import AccountStore
+
+    s = get_settings()
+    rows = [a.as_public_dict() for a in AccountStore(s.accounts_path).list()]
+    if json_out:
+        console.print_json(json.dumps(rows, ensure_ascii=False))
+        return
+    if not rows:
+        console.print(
+            "[yellow]Аккаунтов нет.[/yellow] Включите FACTORY_ACCOUNTS_ENABLED=true и "
+            "войдите через `factory web` → /login."
+        )
+        return
+    table = Table(title="Аккаунты")
+    table.add_column("Тенант")
+    table.add_column("E-mail")
+    table.add_column("Кредиты", justify="right")
+    table.add_column("Ключ")
+    table.add_column("Последний вход")
+    for row in rows:
+        table.add_row(
+            row["slug"],
+            row["email"],
+            str(row["credits"]),
+            row["key_hint"],
+            row["last_login_at"] or "—",
+        )
+    console.print(table)
+
+
+@account_app.command("grant")
+def account_grant(
+    email: str = typer.Argument(..., help="E-mail аккаунта"),
+    credits: int = typer.Argument(..., help="Сколько забегов начислить"),
+) -> None:
+    """Начислить кредиты забегов (аккаунта нет — заводится на месте, L63)."""
+    _log()
+    from factory.services.accounts import AccountStore, valid_email
+
+    if not valid_email(email):
+        console.print("[red]Некорректный e-mail.[/red]")
+        raise typer.Exit(code=2)
+    store = AccountStore(get_settings().accounts_path)
+    account = store.grant(email, credits)
+    if account is None:
+        console.print("[red]Не получилось начислить кредиты.[/red]")
+        raise typer.Exit(code=1)
+    console.print(
+        f"[bold]{account.email}[/bold] ({account.slug}): кредитов на забеги "
+        f"{account.credits}"
+    )
+
+
+@account_app.command("rotate")
+def account_rotate(email: str = typer.Argument(..., help="E-mail аккаунта")) -> None:
+    """Перевыпустить tenant-ключ: старый перестаёт работать сразу (L63)."""
+    _log()
+    from factory.services.accounts import AccountStore, slug_of
+
+    if not slug_of(email):
+        console.print("[red]Некорректный e-mail.[/red]")
+        raise typer.Exit(code=2)
+    store = AccountStore(get_settings().accounts_path)
+    account = store.rotate_key(slug_of(email))
+    if account is None:
+        console.print("[red]Аккаунт не найден.[/red]")
+        raise typer.Exit(code=1)
+    console.print(
+        f"[bold]{account.email}[/bold] ({account.slug}): новый tenant-ключ\n"
+        f"  [cyan]{account.api_key}[/cyan]"
+    )
+
 
 @app.command()
 def demo() -> None:

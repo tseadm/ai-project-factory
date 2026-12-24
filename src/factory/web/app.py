@@ -43,6 +43,7 @@ from factory.config import clear_settings_cache, get_settings, get_tenant_settin
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
 from factory.services.api_access import (
+    ApiKey,
     RateLimiter,
     parse_api_keys,
     required_scope,
@@ -396,14 +397,60 @@ def _bearer_token(request: Request) -> str:
     return token.strip()
 
 
+def _account_store(settings: Any) -> Any:
+    """Хранилище аккаунтов или None, если аккаунты выключены (L63).
+
+    Выключенные аккаунты — это отсутствие входа из UI вообще: иначе открытый
+    `POST /api/auth/login` выдавал бы ключ любому желающему и обнулял
+    `FACTORY_REQUIRE_API_KEY`.
+    """
+    if not getattr(settings, "accounts_enabled", False):
+        return None
+    from factory.services.accounts import AccountStore
+
+    return AccountStore(
+        getattr(settings, "accounts_path", "data/accounts.json"),
+        auth_credits=int(getattr(settings, "auth_credits", 3) or 0),
+    )
+
+
+def _tenant_from_key(settings: Any, token: str) -> str:
+    """Тенант по ключу, выданному аккаунтом из UI (L63). Нет ключа -> пусто."""
+    store = _account_store(settings)
+    if store is None or not token:
+        return ""
+    account = store.by_key(token)
+    return account.slug if account is not None else ""
+
+
+def _tenant_keys(settings: Any) -> dict[str, ApiKey]:
+    """Ключи из `.env` плюс ключи аккаунтов из UI (L63).
+
+    Аккаунт — он же тенант, поэтому его ключ проверяется тем же кодом, что и
+    `FACTORY_TENANT_API_KEYS`: scopes, rate limit и изоляция достаются даром.
+    """
+    keys = parse_api_keys(getattr(settings, "tenant_api_keys", ""))
+    store = _account_store(settings)
+    if store is None:
+        return keys
+    for account in store.list():
+        keys.setdefault(account.slug, ApiKey(slug=account.slug, key=account.api_key))
+    return keys
+
+
 def resolve_tenant(request: Request) -> str:
     """Slug тенанта из заголовка X-Tenant-Id. Пусто -> глобальные настройки.
 
     Валидация та же, что в Settings: невалидный slug -> 400, а не 500.
-    Если задан FACTORY_TENANT_API_KEYS, требуется совпадающий Bearer-токен:
-    без него заголовок X-Tenant-Id — просто заявление клиента о себе.
+    Если задан FACTORY_TENANT_API_KEYS (или включены аккаунты), требуется
+    совпадающий Bearer-токен: без него заголовок X-Tenant-Id — просто
+    заявление клиента о себе. Заголовка может не быть вовсе: ключ аккаунта
+    из UI сам называет своего тенанта (L63).
     """
+    settings = get_settings()
     raw = (request.headers.get(TENANT_HEADER) or "").strip().lower()
+    if not raw:
+        raw = _tenant_from_key(settings, _bearer_token(request))
     if not raw:
         return ""
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", raw):
@@ -412,8 +459,10 @@ def resolve_tenant(request: Request) -> str:
             detail=f"Недопустимый {TENANT_HEADER}: нужен slug [a-z0-9_-], до 64 символов",
         )
 
-    keys = parse_api_keys(get_settings().tenant_api_keys)
-    if not keys:
+    keys = _tenant_keys(settings)
+    # Включённые аккаунты — это заявка на мультитенантность: «ключей пока нет»
+    # не значит «пускаем любого» (иначе первый вход обходил бы проверку).
+    if not keys and not getattr(settings, "accounts_enabled", False):
         return raw  # auth выключена (single-tenant / локальная разработка)
 
     record = keys.get(raw)
@@ -448,7 +497,7 @@ def _apply_cors(request: Request, response: Any) -> Any:
 # Публичные эндпоинты: единственный credential отписки — подписанный токен
 # в ссылке из письма, поэтому API-ключ здесь не требуется (его всё равно
 # неоткуда взять почтовому клиенту).
-_API_KEY_EXEMPT = {"/api/health", "/api/unsubscribe"}
+_API_KEY_EXEMPT = {"/api/health", "/api/unsubscribe", "/api/auth/login"}
 # Витрина (L59–L60) — единственное, что открыто людям по определению: карточка
 # релиза, который уже в свете. Ключ тут взять неоткуда (человек пришёл по ссылке
 # с витрины), а наружу отдаётся ровно то же, что и на публичной странице /p/<id>.
@@ -482,16 +531,18 @@ async def _api_key_guard(request: Request, call_next):
 
     raw_tenant = (request.headers.get(TENANT_HEADER) or "").strip().lower()
     if not raw_tenant:
+        raw_tenant = _tenant_from_key(settings, _bearer_token(request))
+    if not raw_tenant:
         return _cors_error(
             request,
             {"detail": f"{TENANT_HEADER} обязателен при включённых API-ключах"},
             401,
         )
-    keys = parse_api_keys(settings.tenant_api_keys)
+    keys = _tenant_keys(settings)
     if not keys:
         return _cors_error(
             request,
-            {"detail": "FACTORY_TENANT_API_KEYS не настроены — API закрыт"},
+            {"detail": "Нет ни ключей FACTORY_TENANT_API_KEYS, ни аккаунтов — API закрыт"},
             503,
         )
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", raw_tenant):
@@ -652,6 +703,37 @@ def _enforce_project_quota(settings: Any, thread_id: str) -> None:
         )
 
 
+def _spend_credit(request: Request, thread_id: str) -> None:
+    """Списать один кредит забега за новый поток (L63).
+
+    Кредиты есть только у аккаунта из UI. Тенант без аккаунта (ключ из
+    `.env`), выключенные аккаунты и повторный запуск уже существующего потока
+    (это resume, а не новый забег) кредит не расходуют. Нет кредитов -> 402:
+    забег не начинается, ключ остаётся рабочим для чтения и resume.
+    """
+    settings = get_settings()
+    store = _account_store(settings)
+    if store is None:
+        return
+    tenant = resolve_tenant(request)
+    if not tenant:
+        return
+    account = store.get(tenant)
+    if account is None:
+        return
+    if thread_id in _list_threads(get_tenant_settings(tenant)):
+        return
+    ok, left = store.spend(tenant)
+    if not ok:
+        raise HTTPException(
+            status_code=402,
+            detail=(
+                f"Кредиты забегов исчерпаны (осталось {left}). "
+                f"Пополните: factory account grant {account.email} <сколько>"
+            ),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Системные endpoints
 # ---------------------------------------------------------------------------
@@ -807,6 +889,7 @@ def run_thread(req: RunRequest, request: Request) -> dict:
     s = settings_for(request)
     _enforce_project_quota(s, req.thread_id)
     _enforce_global_parallelism(s, req.thread_id)
+    _spend_credit(request, req.thread_id)
     g = graph_for(request)
     try:
         out = g.run(req.thread_id, initial=_run_initial(req))
@@ -855,6 +938,7 @@ def run_thread_async(req: AsyncRunRequest, request: Request) -> dict:
     tenant = resolve_tenant(request)
     _enforce_project_quota(s, req.thread_id)
     _enforce_global_parallelism(s, req.thread_id)
+    _spend_credit(request, req.thread_id)
     if req.webhook_url:
         ok, reason = webhook_allowed(req.webhook_url)
         if not ok:
@@ -1314,6 +1398,166 @@ async def showcase_card(project_id: str) -> dict:
     data = card.as_dict()
     data["remix_idea"] = showcase_service.remix_idea(card)
     return data
+
+
+# ------------------------------------------------------- аккаунты и вход (L63)
+
+
+def _auth_page(title: str, body: str, *, status_code: int = 200) -> HTMLResponse:
+    """Мини-страница входа: без статики и без секретов, только текст и форма."""
+    page = (
+        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"robots\" content=\"noindex\">"
+        f"<title>{html.escape(title)}</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:680px;margin:48px auto;"
+        "padding:0 16px;line-height:1.55;color:#111}code,pre{background:#f3f3f3;"
+        "padding:4px 8px;border-radius:4px;overflow-wrap:anywhere}input{padding:8px 10px;"
+        "font-size:15px;width:100%;box-sizing:border-box;margin:8px 0}button{padding:10px 16px;"
+        "font-size:15px;cursor:pointer}</style></head><body>"
+        f"<h1>{html.escape(title)}</h1>{body}</body></html>"
+    )
+    return HTMLResponse(content=page, status_code=status_code)
+
+
+# Письмо фабрика не отправляет (наружу ничего без гейта владельца), поэтому
+# страница входа показывает ссылку прямо в ответе — как и `POST /api/auth/login`.
+_LOGIN_FORM = (
+    "<p>Введите e-mail: фабрика выдаст одноразовую ссылку входа и собственный "
+    "ключ доступа к API. Письмо никуда не уходит — ссылка появится здесь же.</p>"
+    "<form id=\"f\"><input id=\"e\" type=\"email\" name=\"email\" "
+    "placeholder=\"you@example.com\" autocomplete=\"email\" required>"
+    "<button type=\"submit\">Получить ссылку входа</button></form>"
+    "<pre id=\"out\" hidden></pre>"
+    "<script>"
+    "document.getElementById('f').addEventListener('submit',async function(ev){"
+    "ev.preventDefault();"
+    "var out=document.getElementById('out');"
+    "var res=await fetch('/api/auth/login',{method:'POST',"
+    "headers:{'Content-Type':'application/json'},"
+    "body:JSON.stringify({email:document.getElementById('e').value})});"
+    "var data=await res.json().catch(function(){return {};});"
+    "out.hidden=false;"
+    "if(!res.ok){out.textContent=data.detail||'Не получилось';return;}"
+    "out.textContent='Ссылка входа (действует 15 минут): '+data.url;"
+    "});"
+    "</script>"
+)
+
+
+def _auth_ok_page(account: Any) -> HTMLResponse:
+    """Страница после перехода по ссылке: тенант, кредиты и ключ (один раз)."""
+    key = html.escape(str(account.api_key))
+    slug = html.escape(str(account.slug))
+    mail = html.escape(str(account.email))
+    curl = (
+        f"curl -H 'X-Tenant-Id: {slug}' -H 'Authorization: Bearer {key}' "
+        "-H 'Content-Type: application/json' "
+        "-d '{\"thread_id\": \"my-app\", \"idea\": \"...\"}' "
+        "http://127.0.0.1:8000/api/threads/run"
+    )
+    body = (
+        f"<p>Вы вошли как <b>{mail}</b>. Тенант: <code>{slug}</code>, "
+        f"кредитов забегов: {int(account.credits)}.</p>"
+        "<p>Ключ доступа к API (сохраните — второй раз он не показывается):</p>"
+        f"<pre>{key}</pre>"
+        "<p>Проверить ключ и остаток кредитов: <code>GET /api/account</code>.</p>"
+        f"<pre>{html.escape(curl)}</pre>"
+        f"<p>Кредиты пополняет владелец: "
+        f"<code>factory account grant {mail} 5</code></p>"
+    )
+    return _auth_page("Вход выполнен", body)
+
+
+class LoginRequest(BaseModel):
+    """Запрос одноразовой ссылки входа (L63)."""
+
+    email: str = Field(default="", max_length=254)
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page() -> HTMLResponse:
+    """Страница входа по e-mail (L63). Выключенные аккаунты -> 403."""
+    if not get_settings().accounts_enabled:
+        return _auth_page(
+            "Вход выключен",
+            "<p>Аккаунты не включены. Задайте <code>FACTORY_ACCOUNTS_ENABLED=true</code> "
+            "и перезапустите <code>factory web</code>.</p>",
+            status_code=403,
+        )
+    return _auth_page("Вход в AI Factory", _LOGIN_FORM)
+
+
+@app.post("/api/auth/login", status_code=202)
+async def auth_login(body: LoginRequest) -> dict:
+    """Выдать одноразовую ссылку входа (L63). Письмо фабрика не отправляет.
+
+    Ссылку возвращаем в ответе: отправка писем — отдельное действие под гейтом
+    владельца, а вход из интерфейса должен работать без почтового канала.
+    """
+    from factory.services.accounts import valid_email
+
+    settings = get_settings()
+    store = _account_store(settings)
+    if store is None:
+        raise HTTPException(
+            status_code=403, detail="Аккаунты выключены (FACTORY_ACCOUNTS_ENABLED)",
+        )
+    mail = valid_email(body.email)
+    if not mail:
+        raise HTTPException(status_code=400, detail="Нужен корректный e-mail")
+    link = store.request_login(mail)
+    if link is None:
+        raise HTTPException(status_code=400, detail="Нужен корректный e-mail")
+    base = str(getattr(settings, "public_url", "") or "").rstrip("/")
+    return {
+        "requested": True,
+        "path": link.path,
+        "url": f"{base}{link.path}" if base else link.path,
+        "expires_at": link.expires_at,
+        "detail": "Письмо фабрика не отправляет: откройте ссылку сами",
+    }
+
+
+@app.get("/auth/{token}", response_class=HTMLResponse)
+async def auth_confirm(token: str) -> HTMLResponse:
+    """Подтвердить ссылку входа: аккаунт, ключ и кредиты (L63).
+
+    Ссылка одноразовая; просроченная или уже использованная даёт 410.
+    """
+    settings = get_settings()
+    store = _account_store(settings)
+    if store is None:
+        return _auth_page(
+            "Вход выключен",
+            "<p>Аккаунты не включены: ссылка входа не работает.</p>",
+            status_code=403,
+        )
+    account = store.confirm_login(token)
+    if account is None:
+        return _auth_page(
+            "Ссылка недействительна",
+            "<p>Ссылка одноразовая и живёт 15 минут. Запросите новую на "
+            "<a href=\"/login\">/login</a>.</p>",
+            status_code=410,
+        )
+    return _auth_ok_page(account)
+
+
+@app.get("/api/account")
+async def account_view(request: Request) -> dict:
+    """Свой аккаунт по предъявленному ключу (L63): кредиты и подсказка ключа."""
+    settings = get_settings()
+    store = _account_store(settings)
+    if store is None:
+        raise HTTPException(
+            status_code=404, detail="Аккаунты выключены (FACTORY_ACCOUNTS_ENABLED)",
+        )
+    account = store.by_key(_bearer_token(request))
+    if account is None:
+        raise HTTPException(
+            status_code=401, detail="Нужен ключ аккаунта в заголовке Authorization: Bearer",
+        )
+    return account.as_public_dict()
 
 
 @app.get("/api/unsubscribe", response_class=HTMLResponse)

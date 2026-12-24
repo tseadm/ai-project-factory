@@ -258,6 +258,17 @@ class Settings(BaseSettings):
     # Сколько людей пришло по `/r/<project_id>` с каждой площадки (`?c=x|tiktok`).
     # Файл — данные потока, поэтому при tenant_id уезжает в data/tenants/<slug>/.
     clicks_path: Path = Path("data/clicks.json")
+    # --- Аккаунты и ключи из UI (L63) ---
+    # true -> открыт вход по magic-link: `POST /api/auth/login` выдаёт ссылку
+    # `/auth/<токен>` (15 минут, одноразовая), подтверждение заводит аккаунт-тенант
+    # с ключом и кредитами на забеги. Письмо фабрика не отправляет — ссылка
+    # возвращается в ответе. Выключено -> регистрации нет, работают только ключи
+    # из FACTORY_TENANT_API_KEYS.
+    accounts_enabled: bool = False
+    # Файл аккаунтов (ключи и кредиты). Общий для всех тенантов: он их и заводит.
+    accounts_path: Path = Path("data/accounts.json")
+    # Сколько забегов даётся новому аккаунту (каждый новый поток списывает один).
+    auth_credits: int = Field(default=3, ge=0, le=1000)
     # --- Product Hunt (Фаза 4+) ---
     # true -> гейт PUBLIC_COMMUNICATION получает unlock publish:producthunt и
     # publish_node собирает launch-пакет. У Product Hunt API v2 НЕТ mutation
@@ -384,7 +395,8 @@ class Settings(BaseSettings):
     @field_validator(
         "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
         "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
-        "notion_snapshot_dir", "backup_dir", "clicks_path", mode="before",
+        "notion_snapshot_dir", "backup_dir", "clicks_path", "accounts_path",
+        mode="before",
     )
     @classmethod
     def _expand(cls, v: object) -> object:
