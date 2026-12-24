@@ -113,6 +113,10 @@ class FactoryGraph:
             hf_token=getattr(self.settings, "hf_token", ""),
             hf_namespace=getattr(self.settings, "hf_namespace", ""),
             hf_private=bool(getattr(self.settings, "hf_private", False)),
+            # Бейдж «Сделано в AI Factory» в футере продукта (L61): владелец
+            # может выключить, адрес фабрики — для обратной ссылки с UTM.
+            product_badge=bool(getattr(self.settings, "product_badge", True)),
+            public_url=self.settings.factory_url,
         )
         # --- метрики: Plausible (трафик) + Stripe (MRR/retention) при токенах ---
         self.metrics = MetricsAggregator(

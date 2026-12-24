@@ -40,6 +40,7 @@ from pathlib import Path
 
 import httpx
 
+from factory.services import branding
 from factory.services.git_service import mask_credentials
 
 logger = logging.getLogger("factory.deploy")
@@ -400,6 +401,9 @@ class DeployResult:
     backend: dict = field(default_factory=dict)
     # Машинная причина, почему деплоя нет (`backend_not_hosted`, `no_git_remote`, …).
     reason: str = ""
+    # Бейдж «Сделано в AI Factory» в футере страницы продукта (L61):
+    # `branding.BadgeResult.as_dict()` — что вставлено и есть ли обратная ссылка.
+    badge: dict = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def as_dict(self) -> dict:
@@ -413,6 +417,7 @@ class DeployResult:
             "paid": self.paid,
             "backend": self.backend,
             "reason": self.reason,
+            "badge": self.badge,
             "created_at": self.created_at,
         }
 
@@ -448,6 +453,8 @@ class Deployer:
         hf_token: str = "",
         hf_namespace: str = "",
         hf_private: bool = False,
+        product_badge: bool = True,
+        public_url: str = "",
     ):
         self.workdir_root = Path(workdir_root)
         self.netlify_token = netlify_token
@@ -469,6 +476,10 @@ class Deployer:
         # Ручной выбор нужен, когда есть только токен Vercel, а проект
         # статический (index.html иначе уводит в Netlify и dry-run).
         self.platform = platform
+        # Бейдж «Сделано в AI Factory» в футере продукта (L61): владелец может
+        # выключить подпись, а `public_url` — адрес фабрики для обратной ссылки.
+        self.product_badge = bool(product_badge)
+        self.public_url = str(public_url or "")
         self.deploy_dir = Path(deploy_dir) if deploy_dir else Path("data/deploy")
         self.deploy_dir.mkdir(parents=True, exist_ok=True)
 
@@ -534,7 +545,37 @@ class Deployer:
         # Фолбэк: нет файлов вообще
         return "netlify"
 
+    def apply_badge(self, project_dir: Path, project_id: str) -> dict:
+        """Бейдж «Сделано в AI Factory» в футере страницы продукта (L61).
+
+        Идемпотентно: повторный вызов заменяет блок, выключенный владельцем
+        бейдж снимается. Сбой вставки деплой не роняет — подпись не должна
+        стоить продукту публикации.
+        """
+        try:
+            res = branding.apply(
+                project_dir,
+                project_id,
+                enabled=self.product_badge,
+                factory_url=self.public_url,
+            )
+        except Exception as exc:  # noqa: BLE001 — бейдж не повод не деплоить
+            logger.warning("Бейдж в футере не обновлён: %s", exc)
+            return {"applied": False, "page": "", "linked": False, "reason": "error"}
+        logger.info("Бейдж %s: %s", project_id, res.as_line())
+        return res.as_dict()
+
     def deploy(self, project_id: str, paid: bool = False) -> DeployResult:
+        """Развернуть проект и подписать его бейджем «Сделано в AI Factory» (L61)."""
+        project_dir = self.workdir_root / project_id
+        # Бейдж ставится ДО деплоя: хостинг (Netlify/Vercel) собирает файлы с
+        # диска, и подпись должна уехать вместе со страницей продукта.
+        badge = self.apply_badge(project_dir, project_id) if project_dir.exists() else {}
+        result = self._deploy(project_id, paid=paid)
+        result.badge = badge
+        return result
+
+    def _deploy(self, project_id: str, paid: bool = False) -> DeployResult:
         """Развернуть проект project_id (папка workdir_root/<project_id>).
 
         Порядок:

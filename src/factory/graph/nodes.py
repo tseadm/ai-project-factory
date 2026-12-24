@@ -1266,6 +1266,16 @@ def ops_node(state: FactoryState, deps: GraphDeps) -> dict:
         ret["deploy_result"] = {"ok": False, "skipped": True, "reason": "verification_failed"}
         return ret
 
+    # 0.4) Бейдж «Сделано в AI Factory» в футере страницы продукта (L61) — до
+    # push и деплоя: Render и HF Spaces собирают сервис из git, и подпись должна
+    # быть в запушенном коммите, а Netlify/Vercel берут файлы с диска.
+    # Идемпотентно: `deploy()` ниже повторит вставку без второго блока.
+    if deps.deployer:
+        try:
+            deps.deployer.apply_badge(Path(deps.workdir_root) / pid, pid)
+        except Exception as exc:  # noqa: BLE001 — бейдж не должен ронять граф
+            logger.warning("Бейдж в футере не обновлён: %s", exc)
+
     # 0.5) Публикация кода в git (если настроен remote) — до деплоя,
     # чтобы хостинг собирал именно запушенный коммит.
     settings = deps.llm.settings

@@ -683,12 +683,23 @@ def deploy(project_id: str = typer.Argument(..., help="ID проекта (пап
         hf_token=getattr(s, "hf_token", ""),
         hf_namespace=getattr(s, "hf_namespace", ""),
         hf_private=bool(getattr(s, "hf_private", False)),
+        # Бейдж «Сделано в AI Factory» в футере продукта (L61).
+        product_badge=bool(getattr(s, "product_badge", True)),
+        public_url=s.factory_url,
     )
     res = d.deploy(project_id)
     console.print(
         f"[bold]{'OK' if res.ok else 'FAIL'}[/bold] platform={res.platform} dry={res.dry_run}"
     )
     console.print(f"URL: [cyan]{res.url}[/cyan]")
+    if res.badge:
+        badge = res.badge
+        state = "вставлен" if badge.get("applied") else "не вставлен"
+        link = "со ссылкой" if badge.get("linked") else "без ссылки"
+        console.print(
+            f"Бейдж: {state} ({badge.get('page') or '—'}), {link}, "
+            f"причина: {badge.get('reason') or '—'}"
+        )
     if res.backend:
         console.print(
             f"Backend: {res.backend.get('framework')} "

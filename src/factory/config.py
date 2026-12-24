@@ -244,6 +244,16 @@ class Settings(BaseSettings):
     # Пусто -> в письме остаётся только `mailto:` и строка «ответьте отписаться».
     unsubscribe_secret: str = ""
     unsubscribe_base_url: str = ""
+    # --- Бейдж «Сделано в AI Factory» в футере продукта (L61) ---
+    # true -> перед деплоем в страницу продукта вставляется подпись «Сделано в
+    # AI Factory», обратная ссылка на фабрику и «Хочу такой же» с UTM-метками:
+    # каждый релиз работает рекламным носителем. Владелец выключает подпись
+    # `FACTORY_PRODUCT_BADGE=false` — тогда бейдж снимается при следующем деплое.
+    product_badge: bool = True
+    # Внешний адрес фабрики для обратных ссылок (`https://factory.example.com`).
+    # Пусто -> берётся `FACTORY_UNSUBSCRIBE_BASE_URL`, а если и он пуст — подпись
+    # без ссылки: адрес, которого нет, фабрика не выдумывает.
+    public_url: str = ""
     # --- Product Hunt (Фаза 4+) ---
     # true -> гейт PUBLIC_COMMUNICATION получает unlock publish:producthunt и
     # publish_node собирает launch-пакет. У Product Hunt API v2 НЕТ mutation
@@ -464,6 +474,17 @@ class Settings(BaseSettings):
     @property
     def tenant_auth_enabled(self) -> bool:
         return bool(self.tenant_keys())
+
+    @property
+    def factory_url(self) -> str:
+        """Внешний адрес фабрики для обратных ссылок (бейдж L61, отписка).
+
+        `FACTORY_PUBLIC_URL` — основной, `FACTORY_UNSUBSCRIBE_BASE_URL` — тот же
+        адрес фабрики, заданный ради отписки в один клик: второй переменной
+        владельцу заводить не нужно. Пусто — адреса нет, ссылку не строим.
+        """
+        url = (self.public_url or self.unsubscribe_base_url or "").strip().rstrip("/")
+        return url
 
     def provider_names(self) -> list[str]:
         """Имена включённых провайдеров."""
