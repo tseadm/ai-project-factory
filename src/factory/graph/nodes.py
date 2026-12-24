@@ -1340,6 +1340,27 @@ def _plan_video_promo(
         return {}
 
 
+def _promo_metrics(state: FactoryState, deps: GraphDeps) -> dict:
+    """Метрики промо-ролика из aicon (L57): только чтение его файлов состояния.
+
+    Снимает окна сам aicon по своему расписанию (`analysis.metrics`); узел не
+    ходит в сеть и не запускает подпроцессов. Нет заказа, нет `aicon_dir` или
+    канал ещё не вышел — возвращается пустой словарь, и отчёт молчит.
+    """
+    promo = state.get("video_promo") or {}
+    profile = str(promo.get("profile") or "").strip()
+    if not profile:
+        return {}
+    aicon_dir = str(getattr(deps.llm.settings, "aicon_dir", "") or "").strip()
+    if not aicon_dir:
+        return {}
+    try:
+        return video_promo.metrics_summary(aicon_dir, profile)
+    except Exception as exc:  # noqa: BLE001 — метрики не критичны для отчёта
+        logger.warning("Метрики промо-ролика не прочитаны: %s", exc)
+        return {}
+
+
 def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Черновик контента + маркетинговый комплект + гейт на публикацию.
 
@@ -1863,6 +1884,12 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     promo = state.get("video_promo") or {}
     if promo:
         report += f"\n\n**Промо-ролик:** {video_promo.promo_line(promo)}"
+    # Обратный ход (L57): что aicon намерил по каналу. Без измерений отчёт так
+    # и скажет — «измерено 0» и какие ключи ждут ссылку: молчать про ноль
+    # значило бы показывать владельцу пустой отчёт без причины.
+    promo_metrics = _promo_metrics(state, deps)
+    if promo_metrics and (promo_metrics.get("published") or promo_metrics.get("measured")):
+        report += f"\n\n**Метрики промо-ролика:** {video_promo.metrics_line(promo_metrics)}"
     # Экономика (L27): расход на LLM в деньгах и окупаемость против MRR.
     # Раньше денежной оценки не было вовсе (est_cost_usd: 0.0), и «сколько
     # стоил этот продукт» посчитать было нельзя.
@@ -1883,7 +1910,7 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
         "economics": spend_dict,
     }
     if promo:
-        review_context["promo"] = promo
+        review_context["promo"] = {**promo, "metrics": promo_metrics} if promo_metrics else promo
     gate = deps.gates.create_or_reopen(
         gate_type=GateType.KILL_CONTINUE,
         project_id=pid,
@@ -1904,6 +1931,7 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
         "complexity": complexity.as_dict(),
         "llm_spend": spend_dict,
         "phase_review": review.model_dump(),
+        "video_metrics": promo_metrics or None,
         # Отчёт — последняя точка, где состояние видит владелец: снимаем ошибки
         # задач, которые уже done (L21, иначе «T3: CI проекта красный» висит
         # рядом с вердиктом passed и 21/21 done).
@@ -2141,15 +2169,24 @@ def strategy_node(state: FactoryState, deps: GraphDeps) -> dict:
         "Стратегия %s: action=%s kpi_avg=%.2f sentiment=%.2f",
         pid, report.next_action, report.kpi_progress_avg(), sentiment,
     )
+    # Метрики промо-ролика (L57): в KPI продукта они не подставляются — dau,
+    # conversion, mrr и retention считаются по продукту, а просмотры ролика
+    # это не выручка. Но стратегия обязана их видеть: строка в аудит-трейле и
+    # снимок в state, иначе цикл рассуждает о запуске, не зная охвата.
+    video_metrics = state.get("video_metrics") or _promo_metrics(state, deps)
+    audit = [
+        f"strategy cycle {cycle}: {report.next_action}",
+        f"phase review: {review.current_phase or '-'} -> {review.verdict}",
+    ]
+    if video_metrics and (video_metrics.get("published") or video_metrics.get("measured")):
+        audit.append(f"промо-ролик: {video_promo.metrics_line(video_metrics)}")
     return {
         "strategy": report.model_dump(),
         "phase_review": review.model_dump(),
         "strategy_cycles": cycle,
         "phase": "done",
-        "audit_log": [
-            f"strategy cycle {cycle}: {report.next_action}",
-            f"phase review: {review.current_phase or '-'} -> {review.verdict}",
-        ],
+        "video_metrics": video_metrics or None,
+        "audit_log": audit,
     }
 
 

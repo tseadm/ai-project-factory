@@ -954,15 +954,23 @@ def promo(
     create: bool = typer.Option(False, "--create", help="Завести канал продукта в aicon"),
     render: bool = typer.Option(False, "--render", help="Собрать ролик (минуты: TTS + FFmpeg)"),
     enqueue: bool = typer.Option(False, "--enqueue", help="Поставить ролик в очередь публикаций"),
+    metrics: bool = typer.Option(False, "--metrics", help="Показать, что aicon намерил (L57)"),
+    link: list[str] = typer.Option(
+        None, "--link", help="Вписать ссылку на пост: <id>=<url> (флаг можно повторять)",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Показать команды, ничего не запускать"),
     as_json: bool = typer.Option(False, "--json", help="Печатать состояние в JSON"),
 ) -> None:
-    """Промо-ролик продукта через aicon: канал → рендер → очередь (L55).
+    """Промо-ролик продукта через aicon: канал → рендер → очередь → метрики.
 
     Ничего не публикуется: `publish.auto_publish` в aicon выключен, кнопку
     «Опубликовать» жмёт человек. Без `FACTORY_AICON_DIR` мост молчит. Код
     возврата: 0 — шаг прошёл, 1 — шаг не прошёл, 2 — нет каталога проекта или
     не задан каталог aicon.
+
+    `--metrics` только читает `state/profiles/<id>/metrics.json` (снимки делает
+    сам aicon), `--link <id>=<url>` дописывает ссылку на пост в `links.json`
+    aicon: без неё `analysis.metrics` не находит окна съёма.
     """
     _log()
     from factory.services import video_promo as vp
@@ -1065,6 +1073,34 @@ def promo(
         )
         _print_promo_run("очередь", run)
         failed += 0 if run.ok else 1
+
+    if link:
+        pairs: dict[str, str] = {}
+        for raw in link:
+            key, _, url = str(raw).partition("=")
+            if not key.strip() or not url.strip():
+                console.print(
+                    f"[red]--link ждёт <id пункта>=<url>, а получилось {raw!r}[/red]",
+                    soft_wrap=True,
+                )
+                raise typer.Exit(code=1)
+            pairs[key.strip()] = url.strip()
+        links_path = vp.write_links(aicon_dir, spec.profile_id, pairs)
+        state["links"] = vp.read_links(aicon_dir, spec.profile_id)
+        console.print(f"[bold]OK[/bold] ссылки вписаны: {links_path}", soft_wrap=True)
+    if metrics:
+        summary = vp.metrics_summary(aicon_dir, spec.profile_id)
+        state["metrics"] = summary
+        if not as_json:
+            console.print(vp.metrics_line(summary), soft_wrap=True)
+            missing = summary.get("missing_links") or []
+            if missing:
+                console.print(
+                    "[yellow]Без ссылки на пост окна не снимаются: "
+                    f"{', '.join(str(k) for k in missing[:5])} — "
+                    "впиши `factory promo <проект> --link <id>=<url>`[/yellow]",
+                    soft_wrap=True,
+                )
 
     path = vp.write_promo(workdir, state)
     if as_json:

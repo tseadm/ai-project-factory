@@ -12,11 +12,15 @@
   * `plan_promo` (L56) — заказ ролика из потока: только спецификация на диске;
   * `ops.new_profile` — заводит/правит канал в `config.json` aicon;
   * `ops.run_slot --stage build --profile <id>` — рендер ролика;
-  * `publish.queue --enqueue --manifest <compose.json>` — очередь публикаций.
+  * `publish.queue --enqueue --manifest <compose.json>` — очередь публикаций;
+  * `metrics_summary` (L57) — обратный ход: что aicon намерил по каналу
+    (`state/profiles/<id>/metrics.json`), и `write_links` — ручная карта
+    ссылок `links.json`, без которой aicon не снимает окна.
 
 **Ничего не публикуется.** Кнопку «Опубликовать» жмёт человек: в aicon
 `publish.auto_publish` по умолчанию false, и гейт фабрики (L56) станет
-единственным «да» — не этот модуль.
+единственным «да» — не этот модуль. Метрики — только чтение: сеть и снимки
+остаются за aicon, мост лишь читает его файлы.
 
 Замер — `promo/video_promo.json` в каталоге проекта: что заказали, чем
 запускали, что вышло. Без `aicon_dir` в настройках мост молчит: ни один
@@ -630,3 +634,221 @@ def record_enqueue(
     if gate_id:
         data["gate_id"] = gate_id
     return write_promo(directory, data)
+
+
+# --------------------------------------------------------------------------- #
+# метрики обратно из aicon (L57)
+# --------------------------------------------------------------------------- #
+#: Куда aicon кладёт снимки окон и откуда берёт ссылку на пост. Читаем ровно
+#: эти файлы: сеть, снимки и разбор остаются за aicon по его расписанию.
+METRICS_FILE = "metrics.json"
+PUBLISHED_FILE = "published.json"
+LINKS_FILE = "links.json"
+#: Только этот статус значит «ролик в самом деле вышел»: `form_ready` — это
+#: подготовленная форма без нажатия «Опубликовать», для метрик он не считается.
+PUBLISHED_STATUS = "published"
+#: Какую метрику aicon считает результатом ролика на платформе (как в его
+#: `analysis/metrics.py`): у TikTok/Instagram — просмотры, у LinkedIn — вовлечённость.
+VALUE_FIELD: dict[str, str] = {
+    "tiktok": "views",
+    "instagram": "views",
+    "linkedin": "engagement",
+}
+
+
+def state_dir(aicon_dir: Path | str, profile: str) -> Path:
+    """Каталог профиля aicon: `state/profiles/<id>`."""
+    return Path(aicon_dir).expanduser() / "state" / "profiles" / str(profile)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def item_key(record: dict[str, Any]) -> str:
+    """Ключ пункта очереди: id записи, иначе `platform:series_index` (как в aicon)."""
+    key = str(record.get("id") or "").strip()
+    if key:
+        return key
+    return ":".join(
+        [
+            str(record.get("platform") or "?"),
+            str(record.get("series_id") or "?"),
+            str(record.get("index") or "?"),
+        ],
+    )
+
+
+def published_records(aicon_dir: Path | str, profile: str) -> list[dict[str, Any]]:
+    """Ролики, которые aicon считает вышедшими (`status: published`)."""
+    items = _read_json(state_dir(aicon_dir, profile) / PUBLISHED_FILE).get("items") or []
+    return [
+        record
+        for record in items
+        if isinstance(record, dict) and str(record.get("status") or "") == PUBLISHED_STATUS
+    ]
+
+
+def read_links(aicon_dir: Path | str, profile: str) -> dict[str, str]:
+    """Ручная карта ссылок aicon: `{"<id пункта>": "https://..."}`."""
+    raw = _read_json(state_dir(aicon_dir, profile) / LINKS_FILE)
+    return {str(k): str(v).strip() for k, v in raw.items() if str(v).strip()}
+
+
+def write_links(
+    aicon_dir: Path | str, profile: str, links: dict[str, str],
+) -> Path:
+    """Вписать ссылки на посты в `links.json` aicon, не теряя уже записанные.
+
+    Это штатный путь aicon (`ops/RUNBOOK.md`): `publish.queue` вызывает
+    `mark_published` без `url`, поэтому permalink в `published.json` пустой, и
+    `analysis/metrics.py` без `links.json` не находит окна съёма. Мост не
+    переписывает чужой код — он заполняет ту карту, которую aicon просит
+    заполнить руками.
+    """
+    merged = {key: url for key, url in read_links(aicon_dir, profile).items()}
+    for key, url in links.items():
+        clean_key, clean_url = str(key).strip(), str(url).strip()
+        if clean_key and clean_url:
+            merged[clean_key] = clean_url
+    path = state_dir(aicon_dir, profile) / LINKS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def link_of(record: dict[str, Any], links: dict[str, str]) -> str:
+    """Ссылка на пост: `published.json -> url`, иначе `links.json` (порядок aicon)."""
+    return str(record.get("url") or "").strip() or str(links.get(item_key(record)) or "").strip()
+
+
+def live_window(windows: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    """Самый старший живой снимок ролика: `missed` и `failed` окнами не считаются."""
+    best: tuple[int, dict[str, Any]] | None = None
+    for name, entry in (windows or {}).items():
+        if not isinstance(entry, dict) or entry.get("missed") or entry.get("failed"):
+            continue
+        try:
+            hours = int(name)
+        except (TypeError, ValueError):
+            continue
+        if best is None or hours > best[0]:
+            best = (hours, entry)
+    return best
+
+
+def _counts(entry: dict[str, Any]) -> dict[str, int]:
+    def number(name: str) -> int:
+        try:
+            return int(entry.get(name) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    return {
+        "views": number("views"),
+        "likes": number("likes"),
+        "comments": number("comments"),
+        "shares": number("shares"),
+        "engagement": number("engagement"),
+        "score": number("score"),
+    }
+
+
+def metrics_summary(aicon_dir: Path | str, profile: str) -> dict[str, Any]:
+    """Что aicon уже намерил по каналу: платформы, счётчики, дыры со ссылками.
+
+    Только чтение файлов состояния (`metrics.json`, `published.json`,
+    `links.json`) — ни одного подпроцесса и ни одного запроса в сеть. Сводка
+    честно говорит «измерений 0», если окна ещё не снимались, и перечисляет
+    ключи, которым не хватает ссылки (их вписывает человек через `--link`).
+    """
+    root = state_dir(aicon_dir, profile)
+    metrics = _read_json(root / METRICS_FILE)
+    links = read_links(aicon_dir, profile)
+    records = published_records(aicon_dir, profile)
+    items = metrics.get("items") if isinstance(metrics.get("items"), dict) else {}
+    platforms: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    measured = 0
+    for record in records:
+        key = item_key(record)
+        platform = str(record.get("platform") or "?")
+        url = link_of(record, links)
+        if not url:
+            missing.append(key)
+        item = items.get(key) if isinstance(items.get(key), dict) else {}
+        best = live_window(item.get("windows") or {})
+        if best is None:
+            continue
+        measured += 1
+        hours, entry = best
+        row = {
+            "window_hours": hours,
+            "url": url or str(entry.get("url") or ""),
+            "at": str(entry.get("at") or ""),
+            **_counts(entry),
+        }
+        previous = platforms.get(platform)
+        if previous is None or row["score"] > previous["score"]:
+            platforms[platform] = row
+    totals = {
+        name: sum(row[name] for row in platforms.values())
+        for name in ("views", "likes", "comments", "shares", "engagement")
+    }
+    weekly = metrics.get("weekly") if isinstance(metrics.get("weekly"), dict) else {}
+    return {
+        "profile": profile,
+        "published": len(records),
+        "with_link": len(records) - len(missing),
+        "measured": measured,
+        "missing_links": missing,
+        "platforms": platforms,
+        "totals": totals,
+        "weekly": {
+            "at": str(weekly.get("at") or ""),
+            "summary": str(weekly.get("summary") or ""),
+            "samples": int(weekly.get("samples") or 0),
+        },
+        "updated_at": str(metrics.get("updated_at") or ""),
+    }
+
+
+def metrics_line(summary: dict[str, Any]) -> str:
+    """Строка для отчёта: что намерено и чего не хватает для съёма окон."""
+    if not summary:
+        return "метрик промо-ролика нет"
+    published = int(summary.get("published") or 0)
+    measured = int(summary.get("measured") or 0)
+    parts = [f"опубликовано роликов {published}", f"измерено {measured}"]
+    platforms = summary.get("platforms") or {}
+    rows: list[str] = []
+    for name in sorted(platforms):
+        row = platforms[name]
+        field_name = VALUE_FIELD.get(name, "views")
+        label = "просмотров" if field_name == "views" else "вовлечённость"
+        rows.append(
+            f"{name}: {row.get(field_name, 0)} {label} "
+            f"(лайков {row.get('likes', 0)}, комментариев {row.get('comments', 0)}, "
+            f"окно {row.get('window_hours', 0)} ч)",
+        )
+    if rows:
+        parts.append("; ".join(rows))
+    missing = summary.get("missing_links") or []
+    if missing and not measured:
+        parts.append(
+            "окон съёма нет: у " + ", ".join(str(k) for k in missing[:5])
+            + " нет ссылки на пост (aicon берёт `published.json → url` или "
+            "`links.json`), впиши: factory promo <проект> --link <id>=<url>",
+        )
+    elif missing:
+        parts.append("без ссылки: " + ", ".join(str(k) for k in missing[:5]))
+    weekly = summary.get("weekly") or {}
+    if weekly.get("summary"):
+        parts.append(f"недельный разбор: {str(weekly['summary'])[:200]}")
+    elif weekly.get("at"):
+        parts.append(f"недельный разбор: {weekly['at']} ({weekly.get('samples', 0)} роликов)")
+    return ", ".join(parts)

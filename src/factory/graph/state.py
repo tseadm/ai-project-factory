@@ -99,6 +99,10 @@ class FactoryState(MessagesState):
     # платформы, дыры канала и статус заказа. Живёт по файлу
     # promo/video_promo.json в каталоге проекта; здесь — сводка для отчёта.
     video_promo: dict | None = None
+    # Обратный ход (L57): что aicon намерил по каналу — платформы, счётчики,
+    # окна и ключи без ссылки на пост. Читается из state/profiles/<id>/ уже
+    # снятых снимков; сеть и съём остаются за aicon по его расписанию.
+    video_metrics: dict | None = None
     publish_gate_id: str = ""                                 # гейт PUBLIC_COMMUNICATION
     published: list[dict] = Field(default_factory=list)       # факты публикации (аудит)
     # ---- OUTREACH (раздел 7.4: лиды из карт и письма предприятиям) ----
