@@ -33,6 +33,7 @@ from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    RedirectResponse,
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
@@ -1271,6 +1272,30 @@ async def showcase_page(project_id: str) -> HTMLResponse:
     if card is None:
         return HTMLResponse(showcase_service.render_missing(), status_code=404)
     return HTMLResponse(showcase_service.render(card))
+
+
+@app.get("/r/{project_id}")
+async def short_link_redirect(
+    project_id: str,
+    c: str = Query(default="", max_length=24),
+) -> Any:
+    """Короткая ссылка релиза (L62): считает переход и уводит на продукт.
+
+    Ссылку даёт контент-кит (`factory kit`): `/r/<id>` для площадок и
+    `/r/<id>?c=x|tiktok` — с меткой канала, чтобы было видно, какой текст
+    сработал. Сначала считаем переход (`services.clicks`), потом 302: на живой
+    адрес продукта, а если его нет — на витрину `/p/<id>`. Релиз не в свете
+    отдаёт ту же страницу 404, что и витрина: перебором id чужой продукт
+    не открыть.
+    """
+    from factory.services import clicks as clicks_service
+    from factory.services import showcase as showcase_service
+
+    card = _public_card(project_id)
+    if card is None:
+        return HTMLResponse(showcase_service.render_missing(), status_code=404)
+    clicks_service.record(project_id, channel=c, path=get_settings().clicks_path)
+    return RedirectResponse(url=card.live_url or f"/p/{project_id}", status_code=302)
 
 
 @app.get("/api/showcase/{project_id}")

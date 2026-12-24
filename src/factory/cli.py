@@ -766,6 +766,67 @@ def showcase(
 
 
 @app.command()
+def kit(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    out: str = typer.Option(
+        "", "--out", "-o", help="Куда положить текст кита (по умолчанию рядом с проектом)",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Печатать кит как JSON"),
+    channel: str = typer.Option(
+        "", "--channel", "-c", help="Метка площадки в короткой ссылке: x, tiktok, …",
+    ),
+) -> None:
+    """Контент-кит релиза: тред для X, описание для TikTok, короткая ссылка (L62)."""
+    _log()
+    from factory.services import clicks as clicks_service
+    from factory.services import content_kit as kit_service
+    from factory.services import showcase as showcase_service
+
+    if not showcase_service.valid_project_id(project_id):
+        console.print("[red]Недопустимый ID проекта.[/red]")
+        raise typer.Exit(code=2)
+    s = get_settings()
+    pdir = Path(s.workdir_root) / project_id[:32]
+    build = kit_service.build(
+        pdir, project_id, factory_url=s.factory_url, channel=channel,
+    )
+    if build is None:
+        console.print(
+            f"[yellow]Кита нет: в {pdir} нет ни showcase.json, ни release.json.[/yellow]\n"
+            "Сначала доведите поток до шага release (`factory run` / `factory resume`)."
+        )
+        raise typer.Exit(code=1)
+    try:
+        kit_service.write_kit(pdir, build)
+    except OSError as exc:
+        console.print(f"[red]Кит не записался: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    stats = clicks_service.read(project_id, s.clicks_path)
+    if json_out:
+        payload = build.as_dict()
+        payload["clicks"] = stats.as_dict()
+        console.print_json(json.dumps(payload, ensure_ascii=False))
+        return
+    text = build.as_text(clicks=stats)
+    if out:
+        target = Path(out).expanduser()
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            console.print(f"[red]Не записалось: {exc}[/red]")
+            raise typer.Exit(code=1) from exc
+        console.print(f"[bold]Кит:[/bold] {target}")
+    else:
+        console.print(text)
+    console.print(f"[dim]{kit_service.kit_line(build, stats)}[/dim]")
+    if build.short_link:
+        console.print(
+            f"[dim]  короткая ссылка работает при `factory web`: {build.short_link}[/dim]"
+        )
+
+
+@app.command()
 def report(
     thread_id: str = typer.Option("default", "--thread", "-t", help="ID потока"),
     notify: bool = typer.Option(False, "--notify", help="Отправить отчёт в Telegram владельцу"),

@@ -37,7 +37,7 @@ from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.strategy import StrategyReport
 from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
-from factory.services import release, showcase, video_promo
+from factory.services import content_kit, release, showcase, video_promo
 from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
 from factory.services.complexity import measure_complexity
@@ -1933,6 +1933,23 @@ def release_node(state: FactoryState, deps: GraphDeps) -> dict:
         )
     except Exception as exc:  # noqa: BLE001 — витрина не должна ронять граф
         logger.warning("showcase.json не записан: %s", exc)
+    # Контент-кит релиза (L62): тред для X, описание для TikTok и короткая
+    # ссылка `/r/<id>`. Тексты собираются из тех же фактов, что и витрина, —
+    # владельцу не нужно писать их руками, а счётчик переходов делает петлю
+    # «релиз → показ → новый забег» измеримой.
+    try:
+        pdir = release.project_dir(deps.workdir_root, pid)
+        settings = getattr(getattr(deps, "llm", None), "settings", None)
+        kit = content_kit.build(
+            pdir,
+            pid,
+            factory_url=str(getattr(settings, "factory_url", "") or ""),
+            promo=_promo_metrics(state, deps),
+        )
+        if kit is not None:
+            content_kit.write_kit(pdir, kit)
+    except Exception as exc:  # noqa: BLE001 — кит не должен ронять граф
+        logger.warning("content_kit.json не записан: %s", exc)
     if report.released:
         logger.info("Продукт в свете: %s", report.as_line())
         return {

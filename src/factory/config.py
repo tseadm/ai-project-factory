@@ -254,6 +254,10 @@ class Settings(BaseSettings):
     # Пусто -> берётся `FACTORY_UNSUBSCRIBE_BASE_URL`, а если и он пуст — подпись
     # без ссылки: адрес, которого нет, фабрика не выдумывает.
     public_url: str = ""
+    # --- Короткие ссылки релизов и счётчик переходов (L62) ---
+    # Сколько людей пришло по `/r/<project_id>` с каждой площадки (`?c=x|tiktok`).
+    # Файл — данные потока, поэтому при tenant_id уезжает в data/tenants/<slug>/.
+    clicks_path: Path = Path("data/clicks.json")
     # --- Product Hunt (Фаза 4+) ---
     # true -> гейт PUBLIC_COMMUNICATION получает unlock publish:producthunt и
     # publish_node собирает launch-пакет. У Product Hunt API v2 НЕТ mutation
@@ -380,7 +384,7 @@ class Settings(BaseSettings):
     @field_validator(
         "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
         "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
-        "notion_snapshot_dir", "backup_dir", mode="before",
+        "notion_snapshot_dir", "backup_dir", "clicks_path", mode="before",
     )
     @classmethod
     def _expand(cls, v: object) -> object:
@@ -428,6 +432,7 @@ class Settings(BaseSettings):
             ("deploy_dir", "deploy"),
             ("notion_snapshot_dir", "notion_snapshots"),
             ("backup_dir", "backups"),
+            ("clicks_path", "clicks.json"),
         ):
             target = base / name
             current = getattr(self, field)
