@@ -69,6 +69,8 @@ class RunRequest(BaseModel):
     # Своя идея владельца (L58): пусто — ИИ ищет идею сам (brief + скауты),
     # заполнено — фабрика строит ровно её, скауты не вызываются.
     idea: str = Field(default="", max_length=2000)
+    # Ремейк (L60): id релиза, с витрины которого взята идея («хочу такой же»).
+    remix_of: str = Field(default="", max_length=120)
 
 
 class AsyncRunRequest(RunRequest):
@@ -446,6 +448,10 @@ def _apply_cors(request: Request, response: Any) -> Any:
 # в ссылке из письма, поэтому API-ключ здесь не требуется (его всё равно
 # неоткуда взять почтовому клиенту).
 _API_KEY_EXEMPT = {"/api/health", "/api/unsubscribe"}
+# Витрина (L59–L60) — единственное, что открыто людям по определению: карточка
+# релиза, который уже в свете. Ключ тут взять неоткуда (человек пришёл по ссылке
+# с витрины), а наружу отдаётся ровно то же, что и на публичной странице /p/<id>.
+_PUBLIC_SHOWCASE_PREFIX = "/api/showcase/"
 
 
 def _cors_error(request: Request, payload: dict, status_code: int) -> JSONResponse:
@@ -466,7 +472,11 @@ async def _api_key_guard(request: Request, call_next):
     path = request.url.path
     if not settings.require_api_key:
         return await call_next(request)
-    if not path.startswith("/api") or path in _API_KEY_EXEMPT:
+    if (
+        not path.startswith("/api")
+        or path in _API_KEY_EXEMPT
+        or path.startswith(_PUBLIC_SHOWCASE_PREFIX)
+    ):
         return await call_next(request)
 
     raw_tenant = (request.headers.get(TENANT_HEADER) or "").strip().lower()
@@ -772,14 +782,21 @@ def get_thread(thread_id: str, request: Request) -> dict:
 
 
 def _run_initial(req: RunRequest) -> dict:
-    """Начальное состояние потока: бриф, своя идея и её источник (L58)."""
+    """Начальное состояние потока: бриф, своя идея и её источник (L58, L60)."""
+    from factory.services.showcase import remix_source
+
     idea = " ".join(str(getattr(req, "idea", "") or "").split())
+    # Ремейк засчитываем только вместе со своей идеей: без текста идеи фабрика
+    # ищет идею сама и источник остаётся `ai`.
+    remix_of = str(getattr(req, "remix_of", "") or "").strip() if idea else ""
+    source = remix_source(remix_of) if remix_of else ""
     return {
         "project_id": req.thread_id,
         "thread_id": req.thread_id,
         "brief": req.brief,
         "user_idea": idea,
-        "idea_source": "owner" if idea else "ai",
+        "remix_of": remix_of if source else "",
+        "idea_source": source or ("owner" if idea else "ai"),
     }
 
 
@@ -1226,24 +1243,52 @@ def _unsub_html(
 # --------------------------------------------------------------------- витрина
 
 
-@app.get("/p/{project_id}", response_class=HTMLResponse)
-async def showcase_page(project_id: str) -> HTMLResponse:
-    """Публичная витрина релиза (L59): read-only, без API-ключа и без секретов.
+def _public_card(project_id: str) -> Any:
+    """Карточка витрины — только для релиза, который в свете (L59–L60).
 
     Наружу попадает только то, что уже в свете: карточка берётся из
     `showcase.json` (для старых потоков — из `release.json`), а если продукт не
-    вышел, отдаётся 404 без данных чужого проекта. Идентификатор проверяется,
-    поэтому выйти путём за пределы рабочего каталога нельзя.
+    вышел, наружу не отдаётся ничего. Идентификатор проверяется, поэтому выйти
+    путём за пределы рабочего каталога нельзя.
     """
     from factory.services import showcase as showcase_service
 
     if not showcase_service.valid_project_id(project_id):
-        return HTMLResponse(showcase_service.render_missing(), status_code=404)
+        return None
     settings = get_settings()
     card = showcase_service.read_card(Path(settings.workdir_root) / project_id[:32])
     if card is None or not showcase_service.is_public(card):
+        return None
+    return card
+
+
+@app.get("/p/{project_id}", response_class=HTMLResponse)
+async def showcase_page(project_id: str) -> HTMLResponse:
+    """Публичная витрина релиза (L59): read-only, без API-ключа и без секретов."""
+    from factory.services import showcase as showcase_service
+
+    card = _public_card(project_id)
+    if card is None:
         return HTMLResponse(showcase_service.render_missing(), status_code=404)
     return HTMLResponse(showcase_service.render(card))
+
+
+@app.get("/api/showcase/{project_id}")
+async def showcase_card(project_id: str) -> dict:
+    """Карточка витрины для кнопки «Хочу такой же» (L60).
+
+    Публично ровно то же, что уже открыто на `/p/<project_id>` — и только для
+    релиза в свете; иначе 404, чтобы по этому адресу нельзя было перебрать
+    чужие проекты. `remix_idea` — текст идеи, которым форма предзаполняется.
+    """
+    from factory.services import showcase as showcase_service
+
+    card = _public_card(project_id)
+    if card is None:
+        raise HTTPException(status_code=404, detail="Релиз не найден")
+    data = card.as_dict()
+    data["remix_idea"] = showcase_service.remix_idea(card)
+    return data
 
 
 @app.get("/api/unsubscribe", response_class=HTMLResponse)

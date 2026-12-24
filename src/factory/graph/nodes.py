@@ -287,13 +287,20 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
     # скауты не вызываются вовсе (идея уже выбрана, искать альтернативу незачем),
     # но фильтр реальности и анализ рынка остаются: владелец видит конкуренцию.
     user_idea = " ".join(str(state.get("user_idea") or "").split())
+    # Ремейк (L60): идея пришла с витрины чужого релиза — помним, с какого.
+    remix_of = str(state.get("remix_of") or "").strip() if user_idea else ""
+    idea_source = "ai"
+    if user_idea:
+        idea_source = showcase.remix_source(remix_of) or "owner"
     spend_gate: Gate | None = None
     spend_approved = False
+    # В режиме владельца скауты не вызываются, значит и сигналы трендов не
+    # собираются: анализ рынка ниже получает пустой текст, а не NameError.
+    signals_text = ""
     if user_idea:
         outcome = ScoutOutcome(ideas=[_owner_idea(user_idea, deps)])
         logger.info("Режим «своя идея»: скауты не вызываются, идея владельца взята как есть")
     else:
-        signals_text = ""
         if deps.signal_sources:
             signals = collect_signals(deps.signal_sources)
             signals_text = format_signals(signals)
@@ -429,6 +436,9 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
     if user_idea:
         # Владелец видит, что идею принёс он сам, а не скауты.
         gate_context["source"] = "owner"
+        if remix_of:
+            # Ремейк (L60): видно, чей релиз взят образцом.
+            gate_context["remix_of"] = remix_of
     if analogs:
         gate_context["analogs"] = analogs
     gate = deps.gates.create(
@@ -449,7 +459,7 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
         "market_analyses": analyses,
         "swarm": swarm_meta,
         "idea_gate_id": gate.gate_id,
-        "idea_source": "owner" if user_idea else "ai",
+        "idea_source": idea_source,
         "phase": "ideation",
         "audit_log": [f"created gate {gate.gate_id} (idea_approval)"],
     }

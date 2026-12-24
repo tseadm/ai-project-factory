@@ -400,6 +400,9 @@
             <label class="field">Бриф (что строим)
               <input id="run-brief" placeholder="Мини-SaaS для онлайн-записи и напоминаний">
             </label>
+            <label class="field" style="grid-column:1/-1">Своя идея (необязательно)
+              <textarea id="run-idea" rows="2" placeholder="Опишите продукт своими словами — фабрика построит ровно его, скауты не вызываются"></textarea>
+            </label>
             <div class="row">
               <label class="switch" title="Запуск через /api/threads/run-async">
                 <input type="checkbox" id="run-async">
@@ -408,6 +411,9 @@
               </label>
               <button class="primary" data-action="run-thread">Запустить</button>
             </div>
+          </div>
+          <div class="banner" id="run-remix" style="display:none;margin-top:12px" data-remix="">
+            <span>ⓘ</span><span id="run-remix-text"></span>
           </div>
           <div class="banner" style="margin-top:12px" id="run-hint">
             <span>ⓘ</span><span>Поток остановится на гейтах: идея, деньги, публикация и изменения продукта. Решения — на вкладке «Гейты».</span>
@@ -1269,10 +1275,37 @@ function gateCardMini(g) {
 
 /* ------------------------------------------------------------------ actions */
 
+/* Ремейк (L60): витрина чужого релиза ведёт сюда — /?remix=<project_id>.
+   Карточка берётся публичным /api/showcase/<id>, идея подставляется в форму,
+   а источником потока становится remix:<id>. Текст можно поправить. */
+async function prefillRemix() {
+  const remix = new URLSearchParams(location.search).get("remix");
+  if (!remix) return;
+  try {
+    const card = await api("/api/showcase/" + encodeURIComponent(remix));
+    const idea = card.remix_idea || card.title || "";
+    document.getElementById("run-idea").value = idea;
+    document.getElementById("run-thread").value = "remix-" + card.project_id;
+    const box = document.getElementById("run-remix");
+    box.dataset.remix = card.project_id;
+    box.style.display = "";
+    document.getElementById("run-remix-text").innerHTML =
+      "Ремейк релиза <b>" + esc(card.title) + "</b> — идея подставлена, её можно поправить. " +
+      '<a href="/p/' + encodeURIComponent(card.project_id) + '" target="_blank">Открыть витрину</a>';
+    setView("overview");
+  } catch (e) {
+    toast("Ремейк: " + e.message, "error");
+  }
+}
+
 async function runThread() {
   const id = (document.getElementById("run-thread").value || "").trim() || "my-product";
   const brief = (document.getElementById("run-brief").value || "").trim();
+  const idea = (document.getElementById("run-idea").value || "").trim();
   const asyncMode = document.getElementById("run-async").checked;
+  const payload = { thread_id: id, brief, idea };
+  const remixOf = idea ? (document.getElementById("run-remix").dataset.remix || "") : "";
+  if (remixOf) payload.remix_of = remixOf;
   const btn = document.querySelector('[data-action="run-thread"]');
   btn.disabled = true;
   const old = btn.textContent;
@@ -1282,7 +1315,7 @@ async function runThread() {
       const res = await api("/api/threads/run-async", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ thread_id: id, brief }),
+        body: JSON.stringify(payload),
       });
       toast("Задание " + res.job_id + " запущено");
       await pollJob(res.job_id);
@@ -1290,7 +1323,7 @@ async function runThread() {
       const res = await api("/api/threads/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ thread_id: id, brief }),
+        body: JSON.stringify(payload),
       });
       toast(res.message || "Поток запущен", "ok");
     }
@@ -1470,6 +1503,7 @@ document.addEventListener("keydown", (e) => {
   fillAccess();
   setupAuto();
   refreshAll();
+  prefillRemix();
   setInterval(loadHealth, 60000);
 })();
 </script>

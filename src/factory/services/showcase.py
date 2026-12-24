@@ -28,6 +28,8 @@ BADGE = "Сделано в AI Factory"
 TITLE_LIMIT = 120
 DESCRIPTION_LIMIT = 280
 MAX_LINK_CHARS = 300
+# Столько же, сколько принимает идея владельца в API и CLI (RunRequest.idea).
+IDEA_LIMIT = 2000
 
 # Идентификатор проекта — как имя каталога: без слэшей, без `..`, без пробелов.
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -60,6 +62,8 @@ SOURCE_NAMES: dict[str, str] = {
     "scout": "идея фабрики",
     "remix": "ремейк чужого релиза",
 }
+# Префикс источника идеи для режима «хочу такой же» (L60).
+REMIX_PREFIX = "remix"
 
 
 def _now() -> str:
@@ -168,6 +172,31 @@ def build(
 def is_public(card: Card) -> bool:
     """Показывать ли карточку людям: только то, что уже в свете."""
     return bool(card.released) and bool(card.live_url or card.channels)
+
+
+def remix_idea(card: Card) -> str:
+    """Текст идеи для кнопки «Хочу такой же» (L60).
+
+    Название и одна строка описания — ровно то, что человек увидел на витрине.
+    Дальше он может поправить текст в форме: фабрика строит то, что подтвердили.
+    """
+    title = _one_line(card.title, TITLE_LIMIT)
+    description = _one_line(card.description, DESCRIPTION_LIMIT)
+    text = f"{title}. {description}" if description else title
+    return _one_line(text, IDEA_LIMIT)
+
+
+def remix_source(project_id: str) -> str:
+    """Источник идеи режима «хочу такой же»: `remix:<project_id>` (L60)."""
+    pid = str(project_id or "").strip()
+    if not pid or not valid_project_id(pid):
+        return ""
+    return f"{REMIX_PREFIX}:{pid}"
+
+
+def is_remix(idea_source: Any) -> bool:
+    """Пришла ли идея с витрины чужого релиза."""
+    return str(idea_source or "").split(":")[0] == REMIX_PREFIX
 
 
 def showcase_path(project_dir: Path | str) -> Path:

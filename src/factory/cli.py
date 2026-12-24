@@ -69,6 +69,28 @@ def _graph() -> FactoryGraph:
 MAX_IDEA_CHARS = 2000
 
 
+def _remix_idea_from(project_id: str) -> str:
+    """Идея для режима «хочу такой же»: текст с витрины релиза (L60).
+
+    Берём ровно то, что человек увидел на `/p/<id>`: название и одну строку.
+    Ремейк возможен только с релиза, который в свете: чужой черновик по этому
+    пути не читается.
+    """
+    from factory.services import showcase
+
+    pid = str(project_id or "").strip()
+    if not showcase.valid_project_id(pid):
+        console.print(f"[red]Недопустимый id релиза для --remix: {pid}[/red]")
+        raise typer.Exit(code=1)
+    card = showcase.read_card(Path(get_settings().workdir_root) / pid[:32])
+    if card is None or not showcase.is_public(card):
+        console.print(
+            f"[red]Релиз {pid} не в свете — ремейк брать не с чего.[/red]"
+        )
+        raise typer.Exit(code=1)
+    return showcase.remix_idea(card)
+
+
 def _user_idea_from(idea: str = "", idea_file: str = "") -> str:
     """Идея владельца из `--idea` или `--idea-file` (L58).
 
@@ -116,17 +138,30 @@ def run(
     idea_file: str = typer.Option(
         "", "--idea-file", help="Файл с описанием своей идеи (то же, что --idea)"
     ),
+    remix: str = typer.Option(
+        "", "--remix", help="ID релиза на витрине: строим «такой же» продукт (L60)"
+    ),
 ) -> None:
     """Запустить новый поток: ideation -> ... -> release -> reporting."""
-    user_idea = _user_idea_from(idea, idea_file)
+    if remix and (idea or idea_file):
+        console.print("[red]Выберите одно: --remix или --idea/--idea-file.[/red]")
+        raise typer.Exit(code=1)
+    remix_of = str(remix or "").strip()
+    user_idea = _remix_idea_from(remix_of) if remix_of else _user_idea_from(idea, idea_file)
     g = _graph()
     try:
         console.print(
             f"[bold]Запуск потока [cyan]{thread_id}[/cyan] "
             f"(backend={g.settings.llm_backend})[/bold]"
         )
-        if user_idea:
+        if remix_of:
+            console.print(
+                f"[bold]Режим: ремейк релиза [cyan]{remix_of}[/cyan][/bold] — "
+                f"{user_idea[:160]}"
+            )
+        elif user_idea:
             console.print(f"[bold]Режим: своя идея[/bold] — {user_idea[:160]}")
+        source = f"remix:{remix_of}" if remix_of else ("owner" if user_idea else "ai")
         out = g.run(
             thread_id,
             initial={
@@ -134,7 +169,8 @@ def run(
                 "thread_id": thread_id,
                 "brief": brief,
                 "user_idea": user_idea,
-                "idea_source": "owner" if user_idea else "ai",
+                "remix_of": remix_of,
+                "idea_source": source,
             },
         )
         _print_state(out)
