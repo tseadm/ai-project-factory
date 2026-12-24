@@ -39,6 +39,7 @@ from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
 from factory.services import (
     content_kit,
+    lead_demo,
     niche_templates,
     referrals,
     release,
@@ -1645,6 +1646,48 @@ def _publish_producthunt(state: FactoryState, deps: GraphDeps, gate: Gate) -> li
         return []
 
 
+def _lead_demos(
+    state: FactoryState, deps: GraphDeps, project_id: str, *, live_url: str = "",
+) -> dict[str, dict]:
+    """Демо под нишу лидов проекта (L66) → `{lead_id: demo}`; пусто — нечего.
+
+    Демо строится только для продукта в свете и с живым адресом: ссылка в письме
+    должна вести на работающий продукт, а не в обещание. `live_url` передаёт
+    вердикт `release.evaluate` (шаг публикации идёт до `release_node`); без него
+    адрес берётся из витрины на диске. Отправки здесь нет — только файлы.
+    """
+    settings = getattr(getattr(deps, "llm", None), "settings", None)
+    if not bool(getattr(settings, "outreach_demo", True)):
+        return {}
+    leads = state.get("leads") or []
+    if not leads:
+        return {}
+    idea_data = (state.get("ideas") or [{}])[0] or {}
+    demos = lead_demo.attach_all(
+        deps.workdir_root,
+        project_id,
+        leads,
+        base_url=str(getattr(settings, "factory_url", "") or ""),
+        product=str(idea_data.get("title") or ""),
+        product_url=str(live_url or ""),
+    )
+    return {demo.lead_id: demo.as_dict() for demo in demos}
+
+
+def _with_demo_links(drafts: Any, links: dict[str, dict]) -> dict:
+    """Влить демо в черновики писем: блок `demo` и строка со ссылкой в теле."""
+    out: dict[str, dict] = {}
+    for lead_id, draft in (drafts if isinstance(drafts, dict) else {}).items():
+        row = dict(draft) if isinstance(draft, dict) else {}
+        demo = links.get(str(lead_id))
+        if demo is not None:
+            row["demo"] = demo
+            if demo.get("url"):
+                row["body"] = lead_demo.add_link(str(row.get("body") or ""), str(demo["url"]))
+        out[str(lead_id)] = row
+    return out
+
+
 def _publish_outreach(state: FactoryState, deps: GraphDeps, gate: Gate) -> list[dict]:
     """Письма предприятиям — по одному unlock на адресата.
 
@@ -1687,6 +1730,21 @@ def _publish_outreach(state: FactoryState, deps: GraphDeps, gate: Gate) -> list[
         unsubscribe_secret=str(getattr(settings, "unsubscribe_secret", "") or ""),
         unsubscribe_base_url=str(getattr(settings, "unsubscribe_base_url", "") or ""),
     )
+    # Демо под нишу лида (L66): письмо ведёт на **работающий** продукт. Демо
+    # собирается до отправки, но только когда вердикт «в свете»: одобренный
+    # владельцем гейт и есть решение о публикации.
+    try:
+        report = release.evaluate(
+            state.get("deploy_result"),
+            state.get("published"),
+            state.get("outreach_log"),
+            gate_id=gate.gate_id,
+            gate_approved=True,
+        )
+        demos = _lead_demos(state, deps, pid, live_url=report.live_url) if report.released else {}
+    except Exception as exc:  # noqa: BLE001 — демо не должно ронять отправку
+        logger.warning("Демо для лидов не собраны: %s", exc)
+        demos = {}
     log: list[dict] = []
     attempts = 0
     for raw in leads:
@@ -1722,6 +1780,16 @@ def _publish_outreach(state: FactoryState, deps: GraphDeps, gate: Gate) -> list[
             body=str(draft_data.get("body", "")),
             ai_disclosure=bool(draft_data.get("ai_disclosure", True)),
         )
+        demo = demos.get(lead.lead_id) or {}
+        demo_url = str(demo.get("url") or "")
+        if demo_url:
+            # Ссылка на демо под нишу — уже в проверенном тексте письма: отписка,
+            # троттлинг и журнал отправок остаются на своих местах.
+            message = OutreachMessage(
+                subject=message.subject,
+                body=lead_demo.add_link(message.body, demo_url),
+                ai_disclosure=message.ai_disclosure,
+            )
         attempts += 1
         try:
             deps.gates.require(gate, lead.contact_action)
@@ -1785,6 +1853,8 @@ def _publish_outreach(state: FactoryState, deps: GraphDeps, gate: Gate) -> list[
             })
             continue
         record["status"] = "error" if record.get("error") else "sent"
+        if demo_url:
+            record["demo_url"] = demo_url
         log.append(record)
     return log
 
@@ -2010,14 +2080,26 @@ def release_node(state: FactoryState, deps: GraphDeps) -> dict:
             _award_referral(state, deps, pid)
         except Exception as exc:  # noqa: BLE001 — учёт не должен ронять граф
             logger.warning("Реферальный забег не начислен: %s", exc)
-        logger.info("Продукт в свете: %s", report.as_line())
-        return {
+        ret: dict = {
             "release": data,
             "phase": "release",
             "audit_log": [
                 f"released: {report.live_url or ','.join(report.channels) or 'ok'}"
             ],
         }
+        # Демо под нишу лида (L66): продукт в свете — готовим страницу под
+        # каждого лида из карт и вливаем ссылку в черновик письма, чтобы письмо
+        # (в том числе после resume) вело на работающий продукт, а не обещало.
+        try:
+            links = _lead_demos(state, deps, pid, live_url=str(data.get("live_url") or ""))
+        except Exception as exc:  # noqa: BLE001 — демо не должно ронять релиз
+            logger.warning("Демо для лидов не собраны: %s", exc)
+            links = {}
+        if links:
+            ret["outreach_draft"] = _with_demo_links(state.get("outreach_draft"), links)
+            ret["audit_log"] = [*ret["audit_log"], f"lead demos: {len(links)}"]
+        logger.info("Продукт в свете: %s", report.as_line())
+        return ret
     logger.warning("Поток %s остановлен: продукт НЕ в свете (%s)", pid, report.reason)
     return {
         "release": data,

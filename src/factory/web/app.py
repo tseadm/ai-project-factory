@@ -1495,6 +1495,39 @@ async def robots_txt(request: Request) -> Response:
     )
 
 
+# --------------------------------------------- демо под нишу лида (L66)
+
+
+@app.get("/d/{project_id}/{lead_id}", response_class=HTMLResponse)
+async def lead_demo_page(project_id: str, lead_id: str, request: Request) -> HTMLResponse:
+    """Демо под нишу предприятия (L66): публично, но `noindex` и мимо поиска.
+
+    Страница готовится к письму конкретному предприятию и ведёт на **работающий**
+    продукт. Открывается только у релиза в свете и только если демо правда
+    собиралось (`demos/<lead_id>.json`), иначе — та же 404, что у витрины:
+    перебором id ни чужой лид, ни чужой проект не открыть. Переход считается в
+    счётчике (`services/clicks`, канал `outreach`), поэтому B2B-показы попадают в
+    звено «показов на релиз» счётчика K.
+    """
+    from factory.services import clicks as clicks_service
+    from factory.services import lead_demo as lead_demo_service
+
+    if _public_card(project_id) is None:
+        return HTMLResponse(lead_demo_service.render_missing(), status_code=404)
+    settings = get_settings()
+    demo = lead_demo_service.read(settings.workdir_root, project_id, lead_id)
+    if demo is None:
+        return HTMLResponse(lead_demo_service.render_missing(), status_code=404)
+    clicks_service.record(
+        project_id,
+        channel=lead_demo_service.DEMO_CHANNEL,
+        path=settings.clicks_path,
+    )
+    return HTMLResponse(
+        lead_demo_service.render_html(demo, base_url=_public_base(request)),
+    )
+
+
 # ------------------------------------------------------- аккаунты и вход (L63)
 
 

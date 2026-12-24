@@ -1084,6 +1084,50 @@ def templates(
 
 
 @app.command()
+def demos(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    json_out: bool = typer.Option(False, "--json", help="Печатать демо как JSON"),
+    limit: int = typer.Option(20, "--limit", "-n", help="Сколько демо показать"),
+) -> None:
+    """Демо под нишу лида: страница предприятия со ссылкой на продукт (L66)."""
+    _log()
+    from factory.services import lead_demo as lead_demo_service
+    from factory.services import showcase as showcase_service
+
+    if not showcase_service.valid_project_id(project_id):
+        console.print("[red]Недопустимый ID проекта.[/red]")
+        raise typer.Exit(code=2)
+    s = get_settings()
+    root = Path(s.workdir_root)
+    rows = lead_demo_service.list_demos(root, project_id)[: max(1, limit)]
+    if json_out:
+        console.print_json(
+            json.dumps(
+                {
+                    "count": len(rows),
+                    "project_id": project_id,
+                    "demos": [demo.as_dict() for demo in rows],
+                    "base_url": s.factory_url,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+    if not rows:
+        console.print(
+            f"[yellow]Демо нет: у проекта {project_id} в {root} нет ни одной "
+            "страницы под нишу лида.[/yellow]\n"
+            "Демо собираются на шаге release — только когда продукт уже в свете."
+        )
+        return
+    for demo in rows:
+        console.print(demo.as_line())
+    console.print(
+        f"[dim]демо: {len(rows)}; страницы /d/<проект>/<лид> работают при `factory web`[/dim]"
+    )
+
+
+@app.command()
 def report(
     thread_id: str = typer.Option("default", "--thread", "-t", help="ID потока"),
     notify: bool = typer.Option(False, "--notify", help="Отправить отчёт в Telegram владельцу"),
