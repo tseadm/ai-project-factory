@@ -352,6 +352,7 @@
       <button data-view="outreach"><span class="ico">✉</span>Проспектинг<span class="count" id="nav-leads">0</span></button>
       <button data-view="signals"><span class="ico">✦</span>Сигналы</button>
       <button data-view="metrics"><span class="ico">▦</span>Метрики</button>
+      <button data-view="account"><span class="ico">◍</span>Аккаунт</button>
       <button data-view="settings"><span class="ico">⚙</span>Настройки</button>
     </nav>
     <div class="side-foot">
@@ -480,6 +481,55 @@
           <h3><span class="dot"></span>Латентность API</h3>
           <div id="metrics-summary" class="row" style="margin-bottom:12px"></div>
           <div style="overflow:auto"><table id="metrics-table"><thead><tr><th>Endpoint</th><th>Count</th><th>Avg, ms</th><th>p95, ms</th><th>Max, ms</th></tr></thead><tbody></tbody></table></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-account">
+        <div class="grid cols-4" style="margin-bottom:16px">
+          <div class="card kpi"><div class="label">Кредитов забегов</div><div class="value" id="acc-credits">—</div><div class="foot">1 новый поток = 1 забег</div></div>
+          <div class="card kpi"><div class="label">Тенант</div><div class="value" id="acc-slug">—</div><div class="foot" id="acc-email">вход не выполнен</div></div>
+          <div class="card kpi"><div class="label">Приглашено</div><div class="value" id="acc-invited">—</div><div class="foot" id="acc-invited-foot">дошли до релиза: —</div></div>
+          <div class="card kpi"><div class="label">Заработано забегов</div><div class="value" id="acc-reward">—</div><div class="foot" id="acc-reward-foot">за релизы приглашённых</div></div>
+        </div>
+        <div class="grid cols-2" style="margin-bottom:16px">
+          <div class="card">
+            <h3><span class="dot"></span>Ключ доступа к API</h3>
+            <div class="stack">
+              <label class="field">Authorization: Bearer
+                <input id="acc-key" type="password" placeholder="ключ появится после входа по ссылке" autocomplete="off">
+              </label>
+              <div class="row">
+                <button class="small" data-action="toggle-key">Показать / скрыть</button>
+                <button class="small" data-action="copy-key">Скопировать</button>
+                <button class="small ghost" data-action="refresh-account">↻ Обновить</button>
+              </div>
+              <div class="muted" style="font-size:12px" id="acc-key-hint">Войдите по ссылке /login — ключ и тенант подставятся сами.</div>
+            </div>
+          </div>
+          <div class="card">
+            <h3><span class="dot"></span>Приглашение</h3>
+            <div class="stack">
+              <label class="field">Ссылка для друзей
+                <input id="acc-invite" readonly placeholder="нужен вход по ссылке">
+              </label>
+              <div class="row">
+                <button class="small" data-action="copy-invite">Скопировать ссылку</button>
+                <a class="small" href="/pricing" target="_blank" rel="noopener">Тарифы и кредиты</a>
+              </div>
+              <div class="muted" style="font-size:12px">Бесплатный забег начислится, когда продукт приглашённого выйдет в свет (L65).</div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span class="dot"></span>Пополнить и выйти</h3>
+          <div class="stack">
+            <pre id="acc-grant" style="white-space:pre-wrap;margin:0">—</pre>
+            <div class="row">
+              <a class="small" href="/login" target="_blank" rel="noopener">Войти другим аккаунтом</a>
+              <button class="small" data-action="logout">Выйти из кабинета</button>
+            </div>
+            <div class="muted" style="font-size:12px">«Выйти» стирает тенант и ключ из этого браузера (localStorage). Кредиты начисляет владелец — чекаута картой пока нет.</div>
+          </div>
         </div>
       </section>
 
@@ -626,6 +676,7 @@ const VIEWS = {
   outreach: ["Проспектинг", "Лиды из карт, письма и журнал отправок"],
   signals: ["Сигналы", "Тренды из Hacker News, GitHub, Product Hunt"],
   metrics: ["Метрики", "Состояние сервиса и латентность API"],
+  account: ["Аккаунт", "Кредиты, ключ доступа и приглашения"],
   settings: ["Настройки", "Доступ, тема и документация"],
 };
 
@@ -640,6 +691,7 @@ function setView(name) {
   if (name === "outreach") loadOutreach();
   if (name === "signals") loadSignals();
   if (name === "metrics") loadMetrics();
+  if (name === "account") loadAccount();
   if (name === "settings") fillAccess();
 }
 
@@ -1046,6 +1098,114 @@ function fillAccess() {
   document.getElementById("set-tenant").value = S.access.tenant || "";
   document.getElementById("set-key").value = S.access.key || "";
   document.getElementById("set-admin").value = S.access.admin || "";
+}
+
+/* --------------------------------------------------------------- account (L67) */
+
+async function loadAccount() {
+  const keyInput = document.getElementById("acc-key");
+  const hint = document.getElementById("acc-key-hint");
+  if (keyInput) keyInput.value = S.access.key || "";
+  if (!S.access.key) {
+    document.getElementById("acc-slug").textContent = S.access.tenant || "—";
+    document.getElementById("acc-credits").textContent = "—";
+    document.getElementById("acc-email").textContent = "вход не выполнен";
+    document.getElementById("acc-invited").textContent = "—";
+    document.getElementById("acc-reward").textContent = "—";
+    document.getElementById("acc-invite").value = "";
+    document.getElementById("acc-grant").textContent =
+      "Получите ключ на /login: после входа по ссылке кабинет заполнится сам.";
+    if (hint) hint.textContent = "Ключа в браузере нет: откройте /login и войдите по ссылке.";
+    return;
+  }
+  try {
+    const a = await api("/api/account");
+    S.account = a;
+    renderAccount(a);
+  } catch (e) {
+    document.getElementById("acc-slug").textContent = S.access.tenant || "—";
+    document.getElementById("acc-credits").textContent = "—";
+    document.getElementById("acc-email").textContent = "ключ не принят";
+    document.getElementById("acc-invite").value = "";
+    document.getElementById("acc-grant").textContent = "";
+    if (hint) hint.textContent = "Аккаунт не отвечает: " + e.message;
+  }
+}
+
+function renderAccount(a) {
+  const r = (a && a.referral) || {};
+  document.getElementById("acc-credits").textContent = fmt(a.credits, 0);
+  document.getElementById("acc-slug").textContent = a.slug || "—";
+  document.getElementById("acc-email").textContent = a.email || "—";
+  document.getElementById("acc-invited").textContent = fmt(r.invited, 0);
+  document.getElementById("acc-invited-foot").textContent =
+    "дошли до релиза: " + fmt(r.released, 0);
+  document.getElementById("acc-reward").textContent = fmt(r.credits, 0);
+  document.getElementById("acc-reward-foot").textContent =
+    "по " + fmt(r.reward, 0) + " за релиз приглашённого";
+  const hint = document.getElementById("acc-key-hint");
+  if (hint) {
+    hint.textContent = "Ключ в браузере: " + (a.key_hint || "—") +
+      " · последний вход: " + when(a.last_login_at);
+  }
+  const inv = document.getElementById("acc-invite");
+  if (inv) inv.value = r.url || r.path || "";
+  document.getElementById("acc-grant").textContent =
+    "Пополнение: factory account grant " + (a.email || "<e-mail>") + " 5";
+}
+
+function logout() {
+  S.access = {};
+  localStorage.removeItem("factory.access");
+  fillAccess();
+  const keyInput = document.getElementById("acc-key");
+  if (keyInput) keyInput.value = "";
+  loadAccount();
+  toast("Вы вышли: тенант и ключ стёрты из браузера", "ok");
+}
+
+function copyText(text, label) {
+  if (!text) { toast("Нечего копировать", "error"); return; }
+  const done = () => toast(label + " скопировано", "ok");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(
+      done,
+      () => toast("Браузер не дал скопировать", "error")
+    );
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); done(); }
+  catch (e) { toast("Браузер не дал скопировать", "error"); }
+  document.body.removeChild(ta);
+}
+
+function toggleKey() {
+  const input = document.getElementById("acc-key");
+  if (!input) return;
+  input.type = input.type === "password" ? "text" : "password";
+}
+
+/* Мостик из /auth/<токен> (L67): тенант и ключ приходят во фрагменте адреса
+   `/#acct=<тенант>&key=<ключ>`. Фрагмент на сервер не уходит, а после чтения
+   адрес чистится — ключ не остаётся в истории и закладках. */
+function applyAuthHash() {
+  const h = String(location.hash || "");
+  if (h.indexOf("acct=") < 0) return false;
+  const q = new URLSearchParams(h.replace(/^#/, ""));
+  const tenant = (q.get("acct") || "").trim();
+  const key = (q.get("key") || "").trim();
+  if (!tenant || !key) return false;
+  S.access = Object.assign({}, S.access, { tenant: tenant, key: key });
+  localStorage.setItem("factory.access", JSON.stringify(S.access));
+  if (history.replaceState) history.replaceState(null, "", location.pathname + location.search);
+  else location.hash = "";
+  fillAccess();
+  setView("account");
+  return true;
 }
 
 /* ------------------------------------------------------------------ thread drawer */
@@ -1478,6 +1638,12 @@ document.addEventListener("click", (ev) => {
   else if (a === "refresh-signals") loadSignals();
   else if (a === "save-access") saveAccess();
   else if (a === "reload-settings") reloadSettings();
+  else if (a === "refresh-account") loadAccount();
+  else if (a === "toggle-key") toggleKey();
+  else if (a === "copy-key") copyText(S.access.key || "", "Ключ");
+  else if (a === "copy-invite") copyText(
+    (document.getElementById("acc-invite") || {}).value || "", "Ссылка приглашения");
+  else if (a === "logout") logout();
 });
 
 document.getElementById("search").addEventListener("input", (e) => {
@@ -1502,8 +1668,9 @@ document.addEventListener("keydown", (e) => {
   if (theme) document.documentElement.dataset.theme = theme;
   fillAccess();
   setupAuto();
+  const fromLogin = applyAuthHash();
   refreshAll();
-  prefillRemix();
+  if (!fromLogin) prefillRemix();
   setInterval(loadHealth, 60000);
 })();
 </script>

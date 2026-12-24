@@ -402,6 +402,7 @@ def sitemap(
         (f"{base}/", ""),
         (f"{base}/gallery", ""),
         (f"{base}/templates", ""),
+        (f"{base}/pricing", ""),
     ]
     for item in cards_items or []:
         urls.append((f"{base}/p/{item.project_id}", _date(item.built_at)))

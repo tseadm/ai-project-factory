@@ -261,14 +261,24 @@ class Settings(BaseSettings):
     # --- Аккаунты и ключи из UI (L63) ---
     # true -> открыт вход по magic-link: `POST /api/auth/login` выдаёт ссылку
     # `/auth/<токен>` (15 минут, одноразовая), подтверждение заводит аккаунт-тенант
-    # с ключом и кредитами на забеги. Письмо фабрика не отправляет — ссылка
-    # возвращается в ответе. Выключено -> регистрации нет, работают только ключи
-    # из FACTORY_TENANT_API_KEYS.
+    # с ключом и кредитами на забеги. Ссылка отправляется письмом при
+    # `FACTORY_AUTH_EMAIL_LINK=true` (L67), иначе печатается на `/login`.
+    # Выключено -> регистрации нет, работают только ключи из FACTORY_TENANT_API_KEYS.
+    # Пустое значение включает аккаунты само, если письмо настроено (см. _accounts_default).
     accounts_enabled: bool = False
     # Файл аккаунтов (ключи и кредиты). Общий для всех тенантов: он их и заводит.
     accounts_path: Path = Path("data/accounts.json")
     # Сколько забегов даётся новому аккаунту (каждый новый поток списывает один).
     auth_credits: int = Field(default=3, ge=0, le=1000)
+    # Ссылка входа письмом (L67): true -> /auth/<токен> уходит на e-mail тем же
+    # SMTP, что и письма проспектинга (publish_email_*), и в ответе API её нет.
+    # false -> ссылка печатается прямо на /login (удобно локально, но кто угодно
+    # получил бы ключ по чужому адресу — поэтому так нельзя в проде).
+    auth_email_link: bool = False
+    # Показывать ссылку входа в ответе /api/auth/login. false + письмо не ушло ->
+    # в ответе только «письмо отправлено»: почта подтверждает, что ящик чужой
+    # владелец не займёт. Включают вместе с auth_email_link для настоящего входа.
+    auth_show_link: bool = True
     # --- Реферальная петля (L65) ---
     # Файл рефералов: кто кого пригласил, дошёл ли приглашённый до релиза и
     # начислены ли за это кредиты. Общий для всех тенантов: он их и связывает.
@@ -462,6 +472,24 @@ class Settings(BaseSettings):
             current = getattr(self, field)
             if base not in current.parents and current != target:
                 setattr(self, field, target)
+        return self
+
+    @model_validator(mode="after")
+    def _accounts_default(self) -> Settings:
+        """Аккаунты сами включаются, когда ящик можно подтвердить письмом.
+
+        Явный `FACTORY_ACCOUNTS_ENABLED` всегда главнее: true/false уважаются
+        как раньше. Без него вход открывается только когда ссылка входа уходит
+        письмом (`FACTORY_AUTH_EMAIL_LINK=true` + настроенный SMTP) — тогда
+        чужой e-mail не даёт ключ, и `FACTORY_REQUIRE_API_KEY` не обнуляется.
+        Нет почты -> аккаунты выключены, как и было.
+        """
+        if "accounts_enabled" in self.model_fields_set:
+            return self
+        from factory.services.mail import MailConfig
+
+        smtp_ready = MailConfig.from_settings(self).configured
+        self.accounts_enabled = bool(self.auth_email_link and smtp_ready)
         return self
 
     @model_validator(mode="after")

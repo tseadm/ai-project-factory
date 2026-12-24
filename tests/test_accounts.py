@@ -550,8 +550,10 @@ def test_login_request_returns_the_link(client, auth):
     body = resp.json()
     assert body["requested"] is True
     assert body["path"].startswith("/auth/")
-    assert body["url"] == body["path"]
+    # L67: адрес абсолютный и без FACTORY_PUBLIC_URL — берётся из самого запроса.
+    assert body["url"] == f"http://testserver{body['path']}"
     assert body["expires_at"]
+    assert body["emailed"] is False
     assert "не отправляет" in body["detail"]
 
 

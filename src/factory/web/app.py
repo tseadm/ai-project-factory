@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -1528,6 +1529,20 @@ async def lead_demo_page(project_id: str, lead_id: str, request: Request) -> HTM
     )
 
 
+# ------------------------------------------------- тарифы и кредиты (L67)
+
+
+@app.get("/pricing", response_class=HTMLResponse)
+async def pricing_page(request: Request) -> HTMLResponse:
+    """Публичная страница тарифов и кредитов (L67): без ключа и без чекаута."""
+    from factory.services import pricing as pricing_service
+
+    settings = get_settings()
+    return HTMLResponse(
+        pricing_service.render_pricing(settings, base_url=_public_base(request)),
+    )
+
+
 # ------------------------------------------------------- аккаунты и вход (L63)
 
 
@@ -1547,13 +1562,16 @@ def _auth_page(title: str, body: str, *, status_code: int = 200) -> HTMLResponse
     return HTMLResponse(content=page, status_code=status_code)
 
 
-# Письмо фабрика не отправляет (наружу ничего без гейта владельца), поэтому
-# страница входа показывает ссылку прямо в ответе — как и `POST /api/auth/login`.
-def _login_form(ref: str = "") -> str:
+# Ссылка входа уходит письмом (`FACTORY_AUTH_EMAIL_LINK=true` + SMTP), а без
+# почты печатается прямо на странице — как и в ответе `POST /api/auth/login`.
+def _login_form(ref: str = "", *, email_link: bool = False) -> str:
     """Форма входа; `ref` — реферальный код приглашения (L65).
 
     Код едет вместе с формой: иначе приглашение терялось бы на первом же шаге
     (человек пришёл по ссылке, а фабрика не помнит, кто его позвал).
+
+    `email_link=True` — ссылка входа уходит письмом (L67), на странице её нет:
+    иначе ключ получил бы любой, кто назовёт чужой адрес.
     """
     from factory.services.referrals import valid_code
 
@@ -1565,9 +1583,14 @@ def _login_form(ref: str = "") -> str:
         if code
         else ""
     )
+    how = (
+        "Ссылка придёт письмом на этот адрес и живёт 15 минут."
+        if email_link
+        else "Письмо не отправляется: ссылка появится здесь же и живёт 15 минут."
+    )
     return (
         "<p>Введите e-mail: фабрика выдаст одноразовую ссылку входа и собственный "
-        "ключ доступа к API. Письмо никуда не уходит — ссылка появится здесь же.</p>"
+        f"ключ доступа к API. {how}</p>"
         f"{note}"
         "<form id=\"f\"><input id=\"e\" type=\"email\" name=\"email\" "
         "placeholder=\"you@example.com\" autocomplete=\"email\" required>"
@@ -1584,19 +1607,39 @@ def _login_form(ref: str = "") -> str:
         "var data=await res.json().catch(function(){return {};});"
         "out.hidden=false;"
         "if(!res.ok){out.textContent=data.detail||'Не получилось';return;}"
-        "out.textContent='Ссылка входа (действует 15 минут): '+data.url;"
+        "out.textContent = data.url"
+        " ? ('Ссылка входа (действует 15 минут): ' + data.url)"
+        " : (data.detail || 'Ссылка отправлена письмом');"
         "});"
         "</script>"
+        "<p><a href=\"/pricing\">Сколько стоят забеги и как получить кредиты</a></p>"
     )
 
 
 def _auth_ok_page(account: Any, ref_code: str = "") -> HTMLResponse:
-    """Страница после перехода по ссылке: тенант, кредиты, ключ и приглашение."""
+    """Страница после перехода по ссылке: тенант, кредиты, ключ и приглашение.
+
+    Мостик в кабинет (L67): тенант и ключ едут во фрагменте адреса
+    (`/#acct=<тенант>&key=<ключ>`). Всё после `#` остаётся в браузере — на
+    сервер и в Referer не уходит, — а SPA сам кладёт их в localStorage и
+    открывает раздел «Аккаунт». Страница остаётся и без JS: ключ и curl видны.
+    """
     from factory.services.referrals import invite_path
 
-    key = html.escape(str(account.api_key))
-    slug = html.escape(str(account.slug))
+    key_raw = str(account.api_key)
+    slug_html = html.escape(str(account.slug))
     mail = html.escape(str(account.email))
+    frag = f"#acct={quote(str(account.slug), safe='')}&key={quote(key_raw, safe='')}"
+    cabinet = (
+        f"<p><a id=\"cabinet\" href=\"/{html.escape(frag)}\">Открыть кабинет</a> — "
+        "тенант и ключ подставятся в браузере сами (в адрес запроса они не "
+        "попадают: всё после <code>#</code> остаётся в браузере).</p>"
+        "<script>(function(){var a=document.getElementById('cabinet');"
+        "if(a){setTimeout(function(){location.replace('/'+a.hash);},1500);}})();"
+        "</script>"
+    )
+    key = html.escape(key_raw)
+    slug = slug_html
     curl = (
         f"curl -H 'X-Tenant-Id: {slug}' -H 'Authorization: Bearer {key}' "
         "-H 'Content-Type: application/json' "
@@ -1613,15 +1656,58 @@ def _auth_ok_page(account: Any, ref_code: str = "") -> HTMLResponse:
     body = (
         f"<p>Вы вошли как <b>{mail}</b>. Тенант: <code>{slug}</code>, "
         f"кредитов забегов: {int(account.credits)}.</p>"
+        f"{cabinet}"
         "<p>Ключ доступа к API (сохраните — второй раз он не показывается):</p>"
         f"<pre>{key}</pre>"
         "<p>Проверить ключ и остаток кредитов: <code>GET /api/account</code>.</p>"
         f"<pre>{html.escape(curl)}</pre>"
         f"{invite}"
         f"<p>Кредиты пополняет владелец: "
-        f"<code>factory account grant {mail} 5</code></p>"
+        f"<code>factory account grant {mail} 5</code> · "
+        "<a href=\"/pricing\">тарифы и кредиты</a></p>"
     )
     return _auth_page("Вход выполнен", body)
+
+
+def _send_login_link(settings: Any, to: str, url: str, expires_at: str) -> bool:
+    """Отправить ссылку входа письмом (L67). Никогда не бросает.
+
+    Письмо уходит тем же SMTP, что и письма проспектинга (`publish_email_*`).
+    Адрес в письме не логируем и ссылку в лог не пишем: по ней входят.
+    Не настроен ящик или почта лежит -> `False`, и тогда ссылка остаётся на
+    странице входа — вход не должен ломаться из-за почты.
+    """
+    from factory.services import mail as mail_service
+
+    cfg = mail_service.MailConfig.from_settings(settings)
+    if not cfg.configured:
+        return False
+    body = (
+        "Здравствуйте!\n\n"
+        "Ваша ссылка для входа в AI Project Factory:\n"
+        f"{url}\n\n"
+        f"Ссылка одноразовая и действует до {expires_at}.\n"
+        "Если вы не запрашивали вход — просто удалите это письмо.\n"
+    )
+    try:
+        res = mail_service.send_message(
+            cfg,
+            to=to,
+            subject="Вход в AI Project Factory",
+            body=body,
+            headers={
+                "Auto-Submitted": "auto-generated",
+                "X-Auto-Response-Suppress": "All",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 — почта не должна ломать вход
+        logger.warning("Ссылка входа не отправлена письмом: %s", exc)
+        return False
+    if res.get("ok"):
+        logger.info("Ссылка входа отправлена письмом")
+        return True
+    logger.warning("Ссылка входа не отправлена письмом: %s", res.get("error"))
+    return False
 
 
 class LoginRequest(BaseModel):
@@ -1633,23 +1719,41 @@ class LoginRequest(BaseModel):
 
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(ref: str = Query(default="", max_length=64)) -> HTMLResponse:
-    """Страница входа по e-mail (L63) и по приглашению `?ref=<код>` (L65)."""
-    if not get_settings().accounts_enabled:
+    """Страница входа по e-mail (L63) и по приглашению `?ref=<код>` (L65).
+
+    Выключенные аккаунты объясняются по шагам (L67): раньше страница просто
+    говорила «не включено», и было непонятно, что включить, чтобы вход при этом
+    не отдавал ключ любому, кто назовёт чужой e-mail.
+    """
+    settings = get_settings()
+    if not settings.accounts_enabled:
         return _auth_page(
             "Вход выключен",
             "<p>Аккаунты не включены. Задайте <code>FACTORY_ACCOUNTS_ENABLED=true</code> "
-            "и перезапустите <code>factory web</code>.</p>",
+            "и перезапустите <code>factory web</code>.</p>"
+            "<p>Чтобы ссылку входа нельзя было получить по чужому адресу, включите "
+            "доставку письмом: <code>FACTORY_AUTH_EMAIL_LINK=true</code> и SMTP "
+            "(<code>FACTORY_PUBLISH_EMAIL_SMTP_HOST</code>, "
+            "<code>FACTORY_PUBLISH_EMAIL_FROM</code>) — тогда аккаунты включаются "
+            "сами, без <code>FACTORY_ACCOUNTS_ENABLED</code>.</p>"
+            "<p><a href=\"/pricing\">Тарифы и кредиты</a></p>",
             status_code=403,
         )
-    return _auth_page("Вход в AI Factory", _login_form(ref))
+    return _auth_page(
+        "Вход в AI Factory",
+        _login_form(ref, email_link=bool(settings.auth_email_link)),
+    )
 
 
 @app.post("/api/auth/login", status_code=202)
-async def auth_login(body: LoginRequest) -> dict:
-    """Выдать одноразовую ссылку входа (L63). Письмо фабрика не отправляет.
+async def auth_login(body: LoginRequest, request: Request) -> dict:
+    """Выдать одноразовую ссылку входа (L63) и отправить её письмом (L67).
 
-    Ссылку возвращаем в ответе: отправка писем — отдельное действие под гейтом
-    владельца, а вход из интерфейса должен работать без почтового канала.
+    Ссылка уходит письмом, когда включены `FACTORY_AUTH_EMAIL_LINK` и SMTP; если
+    почты нет, она печатается на `/login` — локально это удобно, но в проде
+    отдавала бы ключ любому, кто назовёт чужой адрес. `FACTORY_AUTH_SHOW_LINK=false`
+    убирает ссылку из ответа совсем. Адрес фабрики берётся из `FACTORY_PUBLIC_URL`,
+    а если он не задан — из самого запроса: относительная ссылка в письме бесполезна.
     """
     from factory.services.accounts import valid_email
 
@@ -1659,20 +1763,29 @@ async def auth_login(body: LoginRequest) -> dict:
         raise HTTPException(
             status_code=403, detail="Аккаунты выключены (FACTORY_ACCOUNTS_ENABLED)",
         )
-    mail = valid_email(body.email)
-    if not mail:
+    mail_to = valid_email(body.email)
+    if not mail_to:
         raise HTTPException(status_code=400, detail="Нужен корректный e-mail")
-    link = store.request_login(mail, ref=body.ref)
+    link = store.request_login(mail_to, ref=body.ref)
     if link is None:
         raise HTTPException(status_code=400, detail="Нужен корректный e-mail")
-    base = str(getattr(settings, "public_url", "") or "").rstrip("/")
+    url = f"{_public_base(request)}{link.path}"
+    emailed = False
+    if bool(getattr(settings, "auth_email_link", False)):
+        emailed = _send_login_link(settings, mail_to, url, link.expires_at)
+    visible = bool(getattr(settings, "auth_show_link", True)) and not emailed
     return {
         "requested": True,
         "path": link.path,
-        "url": f"{base}{link.path}" if base else link.path,
+        "url": url if visible else "",
         "expires_at": link.expires_at,
         "ref": _referral_store(settings).owner_of_code(body.ref),
-        "detail": "Письмо фабрика не отправляет: откройте ссылку сами",
+        "emailed": emailed,
+        "detail": (
+            "Письмо со ссылкой входа отправлено — проверьте ящик"
+            if emailed
+            else "Письмо фабрика не отправляет: откройте ссылку сами"
+        ),
     }
 
 
@@ -1728,8 +1841,11 @@ async def account_view(request: Request) -> dict:
             status_code=401, detail="Нужен ключ аккаунта в заголовке Authorization: Bearer",
         )
     payload = account.as_public_dict()
-    base = str(getattr(settings, "public_url", "") or "").rstrip("/")
-    payload["referral"] = _referral_store(settings).stats(account.slug).as_dict(base)
+    # Ссылка приглашения абсолютная и без FACTORY_PUBLIC_URL (L67): берём адрес
+    # из запроса — относительную ссылку человеку не отправить.
+    payload["referral"] = _referral_store(settings).stats(account.slug).as_dict(
+        _public_base(request)
+    )
     return payload
 
 
@@ -1749,8 +1865,7 @@ async def referral_view(request: Request) -> dict:
         )
     referrals = _referral_store(settings)
     referrals.code_for(account.slug)
-    base = str(getattr(settings, "public_url", "") or "").rstrip("/")
-    return referrals.stats(account.slug).as_dict(base)
+    return referrals.stats(account.slug).as_dict(_public_base(request))
 
 
 @app.get("/api/unsubscribe", response_class=HTMLResponse)
