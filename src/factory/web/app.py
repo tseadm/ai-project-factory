@@ -1223,6 +1223,29 @@ def _unsub_html(
     return HTMLResponse(content=page, status_code=status_code)
 
 
+# --------------------------------------------------------------------- витрина
+
+
+@app.get("/p/{project_id}", response_class=HTMLResponse)
+async def showcase_page(project_id: str) -> HTMLResponse:
+    """Публичная витрина релиза (L59): read-only, без API-ключа и без секретов.
+
+    Наружу попадает только то, что уже в свете: карточка берётся из
+    `showcase.json` (для старых потоков — из `release.json`), а если продукт не
+    вышел, отдаётся 404 без данных чужого проекта. Идентификатор проверяется,
+    поэтому выйти путём за пределы рабочего каталога нельзя.
+    """
+    from factory.services import showcase as showcase_service
+
+    if not showcase_service.valid_project_id(project_id):
+        return HTMLResponse(showcase_service.render_missing(), status_code=404)
+    settings = get_settings()
+    card = showcase_service.read_card(Path(settings.workdir_root) / project_id[:32])
+    if card is None or not showcase_service.is_public(card):
+        return HTMLResponse(showcase_service.render_missing(), status_code=404)
+    return HTMLResponse(showcase_service.render(card))
+
+
 @app.get("/api/unsubscribe", response_class=HTMLResponse)
 async def unsubscribe_link(
     request: Request,

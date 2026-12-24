@@ -667,6 +667,58 @@ def deploy(project_id: str = typer.Argument(..., help="ID проекта (пап
 
 
 @app.command()
+def showcase(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    out: str = typer.Option(
+        "", "--out", "-o", help="Куда положить HTML (по умолчанию showcase.html проекта)",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Печатать карточку релиза как JSON"),
+) -> None:
+    """Витрина релиза: HTML-страница продукта для людей (L59)."""
+    _log()
+    from factory.services import showcase as showcase_service
+
+    if not showcase_service.valid_project_id(project_id):
+        console.print("[red]Недопустимый ID проекта.[/red]")
+        raise typer.Exit(code=2)
+    s = get_settings()
+    pdir = Path(s.workdir_root) / project_id[:32]
+    card = showcase_service.read_card(pdir)
+    if card is None:
+        console.print(
+            f"[yellow]Витрины нет: в {pdir} нет ни showcase.json, ни release.json.[/yellow]\n"
+            "Сначала доведите поток до шага release (`factory run` / `factory resume`)."
+        )
+        raise typer.Exit(code=1)
+    if json_out:
+        console.print_json(json.dumps(card.as_dict(), ensure_ascii=False))
+        return
+    if out:
+        target = Path(out).expanduser()
+    else:
+        target = pdir / "showcase.html"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(showcase_service.render(card), encoding="utf-8")
+    except OSError as exc:
+        console.print(f"[red]Не записалось: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    public = showcase_service.is_public(card)
+    console.print(
+        f"[bold]Витрина:[/bold] {target}\n"
+        f"  продукт: {'в свете ✅' if public else 'НЕ в свете ⏳'}"
+    )
+    if card.live_url:
+        console.print(f"  живой адрес: [cyan]{card.live_url}[/cyan]")
+    console.print(
+        f"  веб-страница: [cyan]/p/{card.project_id}[/cyan] (когда `factory web` запущен)"
+    )
+    console.print(
+        "[dim]  read-only: без скриптов, без ключей, наружу — только то, что в свете[/dim]"
+    )
+
+
+@app.command()
 def report(
     thread_id: str = typer.Option("default", "--thread", "-t", help="ID потока"),
     notify: bool = typer.Option(False, "--notify", help="Отправить отчёт в Telegram владельцу"),

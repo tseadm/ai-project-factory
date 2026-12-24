@@ -37,7 +37,7 @@ from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.strategy import StrategyReport
 from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
-from factory.services import release, video_promo
+from factory.services import release, showcase, video_promo
 from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
 from factory.services.complexity import measure_complexity
@@ -1898,6 +1898,21 @@ def release_node(state: FactoryState, deps: GraphDeps) -> dict:
         release.write_release(release.project_dir(deps.workdir_root, pid), data)
     except Exception as exc:  # noqa: BLE001 — файл не должен ронять граф
         logger.warning("release.json не записан: %s", exc)
+    # Витрина релиза (L59): карточка для публичной страницы `/p/<project_id>`.
+    # Пишется рядом с вердиктом, чтобы веб и CLI показывали одно и то же без графа.
+    try:
+        idea_data = (state.get("ideas") or [{}])[0] or {}
+        showcase.write_card(
+            release.project_dir(deps.workdir_root, pid),
+            showcase.build(
+                pid,
+                release=data,
+                idea=idea_data,
+                idea_source=str(state.get("idea_source") or ""),
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 — витрина не должна ронять граф
+        logger.warning("showcase.json не записан: %s", exc)
     if report.released:
         logger.info("Продукт в свете: %s", report.as_line())
         return {
