@@ -968,7 +968,7 @@ def promo(
     from factory.services import video_promo as vp
 
     s = get_settings()
-    workdir = Path(s.workdir_root) / project_id
+    workdir = vp.project_dir(s.workdir_root, project_id)
     if not workdir.is_dir():
         console.print(f"[red]Нет каталога проекта: {workdir}[/red]")
         raise typer.Exit(code=2)

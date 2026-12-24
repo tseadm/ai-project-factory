@@ -9,6 +9,7 @@
 Здесь — тонкий мост, а не второй конвейер:
 
   * спецификация канала из идеи и маркет-кита (`PromoProfile`);
+  * `plan_promo` (L56) — заказ ролика из потока: только спецификация на диске;
   * `ops.new_profile` — заводит/правит канал в `config.json` aicon;
   * `ops.run_slot --stage build --profile <id>` — рендер ролика;
   * `publish.queue --enqueue --manifest <compose.json>` — очередь публикаций.
@@ -39,6 +40,11 @@ logger = logging.getLogger("factory.services.video_promo")
 
 #: Платформы, которые умеет aicon (YouTube там нет — не обещаем).
 PLATFORMS: tuple[str, ...] = ("tiktok", "instagram", "linkedin")
+#: Один unlock на ролик, а не по платформе: `publish.queue --enqueue` в aicon
+#: зачисляет ролик сразу на все платформы профиля (флага платформы у команды
+#: нет), а поштучное «да» живёт в очереди aicon, где «Опубликовать» жмёт
+#: человек. Unlock с платформой обещал бы то, чего мост не умеет исполнить.
+UNLOCK = "publish:video"
 PROFILE_PREFIX = "factory-"
 PROMO_DIR = "promo"
 PROMO_FILE = "video_promo.json"
@@ -558,3 +564,69 @@ def promo_line(data: dict[str, Any]) -> str:
     if data.get("enqueued"):
         parts.append(f"в очереди: {data['enqueued']}")
     return ", ".join(parts)
+
+
+# --------------------------------------------------------------------------- #
+# заказ ролика из потока (L56)
+# --------------------------------------------------------------------------- #
+def project_dir(workdir_root: Path | str, project_id: str) -> Path:
+    """Каталог проекта: как в остальных узлах — id обрезается до 32 знаков."""
+    return Path(workdir_root) / (str(project_id)[:32] or "pipeline")
+
+
+def plan_promo(
+    workdir_root: Path | str,
+    project_id: str,
+    *,
+    idea: dict[str, Any] | None = None,
+    kit: dict[str, Any] | None = None,
+    pitch: dict[str, Any] | None = None,
+    handles: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Заказать промо-ролик по артефактам потока (L56).
+
+    Спецификация канала собирается из маркет-кита, идеи и pitch — и только
+    пишется в `promo/video_promo.json`: ни один подпроцесс aicon отсюда не
+    запускается (рендер — это минуты TTS и FFmpeg, ему не место в узле графа).
+    Возвращает сводку для state и контекста гейта: канал, платформы, дыры,
+    статус заказа и готовность.
+    """
+    spec = build_profile(project_id, idea=idea, kit=kit, pitch=pitch, handles=handles)
+    directory = project_dir(workdir_root, project_id)
+    if not read_promo(directory).get("spec"):
+        request_promo(directory, spec)
+    saved = read_promo(directory)
+    return {
+        "profile": spec.profile_id,
+        "title": spec.title,
+        "platforms": list(PLATFORMS),
+        "language": spec.language,
+        "gaps": spec.missing(),
+        "status": str(saved.get("status") or "requested"),
+        "ready": spec.ready,
+        "path": str(promo_path(directory)),
+    }
+
+
+def attach_gate(workdir_root: Path | str, project_id: str, gate_id: str) -> bool:
+    """Привязать заказ ролика к гейту PUBLIC_COMMUNICATION (если заказ уже есть)."""
+    if not gate_id:
+        return False
+    directory = project_dir(workdir_root, project_id)
+    data = read_promo(directory)
+    if not data.get("spec") or data.get("gate_id"):
+        return False
+    data["gate_id"] = gate_id
+    write_promo(directory, data)
+    return True
+
+
+def record_enqueue(
+    directory: Path | str, *, status: str, run: PromoRun, gate_id: str = "",
+) -> Path:
+    """Записать итог зачисления в очередь в `promo/video_promo.json`."""
+    data = read_promo(directory)
+    data.update({"status": status, "enqueue": run.as_dict()})
+    if gate_id:
+        data["gate_id"] = gate_id
+    return write_promo(directory, data)

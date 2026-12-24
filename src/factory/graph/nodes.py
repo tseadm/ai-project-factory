@@ -37,6 +37,7 @@ from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.strategy import StrategyReport
 from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
+from factory.services import video_promo
 from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
 from factory.services.complexity import measure_complexity
@@ -1313,6 +1314,32 @@ def _plan_outreach(
     return {"leads": [lead.model_dump() for lead in leads], "outreach_draft": drafts}
 
 
+def _plan_video_promo(
+    state: FactoryState, deps: GraphDeps, idea: dict, kit: dict,
+) -> dict:
+    """Заказ промо-ролика в aicon (L56): только спецификация на диске.
+
+    Без `aicon_dir` в настройках мост молчит — как внешние проверки (L53):
+    ни файла заказа, ни unlock в гейте. Ничего не рендерится и не публикуется.
+    """
+    settings = deps.llm.settings
+    if not str(getattr(settings, "aicon_dir", "") or "").strip():
+        return {}
+    pid = state.get("project_id") or "pipeline"
+    try:
+        return video_promo.plan_promo(
+            deps.workdir_root,
+            pid,
+            idea=idea,
+            kit=kit,
+            pitch=state.get("pitch") or {},
+            handles=video_promo.parse_handles(getattr(settings, "aicon_handles", "")),
+        )
+    except Exception as exc:  # noqa: BLE001 — ролик не критичен для пайплайна
+        logger.warning("Промо-ролик не заказан: %s", exc)
+        return {}
+
+
 def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Черновик контента + маркетинговый комплект + гейт на публикацию.
 
@@ -1360,6 +1387,12 @@ def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
     # Адресаты = те, кому действительно готово письмо (есть e-mail и нет отказа).
     recipients = [lead for lead in leads if lead.get("lead_id") in drafts]
 
+    # Промо-ролик (L56): заказ канала в aicon — только спецификация на диске,
+    # ни одного подпроцесса (рендер — минуты TTS и FFmpeg, он вне графа).
+    promo = _plan_video_promo(state, deps, idea_data, ret.get("marketing_kit") or {})
+    if promo:
+        ret["video_promo"] = promo
+
     # Гейт публикации: создаётся всегда, но публикация без APPROVED невозможна.
     pid = state.get("project_id") or "pipeline"
     unlocks = [f"publish:{draft.platform}"]
@@ -1367,6 +1400,10 @@ def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
     # telegram-черновик, поэтому unlock добавляется только при явном включении.
     if getattr(deps.llm.settings, "producthunt_publish_enabled", False):
         unlocks.append("publish:producthunt")
+    # Ролик — отдельное действие того же гейта: unlock только когда канал
+    # заполнен, иначе «да» владельца разблокировало бы то, что aicon не соберёт.
+    if promo.get("ready"):
+        unlocks.append(video_promo.UNLOCK)
     # Каждому адресату — свой unlock: одно решение владельца разрешает ровно тот
     # список получателей, который он видит в контексте гейта.
     unlocks.extend(f"send_to_customer:{lead['lead_id']}" for lead in recipients)
@@ -1376,6 +1413,16 @@ def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
         "title": draft.title,
         "body": draft.body[:500],
     }
+    if promo:
+        # Владелец видит, что именно разблокирует: канал, платформы и дыры.
+        gate_context["promo"] = {
+            "profile": promo["profile"],
+            "title": promo["title"],
+            "platforms": promo["platforms"],
+            "language": promo["language"],
+            "gaps": promo["gaps"],
+            "ready": promo["ready"],
+        }
     if recipients:
         gate_description = (
             f"Публикация черновика «{draft.title}» на {draft.platform} "
@@ -1394,6 +1441,10 @@ def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
         others = len(leads) - len(recipients)
         if others > 0:
             gate_context["leads_without_email"] = others
+    if promo.get("ready"):
+        gate_description = gate_description.rstrip("?") + (
+            f" и промо-ролик на {'/'.join(promo['platforms'])}?"
+        )
     # Тот же дедуп (L20): один гейт публикации на проект. Новый черновик
     # обновляет причину pending-гейта, а решённый — переоткрывается, чтобы
     # старое «да» не публиковало новый контент без решения владельца.
@@ -1404,6 +1455,8 @@ def growth_node(state: FactoryState, deps: GraphDeps) -> dict:
         context=gate_context,
         unlocks=unlocks,
     )
+    if promo:
+        video_promo.attach_gate(deps.workdir_root, pid, gate.gate_id)
     deps.notify.notify_gate(gate.gate_id, pid, gate.description)
     ret["publish_gate_id"] = gate.gate_id
     return ret
@@ -1596,6 +1649,71 @@ def _publish_outreach(state: FactoryState, deps: GraphDeps, gate: Gate) -> list[
     return log
 
 
+def _publish_video(state: FactoryState, deps: GraphDeps, gate: Gate) -> list[dict]:
+    """Промо-ролик в очередь aicon — только при одобренном гейте с `publish:video`.
+
+    Зачисление в очередь — НЕ публикация: в aicon `publish.auto_publish=false`,
+    и кнопку «Опубликовать» жмёт человек. Готового рендера нет — честно пишем
+    `pending_render`: ролик собирается вручную (`factory promo <id> --render`).
+    """
+    settings = deps.llm.settings
+    aicon_dir = str(getattr(settings, "aicon_dir", "") or "").strip()
+    if not aicon_dir:
+        return []
+    try:
+        gate.ensure_approved(video_promo.UNLOCK)
+    except PermissionDenied as exc:
+        logger.info("Промо-ролик заблокирован гейтом: %s", exc)
+        return []
+    pid = state.get("project_id") or "pipeline"
+    directory = video_promo.project_dir(deps.workdir_root, pid)
+    saved = video_promo.read_promo(directory)
+    spec_data = saved.get("spec")
+    if not isinstance(spec_data, dict) or not spec_data:
+        logger.info("Промо-ролик не заказан (нет promo/video_promo.json) — пропускаем")
+        return []
+    spec = video_promo.profile_from_dict(spec_data)
+    base: dict = {
+        "platform": "video",
+        "kind": "video",
+        "profile_id": spec.profile_id,
+        "title": spec.title,
+        "platforms": list(video_promo.PLATFORMS),
+        "gate_id": gate.gate_id,
+        "dry_run": True,
+        "published_at": datetime.now(UTC).isoformat(),
+        "note": "auto_publish=false: кнопку «Опубликовать» жмёт человек",
+    }
+    manifest = video_promo.latest_manifest(Path(aicon_dir), spec.profile_id)
+    if manifest is None:
+        return [
+            {
+                **base,
+                "status": "pending_render",
+                "manifest": "",
+                "reason": f"ролик не собран: factory promo {pid} --render",
+            },
+        ]
+    run = video_promo.enqueue(
+        spec.profile_id,
+        manifest,
+        aicon_dir=aicon_dir,
+        python=str(getattr(settings, "aicon_python", "") or "").strip(),
+        timeout=float(getattr(settings, "aicon_enqueue_timeout_seconds", 300.0)),
+    )
+    status = "enqueued" if run.ok else "enqueue_failed"
+    video_promo.record_enqueue(directory, status=status, run=run, gate_id=gate.gate_id)
+    return [
+        {
+            **base,
+            "status": status,
+            "manifest": str(manifest),
+            "enqueued": manifest.parent.parent.name if run.ok else "",
+            "output": run.output[-400:],
+        },
+    ]
+
+
 def publish_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Публикация черновика — только при одобренном гейте PUBLIC_COMMUNICATION.
 
@@ -1635,6 +1753,7 @@ def publish_node(state: FactoryState, deps: GraphDeps) -> dict:
         return {"published": [], "outreach_log": []}
     published = [record]
     published.extend(_publish_producthunt(state, deps, gate))
+    published.extend(_publish_video(state, deps, gate))
     return {"published": published, "outreach_log": _publish_outreach(state, deps, gate)}
 
 
@@ -1740,6 +1859,10 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     report += f"\n\n**Сложность продукта:** {complexity.as_line()}"
     for note in complexity.notes:
         report += f"\n> {note}"
+    # Промо-ролик (L56): строка только когда ролик заказан — иначе отчёт молчит.
+    promo = state.get("video_promo") or {}
+    if promo:
+        report += f"\n\n**Промо-ролик:** {video_promo.promo_line(promo)}"
     # Экономика (L27): расход на LLM в деньгах и окупаемость против MRR.
     # Раньше денежной оценки не было вовсе (est_cost_usd: 0.0), и «сколько
     # стоил этот продукт» посчитать было нельзя.
@@ -1751,18 +1874,21 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     # Один гейт continue/kill на проект (L20): каждый цикл отчёта раньше создавал
     # новый файл — у real-10 их накопилось 7, и владелец не видел, какое решение
     # актуально. Теперь: pending -> обновляем причину, решённый -> переоткрываем.
+    review_context: dict = {
+        "recommendation": rec,
+        "metrics": snapshot.as_dict(),
+        "quality_score": score.as_dict(),
+        "complexity": complexity.as_dict(),
+        "observation": window.as_dict(),
+        "economics": spend_dict,
+    }
+    if promo:
+        review_context["promo"] = promo
     gate = deps.gates.create_or_reopen(
         gate_type=GateType.KILL_CONTINUE,
         project_id=pid,
         description="Рекомендация сформирована. Финальное решение continue/kill — за владельцем.",
-        context={
-            "recommendation": rec,
-            "metrics": snapshot.as_dict(),
-            "quality_score": score.as_dict(),
-            "complexity": complexity.as_dict(),
-            "observation": window.as_dict(),
-            "economics": spend_dict,
-        },
+        context=review_context,
         unlocks=["continue_project"],
     )
     # Сверка со стадиями развития: отчёт обязан сказать, на какой стадии проект.

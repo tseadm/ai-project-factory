@@ -95,6 +95,10 @@ class FactoryState(MessagesState):
     metrics: dict | None = None                               # снимок метрик проекта
     growth_draft: dict | None = None
     marketing_kit: dict | None = None
+    # Промо-ролик продукта через aicon (services.video_promo, L56): канал,
+    # платформы, дыры канала и статус заказа. Живёт по файлу
+    # promo/video_promo.json в каталоге проекта; здесь — сводка для отчёта.
+    video_promo: dict | None = None
     publish_gate_id: str = ""                                 # гейт PUBLIC_COMMUNICATION
     published: list[dict] = Field(default_factory=list)       # факты публикации (аудит)
     # ---- OUTREACH (раздел 7.4: лиды из карт и письма предприятиям) ----
