@@ -28,6 +28,7 @@ from factory.graph.nodes import (
     planning_node,
     publish_node,
     qa_node,
+    release_node,
     reporting_node,
     strategy_node,
     verification_node,
@@ -202,6 +203,8 @@ class FactoryGraph:
         g.add_node("ops", lambda s: ops_node(s, self.deps))
         g.add_node("growth", lambda s: growth_node(s, self.deps))
         g.add_node("publish", lambda s: publish_node(s, self.deps))
+        # Появление в свет (L58) — обязательный шаг, а не опция.
+        g.add_node("release", lambda s: release_node(s, self.deps))
         g.add_node("reporting", lambda s: reporting_node(s, self.deps))
         g.add_node("feedback", lambda s: feedback_node(s, self.deps))
         g.add_node("strategy", lambda s: strategy_node(s, self.deps))
@@ -247,12 +250,19 @@ class FactoryGraph:
         )
         g.add_edge("ops", "growth")
         # Публикация — только после одобрения гейта PUBLIC_COMMUNICATION.
+        # Дальше ОБА пути ведут в release (L58): отчёт о продукте, которого
+        # никто не видел, — самообман, поэтому без «в свете» конвейер стоит.
         g.add_conditional_edges(
             "growth",
             self._route_after_growth,
-            {"publish": "publish", "reporting": "reporting"},
+            {"publish": "publish", "release": "release"},
         )
-        g.add_edge("publish", "reporting")
+        g.add_edge("publish", "release")
+        g.add_conditional_edges(
+            "release",
+            self._route_after_release,
+            {"reporting": "reporting", "end": END},
+        )
         # Пост-запусковая петля: отзывы -> изменения продукта (при APPROVED)
         g.add_edge("reporting", "feedback")
         g.add_conditional_edges(
@@ -330,19 +340,38 @@ class FactoryGraph:
         """Публикация только при одобренном гейте PUBLIC_COMMUNICATION.
 
         Гейт создаётся в growth_node (pending). Если владелец одобрил —
-        идём в publish, иначе сразу в reporting (черновики остаются в state).
+        идём в publish, иначе мимо публикации, но всё равно в release (L58):
+        появление в свет обязательно, и без него поток останавливается.
         """
         gate_id = state.get("publish_gate_id", "")
         if not gate_id:
-            return "reporting"
+            return "release"
         gate = self.gates.load(gate_id)
         if gate and gate.is_approved():
             return "publish"
         logger.info(
-            "Гейт %s (public_comm) не одобрен — публикация пропущена, идём в reporting",
+            "Гейт %s (public_comm) не одобрен — публикация пропущена, идём в release",
             gate_id,
         )
-        return "reporting"
+        return "release"
+
+    # ------------------------------------------------------------------
+
+    def _route_after_release(self, state: FactoryState) -> str:
+        """Отчёт только после того, как продукт реально появился в свете (L58).
+
+        Released=True (есть живой URL деплоя или реальная публикация) —
+        идём в reporting. Иначе поток останавливается на фазе awaiting_release,
+        а продолжение выполняет `_resume_release` по решению владельца.
+        """
+        rel = state.get("release") or {}
+        if rel.get("released"):
+            return "reporting"
+        logger.info(
+            "Продукт НЕ в свете (%s) — поток остановлен до решения владельца",
+            rel.get("reason") or "нет публичной точки входа",
+        )
+        return "end"
 
     # ------------------------------------------------------------------
 
@@ -560,6 +589,89 @@ class FactoryGraph:
             **merged,
         }
 
+    def _resume_release(self, config: dict, st: dict) -> dict:
+        """Продолжение остановленного релиза (L58): в свет -> отчёт -> фидбек.
+
+        Поток на фазе `awaiting_release` уже прошёл growth (и, возможно, publish),
+        но продукт никто не увидел: гейт публикации ждал решения или у хостинга
+        не было токена. Повторный `invoke` перезапустил бы граф с идеации, поэтому
+        шаги доделываются здесь — тем же порядком, что и в графе.
+
+        Идемпотентно: публикация по гейту не дублируется, отчёт и фидбек
+        выполняются только когда релиз состоялся.
+        """
+        thread_id = str((config.get("configurable") or {}).get("thread_id") or "")
+        gate_id = st.get("publish_gate_id") or ""
+        gate = self.gates.load(gate_id) if gate_id else None
+        if gate is not None and gate.is_approved() and st.get("growth_draft"):
+            already = [
+                r
+                for r in (st.get("published") or [])
+                if isinstance(r, dict) and r.get("gate_id") == gate_id
+            ]
+            if not already:
+                result = self.publish_from_gate(gate_id, thread_id)
+                if not result.get("ok") and not result.get("already"):
+                    logger.info(
+                        "Продолжение релиза: публикация не выполнена — %s",
+                        result.get("error") or "",
+                    )
+                st = self.get_state(thread_id)
+        st = self._retry_deploy(config, st)
+        update = release_node(st, self.deps)
+        self.graph.update_state(config, self._apply_update(st, update))
+        st = self.get_state(thread_id)
+        rel = st.get("release") or {}
+        if not rel.get("released"):
+            logger.info("Релиз не состоялся: %s", rel.get("reason") or "причина неясна")
+            return st
+        for step in (reporting_node, feedback_node):
+            update = step(st, self.deps)
+            self.graph.update_state(config, self._apply_update(st, update))
+            st = self.get_state(thread_id)
+        if self._route_after_feedback(st) == "strategy":
+            update = strategy_node(st, self.deps)
+            self.graph.update_state(config, self._apply_update(st, update))
+            st = self.get_state(thread_id)
+        return st
+
+    def _retry_deploy(self, config: dict, st: dict) -> dict:
+        """Повторная попытка деплоя перед вердиктом о релизе (L58).
+
+        Живой URL — самый честный признак «в свете». Если продукт прошёл
+        верификацию, а деплой в прошлый раз не состоялся (не было токена),
+        пробуем ещё раз: токен владелец мог добавить ровно перед resume.
+        """
+        current = st.get("deploy_result") or {}
+        if current.get("ok") and not current.get("dry_run") and current.get("url"):
+            return st
+        project_id = st.get("project_id") or ""
+        if not project_id or not st.get("verification_passed"):
+            return st
+        try:
+            result = self.deployer.deploy(project_id)
+        except Exception as exc:  # noqa: BLE001 — сбой деплоя не роняет resume
+            logger.warning("Повторный деплой %s не выполнен: %s", project_id, exc)
+            return st
+        data = result.as_dict() if hasattr(result, "as_dict") else dict(result)
+        self.graph.update_state(config, {"deploy_result": data})
+        logger.info(
+            "Повторный деплой %s: ok=%s url=%s",
+            project_id,
+            data.get("ok"),
+            data.get("url") or "-",
+        )
+        return {**st, "deploy_result": data}
+
+    @staticmethod
+    def _apply_update(st: dict, update: dict) -> dict:
+        """Склеить списки-истории перед `update_state` (он заменяет их целиком)."""
+        merged = dict(update)
+        for field in ("published", "outreach_log", "errors", "qa_outcomes"):
+            if field in merged and isinstance(merged[field], list):
+                merged[field] = list(st.get(field) or []) + list(merged[field] or [])
+        return merged
+
     def _run(self, thread_id: str, initial: dict | None = None) -> dict:
         """Тело прогона (без привязки расхода к потоку)."""
         config = {"configurable": {"thread_id": thread_id}}
@@ -567,6 +679,9 @@ class FactoryGraph:
             st = self.get_state(thread_id)
             if st.get("phase") == "killed":
                 return st
+            # L58: продукт не в свете — продолжаем релиз, а не перезапускаем граф.
+            if st.get("phase") == "awaiting_release":
+                return self._resume_release(config, st)
             publish_gate_id = st.get("publish_gate_id") or ""
             if (
                 publish_gate_id

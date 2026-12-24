@@ -34,6 +34,11 @@ class FactoryState(MessagesState):
     project_id: str = ""
     thread_id: str = ""
     brief: str = ""                                          # пожелание владельца для скаутов
+    # Два режима идеации (L58): ИИ ищет идею сам (brief + скауты) или владелец
+    # приносит свою идею текстом — тогда скауты не вызываются, а фабрика
+    # строит продукт ровно по ней (идея всё равно проходит анализ рынка).
+    user_idea: str = ""
+    idea_source: str = "ai"                                  # ai | owner
     # Владелец потока (L29). Пусто — single-tenant. Записывается в чекпоинт:
     # без него изоляция арендаторов держалась только на разных путях к БД, и
     # при общем хранилище поток одного тенанта читался как поток другого.
@@ -105,6 +110,11 @@ class FactoryState(MessagesState):
     video_metrics: dict | None = None
     publish_gate_id: str = ""                                 # гейт PUBLIC_COMMUNICATION
     published: list[dict] = Field(default_factory=list)       # факты публикации (аудит)
+    # Появление в свет (L58): обязательный шаг между growth/publish и отчётом.
+    # services.release.ReleaseReport.as_dict(): released, live_url, channels,
+    # reason. Пока released=False, конвейер НЕ идёт в reporting: отчёт о
+    # продукте, которого никто не видел, — самообман.
+    release: dict | None = None
     # ---- OUTREACH (раздел 7.4: лиды из карт и письма предприятиям) ----
     leads: list[dict] = Field(default_factory=list)            # Lead (dict) из карт
     outreach_draft: dict | None = None                         # lead_id -> OutreachMessage

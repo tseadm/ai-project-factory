@@ -27,7 +27,8 @@ def mock_env(tmp_path):
         os.environ.pop(k, None)
 
 
-def test_full_pipeline(mock_env):
+def test_full_pipeline(mock_env, live_deploy):
+    """Полный прогон: релиз состоялся (живой деплой) -> отчёт -> стратегия (L58)."""
     from factory.graph.builder import create_factory_graph
 
     g = create_factory_graph()
@@ -98,10 +99,12 @@ def test_growth_creates_publish_gate(mock_env):
 
 
 def test_resume_applies_late_publish_approval(mock_env):
-    """Одобрение публикации после завершения цикла применяется при resume.
+    """Одобрение публикации после остановки релиза применяется при resume.
 
-    Регрессия UX: гейт создаётся в growth, но одобрить его владелец может уже
-    после END. Без «догоняющей» публикации одобрение не давало эффекта.
+    Регрессия UX: гейт создаётся в growth, а решение владелец принимает уже
+    после остановки потока. В L58 остановка стала явной — `awaiting_release`:
+    пока продукт не в свете, отчёта нет. В mock-среде публикация dry-run,
+    поэтому даже после одобрения релиз НЕ состоялся — и это видно в состоянии.
     """
     from factory.graph.builder import create_factory_graph
 
@@ -110,7 +113,8 @@ def test_resume_applies_late_publish_approval(mock_env):
         out = g.run("pub-late", initial={"project_id": "pub-late", "thread_id": "pub-late"})
         gate_id = out["publish_gate_id"]
         assert not out.get("published"), "Публикация без решения владельца недопустима"
-        assert g.get_state("pub-late").get("phase") in ("done", "monitoring")
+        assert out.get("phase") == "awaiting_release"
+        assert (out.get("release") or {}).get("released") is False
 
         g.gates.decide(gate_id, approved=True, comment="публикуем позже")
         resumed = g.run("pub-late")
@@ -118,6 +122,9 @@ def test_resume_applies_late_publish_approval(mock_env):
         assert len(published) == 1, f"Ожидалась отложенная публикация, получено {published}"
         assert published[0]["gate_id"] == gate_id
         assert published[0]["dry_run"] is True
+        # dry-run — не выход в свет: конвейер по-прежнему стоит на релизе.
+        assert resumed.get("phase") == "awaiting_release"
+        assert "dry-run" in (resumed.get("release") or {}).get("reason", "")
 
         # Повторный resume не публикует второй раз.
         again = g.run("pub-late")

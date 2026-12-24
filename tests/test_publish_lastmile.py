@@ -387,8 +387,12 @@ def test_web_decide_publish_false_skips_publication(pub_env):
         assert not tc.get("/api/threads/lm-web-skip").json().get("published")
 
 
-def test_web_decide_other_gate_type_is_untouched(pub_env):
-    """Гейт не про публикацию (kill/continue) — публикации не запускаем."""
+def test_web_decide_other_gate_type_is_untouched(pub_env, live_deploy):
+    """Гейт не про публикацию (kill/continue) — публикации не запускаем.
+
+    `live_deploy` нужен, чтобы поток дошёл до отчёта и создал гейт kill/continue:
+    в L58 без выхода в свет конвейер останавливается на `awaiting_release`.
+    """
     from fastapi.testclient import TestClient
 
     from factory.web.app import app

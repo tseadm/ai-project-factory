@@ -135,9 +135,11 @@ def test_async_job_polling(client):
         time.sleep(0.5)
 
     assert status == "done", f"задание не завершилось: {payload}"
+    # L58: без живого деплоя/публикации поток останавливается на релизе —
+    # это штатная фаза конвейера, а не сбой.
     assert payload["result"]["phase"] in (
         "done", "ideation", "design", "planning", "execution",
-        "qa", "verification", "reporting", "feedback",
+        "qa", "verification", "reporting", "feedback", "awaiting_release",
     )
     assert client.get("/api/jobs/no-such").status_code == 404
 

@@ -48,3 +48,29 @@ def _fresh_settings_cache() -> Iterator[None]:
         yield
     finally:
         clear_settings_cache()
+
+
+@pytest.fixture()
+def live_deploy(monkeypatch):
+    """Живой деплой для тестов, которым нужен поток ПОСЛЕ отчёта (L58).
+
+    Появление в свет стало обязательным шагом: без живого URL деплоя и без
+    реальной публикации граф останавливается на фазе `awaiting_release`, и
+    reporting/strategy/kill-continue просто не выполняются. В mock-среде
+    хостинга нет, поэтому тест, которому нужен конец конвейера, подменяет
+    ровно `Deployer.deploy` — остальные шаги остаются настоящими.
+    """
+    from factory.services.deployer import DeployResult
+
+    def _live(self, project_id: str, paid: bool = False) -> DeployResult:
+        return DeployResult(
+            ok=True,
+            platform="vercel",
+            dry_run=False,
+            url=f"https://{project_id}.vercel.app",
+            manifest_path="vercel.json",
+            log="live deploy (test fixture)",
+        )
+
+    monkeypatch.setattr("factory.services.deployer.Deployer.deploy", _live)
+    return _live

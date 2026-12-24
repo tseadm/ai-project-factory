@@ -74,7 +74,7 @@ def test_blocked_task_creates_spend_gate(env, monkeypatch):
         g.close()
 
 
-def test_spend_gate_approval_unblocks_execution(env, monkeypatch):
+def test_spend_gate_approval_unblocks_execution(env, monkeypatch, live_deploy):
     from factory.graph.builder import create_factory_graph
 
     _patch_needs_approval(monkeypatch)
@@ -107,7 +107,7 @@ def test_paid_deploy_is_flagged(env):
 
 # ------------------------------------------------------------------ KILL_CONTINUE
 
-def test_kill_continue_reject_terminates(env):
+def test_kill_continue_reject_terminates(env, live_deploy):
     from factory.graph.builder import create_factory_graph
 
     g = create_factory_graph()
@@ -124,7 +124,7 @@ def test_kill_continue_reject_terminates(env):
         g.close()
 
 
-def test_kill_continue_approve_sets_monitoring(env):
+def test_kill_continue_approve_sets_monitoring(env, live_deploy):
     from factory.graph.builder import create_factory_graph
 
     g = create_factory_graph()

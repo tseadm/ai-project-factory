@@ -182,7 +182,7 @@ def test_reload_settings_invalidates_cache(client, monkeypatch):
 # Потоки
 # ---------------------------------------------------------------------------
 
-def test_run_and_list_threads(client):
+def test_run_and_list_threads(client, live_deploy):
     # Сначала пусто
     r = client.get("/api/threads")
     assert r.status_code == 200
@@ -284,7 +284,7 @@ def test_thread_detail_exposes_feedback_report(client):
     assert "swarm" in body
 
 
-def test_strategy_api_returns_latest_and_history(client):
+def test_strategy_api_returns_latest_and_history(client, live_deploy):
     client.post("/api/threads/run", json={"thread_id": "strat-web"})
     r = client.get("/api/strategy/strat-web")
     assert r.status_code == 200
@@ -556,7 +556,7 @@ class TestProjectQuota:
         monkeypatch.setenv("FACTORY_MAX_PROJECTS_PER_TENANT", str(n))
         clear_settings_cache()
 
-    def test_no_quota_by_default(self, client, monkeypatch):
+    def test_no_quota_by_default(self, client, monkeypatch, live_deploy):
         from factory.config import clear_settings_cache
 
         monkeypatch.delenv("FACTORY_MAX_PROJECTS_PER_TENANT", raising=False)

@@ -66,6 +66,9 @@ class RunRequest(BaseModel):
 
     thread_id: str = Field(default="default", min_length=1, max_length=120)
     brief: str = Field(default="", max_length=2000)
+    # Своя идея владельца (L58): пусто — ИИ ищет идею сам (brief + скауты),
+    # заполнено — фабрика строит ровно её, скауты не вызываются.
+    idea: str = Field(default="", max_length=2000)
 
 
 class AsyncRunRequest(RunRequest):
@@ -230,6 +233,8 @@ def _state_summary(thread_id: str, state: dict) -> dict:
         "project_id": _project_id_of(state),
         "phase": _safe_str(state.get("phase")),
         "brief": _safe_str(state.get("brief")),
+        "idea_source": _safe_str(state.get("idea_source") or "ai"),
+        "release": state.get("release") or {},
         "overall_progress_pct": pct,
         "tasks_total": total,
         "tasks_done": done,
@@ -766,6 +771,18 @@ def get_thread(thread_id: str, request: Request) -> dict:
         g.close()
 
 
+def _run_initial(req: RunRequest) -> dict:
+    """Начальное состояние потока: бриф, своя идея и её источник (L58)."""
+    idea = " ".join(str(getattr(req, "idea", "") or "").split())
+    return {
+        "project_id": req.thread_id,
+        "thread_id": req.thread_id,
+        "brief": req.brief,
+        "user_idea": idea,
+        "idea_source": "owner" if idea else "ai",
+    }
+
+
 @app.post("/api/threads/run")
 def run_thread(req: RunRequest, request: Request) -> dict:
     """Запустить новый поток (ideation -> ... -> стоп на гейте)."""
@@ -774,18 +791,19 @@ def run_thread(req: RunRequest, request: Request) -> dict:
     _enforce_global_parallelism(s, req.thread_id)
     g = graph_for(request)
     try:
-        out = g.run(
-            req.thread_id,
-            initial={"project_id": req.thread_id, "thread_id": req.thread_id, "brief": req.brief},
-        )
+        out = g.run(req.thread_id, initial=_run_initial(req))
         return {
             "thread_id": req.thread_id,
             "phase": _safe_str(out.get("phase")),
             "idea_gate_id": _safe_str(out.get("idea_gate_id")),
             "message": (
-                "Поток запущен"
-                if not out.get("idea_gate_id")
-                else "Поток остановлен на гейте идеи"
+                "Поток остановлен: продукт не в свете (нужен гейт публикации или хостинг)"
+                if out.get("phase") == "awaiting_release"
+                else (
+                    "Поток запущен"
+                    if not out.get("idea_gate_id")
+                    else "Поток остановлен на гейте идеи"
+                )
             ),
             "state": _state_summary(req.thread_id, out or {}),
         }
@@ -829,14 +847,7 @@ def run_thread_async(req: AsyncRunRequest, request: Request) -> dict:
     def _work() -> dict:
         g = create_factory_graph(tenant) if tenant else create_factory_graph()
         try:
-            out = g.run(
-                req.thread_id,
-                initial={
-                    "project_id": req.thread_id,
-                    "thread_id": req.thread_id,
-                    "brief": req.brief,
-                },
-            )
+            out = g.run(req.thread_id, initial=_run_initial(req))
             return {
                 "thread_id": req.thread_id,
                 "phase": _safe_str(out.get("phase")),

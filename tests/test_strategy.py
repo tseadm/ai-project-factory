@@ -102,7 +102,7 @@ def test_store_history(env):
     assert [h.cycle for h in history] == [1, 2]
 
 
-def test_graph_builds_strategy(env):
+def test_graph_builds_strategy(env, live_deploy):
     from factory.graph.builder import create_factory_graph
 
     g = create_factory_graph()
@@ -120,7 +120,7 @@ def test_graph_builds_strategy(env):
         g.close()
 
 
-def test_strategy_disabled(env, monkeypatch):
+def test_strategy_disabled(env, monkeypatch, live_deploy):
     from factory.config import clear_settings_cache
     from factory.graph.builder import create_factory_graph
 

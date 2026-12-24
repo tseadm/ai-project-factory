@@ -66,7 +66,7 @@ def test_analyst_uses_real_feedback_only(env):
     assert empty.product_changes == []
 
 
-def test_no_feedback_means_no_product_change_gate(env):
+def test_no_feedback_means_no_product_change_gate(env, live_deploy):
     from factory.graph.builder import create_factory_graph
 
     g = create_factory_graph()
@@ -81,7 +81,7 @@ def test_no_feedback_means_no_product_change_gate(env):
         g.close()
 
 
-def test_feedback_gate_then_changes_loop(env):
+def test_feedback_gate_then_changes_loop(env, live_deploy):
     from factory.graph.builder import create_factory_graph
     from factory.services.feedback import FeedbackStore
 
@@ -143,7 +143,7 @@ def test_gates_and_plan_are_idempotent_on_resume(env, monkeypatch):
         g.close()
 
 
-def test_full_cycle_feedback_publish_and_strategy(env, monkeypatch):
+def test_full_cycle_feedback_publish_and_strategy(env, monkeypatch, live_deploy):
     """Идея -> рынок -> код -> публикация -> фидбек -> изменение -> стратегия."""
     from factory.config import clear_settings_cache
     from factory.graph.builder import create_factory_graph
@@ -181,7 +181,7 @@ def test_full_cycle_feedback_publish_and_strategy(env, monkeypatch):
         g.close()
 
 
-def test_feedback_disabled(env, monkeypatch):
+def test_feedback_disabled(env, monkeypatch, live_deploy):
     from factory.config import clear_settings_cache
     from factory.graph.builder import create_factory_graph
     from factory.services.feedback import FeedbackStore

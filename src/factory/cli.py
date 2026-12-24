@@ -39,6 +39,7 @@ from factory.services.permissions import (
     ORPHAN_GATE_DAYS,
     STALE_PENDING_DAYS,
 )
+from factory.services.release import release_line
 from factory.services.storage import (
     backup_checkpoints,
     list_backups,
@@ -65,6 +66,42 @@ def _graph() -> FactoryGraph:
     return create_factory_graph()
 
 
+MAX_IDEA_CHARS = 2000
+
+
+def _user_idea_from(idea: str = "", idea_file: str = "") -> str:
+    """Идея владельца из `--idea` или `--idea-file` (L58).
+
+    Два режима работы фабрики: ИИ ищет идею сам (пусто) или владелец приносит
+    свою текстом — тогда скауты не вызываются, а фабрика строит ровно её.
+    Ошибка ввода — выход с кодом 1: молча строить не ту идею нельзя.
+    """
+    text = " ".join(str(idea or "").split())
+    path = str(idea_file or "").strip()
+    if text and path:
+        console.print("[red]Выберите одно: --idea или --idea-file.[/red]")
+        raise typer.Exit(code=1)
+    if path:
+        file_path = Path(path).expanduser()
+        if not file_path.is_file():
+            console.print(f"[red]Файл с идеей не найден: {path}[/red]")
+            raise typer.Exit(code=1)
+        try:
+            text = " ".join(file_path.read_text(encoding="utf-8").split())
+        except (OSError, UnicodeDecodeError) as exc:
+            console.print(f"[red]Файл с идеей не прочитан: {exc}[/red]")
+            raise typer.Exit(code=1) from exc
+    if not text:
+        return ""
+    if len(text) > MAX_IDEA_CHARS:
+        console.print(
+            f"[yellow]Идея обрезана до {MAX_IDEA_CHARS} символов "
+            f"(было {len(text)}).[/yellow]"
+        )
+        text = text[:MAX_IDEA_CHARS].strip()
+    return text
+
+
 # ------------------------------------------------------------------ run
 
 @app.command()
@@ -73,17 +110,32 @@ def run(
         "default", "--thread", "-t", help="ID потока (thread) для чекпоинтов"
     ),
     brief: str = typer.Option("", "--brief", "-b", help="Бриф для Idea Scout"),
+    idea: str = typer.Option(
+        "", "--idea", help="Своя идея продукта: фабрика строит её, скауты не вызываются (L58)"
+    ),
+    idea_file: str = typer.Option(
+        "", "--idea-file", help="Файл с описанием своей идеи (то же, что --idea)"
+    ),
 ) -> None:
-    """Запустить новый поток: ideation -> ... -> reporting."""
+    """Запустить новый поток: ideation -> ... -> release -> reporting."""
+    user_idea = _user_idea_from(idea, idea_file)
     g = _graph()
     try:
         console.print(
             f"[bold]Запуск потока [cyan]{thread_id}[/cyan] "
             f"(backend={g.settings.llm_backend})[/bold]"
         )
+        if user_idea:
+            console.print(f"[bold]Режим: своя идея[/bold] — {user_idea[:160]}")
         out = g.run(
             thread_id,
-            initial={"project_id": thread_id, "thread_id": thread_id, "brief": brief},
+            initial={
+                "project_id": thread_id,
+                "thread_id": thread_id,
+                "brief": brief,
+                "user_idea": user_idea,
+                "idea_source": "owner" if user_idea else "ai",
+            },
         )
         _print_state(out)
         if out.get("idea_gate_id"):
@@ -91,6 +143,7 @@ def run(
                 "\n[yellow]⏳ Гейт идеи создан. Решение: `factory gate list` / "
                 "`factory gate decide`[/yellow]"
             )
+        _print_release_stop(out)
     finally:
         g.close()
 
@@ -107,6 +160,7 @@ def resume(
         out = g.run(thread_id)
         _print_state(out)
         _print_blocked_gate(g, out)
+        _print_release_stop(out)
     finally:
         g.close()
 
@@ -1315,9 +1369,45 @@ def _print_blocked_gate(g: FactoryGraph, state: dict) -> None:
     )
 
 
+def _release_next_step(rel: dict) -> str:
+    """Что владельцу сделать дальше, чтобы продукт вышел в свет (L58)."""
+    reason = str(rel.get("reason") or "").lower()
+    gate_id = str(rel.get("gate_id") or "")
+    if "решения владельца" in reason and gate_id:
+        return (
+            f"одобрите гейт публикации (`factory gate decide {gate_id} --approve "
+            "--unlock publish:<платформа>`) и снова `factory resume`"
+        )
+    if "dry-run" in reason or "токена хостинга" in reason:
+        return (
+            "впишите токен хостинга в `.env` (FACTORY_NETLIFY_TOKEN / "
+            "FACTORY_VERCEL_TOKEN / FACTORY_RENDER_API_KEY / FACTORY_HF_TOKEN) "
+            "и снова `factory resume`"
+        )
+    if "деплой пропущен" in reason or "верификац" in reason:
+        return "прогоните `factory deploy <project_id>` и снова `factory resume`"
+    return "устраните причину и снова `factory resume`"
+
+
+def _print_release_stop(state: dict) -> None:
+    """Поток остановлен без выхода в свет — сказать владельцу, что мешает (L58)."""
+    rel = state.get("release") or {}
+    if state.get("phase") != "awaiting_release" or not rel:
+        return
+    console.print(
+        f"\n[yellow]⏳ Продукт ещё НЕ в свете — конвейер остановлен.[/yellow]\n"
+        f"  причина: {release_line(rel)}\n"
+        f"  дальше: {_release_next_step(rel)}"
+    )
+
+
 def _print_state(state: dict) -> None:
     phase = state.get("phase", "?")
     console.print(f"\n[bold cyan]Фаза: {phase}[/bold cyan]")
+    if state.get("release"):
+        console.print(f"В свете: {release_line(state['release'])}")
+    if state.get("idea_source") == "owner":
+        console.print("[dim]Режим идеи: своя идея владельца[/dim]")
     ps = state.get("project_state")
     if ps:
         tasks = ps.get("tasks", {})

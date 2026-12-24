@@ -17,7 +17,7 @@ from factory.agents.designer import DesignAgent, default_tokens
 from factory.agents.executor import TaskExecutor
 from factory.agents.feedback_analyst import FeedbackAnalyst
 from factory.agents.growth import ContentDraft, GrowthAgent, ReportAgent
-from factory.agents.ideation import scout_ideas
+from factory.agents.ideation import NICHE_REQUIREMENTS, ScoutOutcome, scout_ideas
 from factory.agents.market_analyst import MarketAnalyst
 from factory.agents.pitch import PitchAgent
 from factory.agents.planner import PlanningCouncil
@@ -28,7 +28,7 @@ from factory.agents.verifier import IndependentVerifier
 from factory.domain.design import DesignSpec
 from factory.domain.design_contract import DceReport
 from factory.domain.gate import Gate, GateType, PermissionDenied
-from factory.domain.idea import Idea, PhasePlan
+from factory.domain.idea import Idea, PhasePlan, RevenueEstimate
 from factory.domain.lead import Lead
 from factory.domain.market import MarketAnalysis, blue_ocean_priority
 from factory.domain.phase_review import review_phases
@@ -37,7 +37,7 @@ from factory.domain.state import ProjectState, TaskRunState
 from factory.domain.strategy import StrategyReport
 from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
-from factory.services import video_promo
+from factory.services import release, video_promo
 from factory.services.autofix import fix_tasks_from_report, revive_targets
 from factory.services.budget_router import BudgetRouter
 from factory.services.complexity import measure_complexity
@@ -170,6 +170,66 @@ class GraphDeps:
 # IDEATION (раздел 2)
 # --------------------------------------------------------------------------
 
+def _idea_from_text(text: str) -> Idea:
+    """Детерминированная Idea из текста владельца — без выдумок (L58).
+
+    Заголовок и описание берутся из слов владельца дословно: если модель
+    недоступна или ответила не по схеме, его идея всё равно попадает в поток.
+    Числа-заглушки (выручка 0, сложность 0.5) — честные «неизвестно», а не
+    придуманная экономика.
+    """
+    clean = " ".join(str(text or "").split()) or "идея владельца"
+    return Idea(
+        title=clean[:120],
+        description=clean[:500],
+        target_market="не указан владельцем",
+        revenue_estimate_monthly_usd=RevenueEstimate(low=0, mid=0, high=0),
+        effort_estimate_days=30,
+        competition_score=0.5,
+        confidence=0.5,
+        source_signals=[],
+        source_agent="owner",
+    )
+
+
+def _owner_idea(text: str, deps: GraphDeps) -> Idea:
+    """Идея владельца -> структура Idea (режим «своя идея», L58).
+
+    Скауты в этом режиме не вызываются: идея уже выбрана, искать альтернативу
+    незачем. LLM только упаковывает текст в схему (функции MVP, оценка рынка,
+    нишевый тезис) — заголовок и описание остаются словами владельца, иначе
+    модель подменила бы заказ.
+    """
+    base = _idea_from_text(text)
+    clean = base.description
+    prompt = (
+        "Владелец уже выбрал идею продукта. НЕ придумывай другую и не спорь с ней.\n"
+        "Разверни её в структуру Idea: core_features (3-5 функций MVP, которые "
+        "пользователь реально сделает в продукте), target_market, оценка выручки, "
+        "сложность, конкуренты, нишевый тезис и фазы развития.\n"
+        f"Идея владельца: {clean}\n\n"
+    )
+    prompt += NICHE_REQUIREMENTS
+    try:
+        enriched = deps.llm.complete_json(prompt, schema=Idea)
+    except Exception as exc:  # noqa: BLE001 — сбой модели не должен терять идею владельца
+        logger.warning("Идея владельца не разобрана LLM (%s) — берём текст как есть", exc)
+        return base
+    # Из ответа модели берём только то, чего нет в тексте владельца.
+    return base.model_copy(
+        update={
+            "target_market": enriched.target_market or base.target_market,
+            "core_features": list(enriched.core_features or base.core_features),
+            "niche": enriched.niche,
+            "revenue_estimate_monthly_usd": enriched.revenue_estimate_monthly_usd,
+            "effort_estimate_days": enriched.effort_estimate_days,
+            "competition_score": enriched.competition_score,
+            "confidence": enriched.confidence,
+            "source_agent": "owner",
+        }
+    )
+
+
 def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
     """Idea Scout agents (несколько LLM параллельно) + фильтр реальности.
 
@@ -223,25 +283,35 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
                 }
             return {"phase": "ideation"}
 
-    signals_text = ""
-    if deps.signal_sources:
-        signals = collect_signals(deps.signal_sources)
-        signals_text = format_signals(signals)
-        logger.info("Собрано сигналов трендов: %d", len(signals))
-    # Бюджет действует и на идеацию: если владелец уже одобрил SPEND_APPROVAL,
-    # платная модель разрешена (иначе resume после гейта не продолжил бы поток).
-    spend_gate_id = state.get("spend_gate_id") or ""
-    spend_gate = deps.gates.load(spend_gate_id) if spend_gate_id else None
-    spend_approved = bool(
-        spend_gate is not None and spend_gate.is_approved() and not spend_gate.is_expired()
-    )
-    outcome = scout_ideas(
-        deps.llm,
-        brief=state.get("brief", "") or "",
-        signals_text=signals_text,
-        router=deps.router,
-        spend_approved=spend_approved,
-    )
+    # Два режима идеации (L58). Режим владельца: он принёс свою идею текстом —
+    # скауты не вызываются вовсе (идея уже выбрана, искать альтернативу незачем),
+    # но фильтр реальности и анализ рынка остаются: владелец видит конкуренцию.
+    user_idea = " ".join(str(state.get("user_idea") or "").split())
+    spend_gate: Gate | None = None
+    spend_approved = False
+    if user_idea:
+        outcome = ScoutOutcome(ideas=[_owner_idea(user_idea, deps)])
+        logger.info("Режим «своя идея»: скауты не вызываются, идея владельца взята как есть")
+    else:
+        signals_text = ""
+        if deps.signal_sources:
+            signals = collect_signals(deps.signal_sources)
+            signals_text = format_signals(signals)
+            logger.info("Собрано сигналов трендов: %d", len(signals))
+        # Бюджет действует и на идеацию: если владелец уже одобрил SPEND_APPROVAL,
+        # платная модель разрешена (иначе resume после гейта не продолжил бы поток).
+        spend_gate_id = state.get("spend_gate_id") or ""
+        spend_gate = deps.gates.load(spend_gate_id) if spend_gate_id else None
+        spend_approved = bool(
+            spend_gate is not None and spend_gate.is_approved() and not spend_gate.is_expired()
+        )
+        outcome = scout_ideas(
+            deps.llm,
+            brief=state.get("brief", "") or "",
+            signals_text=signals_text,
+            router=deps.router,
+            spend_approved=spend_approved,
+        )
     ideas = outcome.ideas
     if not ideas:
         if outcome.blocked and not spend_approved:
@@ -273,14 +343,25 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
             }
         return {"errors": ["Нет идей от скаутов"]}
     shortlisted: list[Idea] = []
+    analogs: list[str] = []
     for idea in ideas:
         res = deps.reality.filter(idea)
-        if res.is_duplicate:
-            logger.info(
-                "Идея %s отклонена: дубль (%d аналогов)", idea.title, len(res.similar_products),
-            )
+        if not res.is_duplicate:
+            shortlisted.append(idea)
             continue
-        shortlisted.append(idea)
+        if idea.source_agent == "owner":
+            # Свою идею владельца фильтр не выбрасывает: выбирает владелец, а
+            # аналоги честно показываем в гейте — чтобы решение было осознанным.
+            analogs.extend(str(url) for url in (res.similar_products or [])[:5])
+            logger.info(
+                "Идея владельца «%s»: аналогов %d — оставляем в шорт-листе",
+                idea.title, len(res.similar_products),
+            )
+            shortlisted.append(idea)
+            continue
+        logger.info(
+            "Идея %s отклонена: дубль (%d аналогов)", idea.title, len(res.similar_products),
+        )
     if not shortlisted:
         return {"errors": ["Все идеи отсеяны фильтром реальности"]}
 
@@ -341,14 +422,24 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Не удалось синхронизировать идеи в Notion: %s", exc)
+    gate_context: dict = {
+        "ideas": [i.model_dump() for i in shortlisted],
+        "market_analysis": market_context,
+    }
+    if user_idea:
+        # Владелец видит, что идею принёс он сам, а не скауты.
+        gate_context["source"] = "owner"
+    if analogs:
+        gate_context["analogs"] = analogs
     gate = deps.gates.create(
         gate_type=GateType.IDEA_APPROVAL,
         project_id=state.get("project_id") or "pipeline",
-        description="Выберите идею из шорт-листа (гейт одобрения идеи, раздел 0).",
-        context={
-            "ideas": [i.model_dump() for i in shortlisted],
-            "market_analysis": market_context,
-        },
+        description=(
+            "Ваша идея разобрана: подтвердите, что строим её (гейт одобрения идеи)."
+            if user_idea
+            else "Выберите идею из шорт-листа (гейт одобрения идеи, раздел 0)."
+        ),
+        context=gate_context,
         unlocks=["approve_idea"],
     )
     deps.notify.notify_gate(gate.gate_id, "pipeline", gate.description)
@@ -358,6 +449,7 @@ def ideation_node(state: FactoryState, deps: GraphDeps) -> dict:
         "market_analyses": analyses,
         "swarm": swarm_meta,
         "idea_gate_id": gate.gate_id,
+        "idea_source": "owner" if user_idea else "ai",
         "phase": "ideation",
         "audit_log": [f"created gate {gate.gate_id} (idea_approval)"],
     }
@@ -1778,6 +1870,51 @@ def publish_node(state: FactoryState, deps: GraphDeps) -> dict:
     return {"published": published, "outreach_log": _publish_outreach(state, deps, gate)}
 
 
+def release_node(state: FactoryState, deps: GraphDeps) -> dict:
+    """Появление продукта в свет — обязательный шаг конвейера (L58).
+
+    Раньше публикация была опцией: при неодобренном гейте поток шёл прямо в
+    reporting, и фабрика отчитывалась о продукте, которого никто не видел.
+    Теперь вердикт считается детерминированно (`services.release`) по фактам
+    состояния, и без «в свете» конвейер останавливается: ни отчёта, ни
+    стратегии, ни рекомендации kill/continue.
+
+    Владельцу при остановке видно, что именно мешает: гейт публикации ждёт
+    решения или у хостинга нет токена. Вердикт пишется в `release.json`.
+    """
+    pid = state.get("project_id") or "pipeline"
+    gate_id = state.get("publish_gate_id") or ""
+    gate = deps.gates.load(gate_id) if gate_id else None
+    gate_approved = bool(gate is not None and gate.is_approved())
+    report = release.evaluate(
+        state.get("deploy_result"),
+        state.get("published"),
+        state.get("outreach_log"),
+        gate_id=gate_id,
+        gate_approved=gate_approved,
+    )
+    data = report.as_dict()
+    try:
+        release.write_release(release.project_dir(deps.workdir_root, pid), data)
+    except Exception as exc:  # noqa: BLE001 — файл не должен ронять граф
+        logger.warning("release.json не записан: %s", exc)
+    if report.released:
+        logger.info("Продукт в свете: %s", report.as_line())
+        return {
+            "release": data,
+            "phase": "release",
+            "audit_log": [
+                f"released: {report.live_url or ','.join(report.channels) or 'ok'}"
+            ],
+        }
+    logger.warning("Поток %s остановлен: продукт НЕ в свете (%s)", pid, report.reason)
+    return {
+        "release": data,
+        "phase": "awaiting_release",
+        "audit_log": [f"release blocked: {report.reason}"],
+    }
+
+
 def _phases_from_state(state: FactoryState) -> list[PhasePlan]:
     """Стадии развития: из pitch (полный deck) или из нишевого тезиса идеи."""
     pitch = state.get("pitch") or {}
@@ -1890,6 +2027,13 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     promo_metrics = _promo_metrics(state, deps)
     if promo_metrics and (promo_metrics.get("published") or promo_metrics.get("measured")):
         report += f"\n\n**Метрики промо-ролика:** {video_promo.metrics_line(promo_metrics)}"
+    # Появление в свет (L58): обязательный шаг — отчёт обязан сказать, где
+    # продукт реально оказался. Поток без выхода в свет сюда уже не доходит
+    # (release_node останавливает его раньше), но строка нужна и для старых
+    # чекпоинтов, где публикация была опцией.
+    rel = state.get("release") or {}
+    if rel:
+        report += f"\n\n**Появление в свет:** {release.release_line(rel)}"
     # Экономика (L27): расход на LLM в деньгах и окупаемость против MRR.
     # Раньше денежной оценки не было вовсе (est_cost_usd: 0.0), и «сколько
     # стоил этот продукт» посчитать было нельзя.
@@ -1911,6 +2055,9 @@ def reporting_node(state: FactoryState, deps: GraphDeps) -> dict:
     }
     if promo:
         review_context["promo"] = {**promo, "metrics": promo_metrics} if promo_metrics else promo
+    if rel:
+        # Владелец видит в гейте continue/kill и вердикт «в свете или нет».
+        review_context["release"] = rel
     gate = deps.gates.create_or_reopen(
         gate_type=GateType.KILL_CONTINUE,
         project_id=pid,
