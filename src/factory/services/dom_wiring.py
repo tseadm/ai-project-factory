@@ -43,9 +43,19 @@ SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
 STYLE_SUFFIXES = (".css",)
 MAX_BYTES = 400_000
 
-_RE_JS_GET_ID = re.compile(r"getElementById\s*\(\s*['\"`]([\w.:-]+)['\"`]")
-_RE_JS_SELECTOR_ID = re.compile(r"querySelector(?:All)?\s*\(\s*['\"`]#([\w-]+)")
-_RE_JS_CLOSEST_ID = re.compile(r"closest\s*\(\s*['\"`]#([\w-]+)")
+# Аргумент — ЦЕЛИКОМ литерал: `getElementById('col-' + status)` и
+# `querySelector('#row-' + i)` собирают id на ходу, сверять такой префикс
+# со списком id нельзя (иначе живой продукт получал бы «error» за то, чего
+# не хватает по построению). Закрывающая кавычка и `)` — часть шаблона.
+_RE_JS_GET_ID = re.compile(
+    r"getElementById\s*\(\s*(?P<q>['\"`])(?P<id>[\w.:-]+)(?P=q)\s*\)"
+)
+_RE_JS_SELECTOR_ID = re.compile(
+    r"querySelector(?:All)?\s*\(\s*(?P<q>['\"`])#(?P<id>[\w-]+)(?P=q)\s*\)"
+)
+_RE_JS_CLOSEST_ID = re.compile(
+    r"closest\s*\(\s*(?P<q>['\"`])#(?P<id>[\w-]+)(?P=q)\s*\)"
+)
 _RE_JS_IMPORT = re.compile(
     r"(?:import\s[^;]*?from\s*|import\s*|require\s*\(\s*)['\"]([^'\"]+)['\"]"
 )
@@ -106,11 +116,14 @@ class WiringReport:
 # --------------------------------------------------------------------- разбор
 
 def js_id_reads(text: str) -> set[str]:
-    """id, которые скрипт спрашивает у документа."""
+    """id, которые скрипт спрашивает у документа.
+
+    Только собранные из литерала целиком: `getElementById('col-' + status)`
+    и шаблон `#${name}` — динамика, сверять в ней нечего.
+    """
     found: set[str] = set()
     for pattern in (_RE_JS_GET_ID, _RE_JS_SELECTOR_ID, _RE_JS_CLOSEST_ID):
-        found.update(pattern.findall(text or ""))
-    # `getElementById('${name}')` — динамика: сверять нечего.
+        found.update(m.group("id") for m in pattern.finditer(text or ""))
     return {ident for ident in found if ident and "${" not in ident}
 
 

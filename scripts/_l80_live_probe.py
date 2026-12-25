@@ -4,7 +4,7 @@
 уехал в свет) ровно ту разницу, из-за которой живой прогон вскрыл дефект при
 зелёном отчёте: 29 проверок прошли, качество 100/A, а кнопка «+ Добавить
 позицию» была мертва (app.js спрашивал `#add-item-btn`, в разметке был
-`#add-item-button`). Пять фаз, без сети и без токенов:
+`#add-item-button`). Шесть фаз, без сети и без токенов:
 
   * **real12** — `check_wiring` по починенному продукту: страница и скрипт
     связаны, `missing` пуст, печатаются все пять ответов `as_lines()`;
@@ -19,7 +19,10 @@
     предупреждение, а не тихое `:skipped` (здесь playwright гасится намеренно,
     чтобы пробник был воспроизводим офлайн);
   * **score** — штраф в качестве: −10 за непроведённую браузерную проверку и
-    разложение −30 за пропавший id (компонент верификации + блокирующая находка).
+    разложение −30 за пропавший id (компонент верификации + блокирующая находка);
+  * **dynamic** — id, собранный на ходу (`getElementById('col-' + status)`),
+    не считается пропажей: иначе живой продукт `real-13` получал бы «error»
+    за префикс `col-`, которого в разметке и не должно быть.
 
     python scripts/_l80_live_probe.py [каталог_прогона]
 
@@ -38,6 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 REAL = ROOT / "data/real/projects/real-12"
+REAL13 = ROOT / "data/real/projects/real-13"
 CORE_FILES = ("index.html", "app.js", "style.css")
 
 
@@ -203,6 +207,35 @@ def _score_phase() -> dict[str, Any]:
     }
 
 
+def _dynamic_phase(workdir: Path) -> dict[str, Any]:
+    """Фаза 6: id, собранный на ходу, — не пропажа (случай живого продукта real-13)."""
+    from factory.services.dom_wiring import check_wiring
+
+    tiny = workdir / "dynamic"
+    tiny.mkdir(parents=True, exist_ok=True)
+    (tiny / "index.html").write_text(
+        '<section class="column" id="col-todo"></section>'
+        '<script src="app.js"></script>',
+        encoding="utf-8",
+    )
+    (tiny / "app.js").write_text(
+        "var column = document.getElementById('col-' + status);",
+        encoding="utf-8",
+    )
+    small = check_wiring(tiny)
+    out: dict[str, Any] = {
+        "tiny_missing": sorted(small.missing),
+        "tiny_ok": small.ok,
+        "real13_present": REAL13.is_dir(),
+    }
+    if REAL13.is_dir():
+        real = check_wiring(REAL13)
+        out["real13_missing"] = sorted(real.missing)
+        out["real13_ok"] = real.ok
+        out["real13_unused"] = sorted(real.unused)
+    return out
+
+
 # ------------------------------------------------------------------- сборка
 
 
@@ -224,6 +257,7 @@ def main() -> int:
         "verdict": _verdict_phase(REAL, workdir),
         "browser": _browser_phase(REAL),
         "score": _score_phase(),
+        "dynamic": _dynamic_phase(workdir),
     }
 
     checks = [
@@ -259,6 +293,10 @@ def main() -> int:
         report["score"]["clean_penalties"] == [],
         any("браузерная проверка" in p for p in report["score"]["unverified_penalties"]),
         any("блокирующих находок 1" in p for p in report["score"]["broken_penalties"]),
+        report["dynamic"]["tiny_missing"] == [],
+        report["dynamic"]["tiny_ok"],
+        report["dynamic"].get("real13_missing", []) == [],
+        report["dynamic"].get("real13_ok", True),
     ]
     report["ok"] = all(checks)
     report["failed"] = [index for index, ok in enumerate(checks) if not ok]

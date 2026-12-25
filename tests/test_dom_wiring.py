@@ -74,6 +74,13 @@ def test_js_id_reads_skips_dynamic_id_in_a_template_literal() -> None:
     assert js_id_reads("document.getElementById(`${prefix}-item`);") == set()
 
 
+def test_js_id_reads_skips_an_id_glued_from_pieces() -> None:
+    """`getElementById('col-' + status)` — префикс, а не id: сверять нечего."""
+    assert js_id_reads("document.getElementById('col-' + status);") == set()
+    assert js_id_reads("document.querySelector('#row-' + i);") == set()
+    assert js_id_reads("node.closest('#row-' + i);") == set()
+
+
 def test_js_id_reads_ignores_empty_garbage() -> None:
     assert js_id_reads("") == set()
     assert js_id_reads("document.getElementById();") == set()
@@ -194,6 +201,22 @@ def test_missing_id_is_the_real_12_defect(tmp_path: Path) -> None:
     assert report.ok is False
     assert report.missing == {"add-item-btn": ("index.html",)}
     assert "add-item-button" in report.unused
+
+
+def test_dynamic_id_prefix_is_not_a_missing_id(tmp_path: Path) -> None:
+    """real-13: `getElementById('col-' + status)` — не пропавший id `col-`."""
+    wd = _project(tmp_path)
+    _write(
+        wd, "index.html",
+        '<html><body><section class="column" id="col-todo"></section>'
+        '<script src="app.js"></script></body></html>',
+    )
+    _write(wd, "app.js", "var column = document.getElementById('col-' + status);")
+
+    report = check_wiring(wd)
+
+    assert report.missing == {}
+    assert report.ok is True
 
 
 def test_id_taken_through_a_variable_is_not_unused(tmp_path: Path) -> None:
