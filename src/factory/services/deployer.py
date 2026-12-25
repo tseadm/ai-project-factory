@@ -40,7 +40,7 @@ from pathlib import Path
 
 import httpx
 
-from factory.services import branding
+from factory.services import branding, infra_provision
 from factory.services.git_service import mask_credentials
 
 logger = logging.getLogger("factory.deploy")
@@ -404,6 +404,9 @@ class DeployResult:
     # Бейдж «Сделано в AI Factory» в футере страницы продукта (L61):
     # `branding.BadgeResult.as_dict()` — что вставлено и есть ли обратная ссылка.
     badge: dict = field(default_factory=dict)
+    # Инфраструктура продукта (L72): `infra_provision.InfraResult.as_dict()` —
+    # адрес API и имена переменных, без секретов.
+    infra: dict = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
 
     def as_dict(self) -> dict:
@@ -418,6 +421,7 @@ class DeployResult:
             "backend": self.backend,
             "reason": self.reason,
             "badge": self.badge,
+            "infra": self.infra,
             "created_at": self.created_at,
         }
 
@@ -455,6 +459,11 @@ class Deployer:
         hf_private: bool = False,
         product_badge: bool = True,
         public_url: str = "",
+        infra_path: str | Path | None = None,
+        supabase_access_token: str = "",
+        supabase_org_id: str = "",
+        supabase_region: str = "eu-central-1",
+        supabase_db_pass: str = "",
     ):
         self.workdir_root = Path(workdir_root)
         self.netlify_token = netlify_token
@@ -480,6 +489,16 @@ class Deployer:
         # выключить подпись, а `public_url` — адрес фабрики для обратной ссылки.
         self.product_badge = bool(product_badge)
         self.public_url = str(public_url or "")
+        # Инфраструктура продукта (L72): базу и ключи заводит фабрика. Поля
+        # лежат на самом деплойере — `infra_provision.ensure(self, …)` читает их
+        # как настройки (тот же приём, что и у `Settings` фабрики).
+        self.supabase_access_token = str(supabase_access_token or "")
+        self.supabase_org_id = str(supabase_org_id or "")
+        self.supabase_region = str(supabase_region or "eu-central-1")
+        self.supabase_db_pass = str(supabase_db_pass or "")
+        self.infra_path = (
+            Path(infra_path) if infra_path else infra_provision.DEFAULT_INFRA_PATH
+        )
         self.deploy_dir = Path(deploy_dir) if deploy_dir else Path("data/deploy")
         self.deploy_dir.mkdir(parents=True, exist_ok=True)
 
@@ -509,6 +528,11 @@ class Deployer:
             hf_private=bool(getattr(settings, "hf_private", False)),
             product_badge=bool(getattr(settings, "product_badge", True)),
             public_url=str(getattr(settings, "factory_url", "") or ""),
+            infra_path=getattr(settings, "infra_path", None),
+            supabase_access_token=str(getattr(settings, "supabase_access_token", "") or ""),
+            supabase_org_id=str(getattr(settings, "supabase_org_id", "") or ""),
+            supabase_region=str(getattr(settings, "supabase_region", "") or "eu-central-1"),
+            supabase_db_pass=str(getattr(settings, "supabase_db_pass", "") or ""),
         )
 
     # ------------------------------------------------------------------
@@ -652,19 +676,27 @@ class Deployer:
         backend = self.detect_backend(project_dir)
         if backend is not None:
             backend_manifest = self._write_backend_manifest(project_dir, project_id, backend)
+            # L72: инфраструктура — часть продукта, а не шаг владельца. База и
+            # ключи заводятся ДО хостинга и уезжают сервису переменными
+            # окружения; без ключей Supabase — честный отказ, продукт остаётся
+            # на своей SQLite.
+            infra = self._provision_infra(project_dir, project_id)
+            env_vars = infra.env_vars() if infra.ok else {}
+            logger.info("Инфраструктура %s: %s", project_id, infra.as_line())
             # Цепочка бесплатных бэкенд-хостингов: Render -> HF Spaces -> Vercel.
             # Каждая площадка включается своим токеном, поэтому прежние
             # конфигурации (только Render или только Vercel) работают как раньше.
             failed: DeployResult | None = None
             if self.render_api_key:
                 failed = self._deploy_render(
-                    project_dir, project_id, backend, backend_manifest, paid=paid
+                    project_dir, project_id, backend, backend_manifest, paid=paid,
+                    env_vars=env_vars,
                 )
                 # Render — первый выбор: постоянный web service. Любой его отказ
                 # (нет карты 402, приватный репо 400, сеть, нет владельца) значит
                 # одно: продукт всё равно должен быть онлайн — идём дальше.
                 if failed.ok:
-                    return failed
+                    return self._with_infra(failed, infra)
             if self.hf_token:
                 # L45: Space — настоящий docker-контейнер, карта не нужна и нет
                 # лимита 10 секунд, который есть у serverless-функции Vercel.
@@ -672,19 +704,21 @@ class Deployer:
                     project_dir, project_id, backend, previous=failed, paid=paid,
                 )
                 if hf_result.ok or not self.vercel_token:
-                    return hf_result
+                    return self._with_infra(hf_result, infra)
                 failed = hf_result
             if self.vercel_token:
                 if failed is not None:
-                    return self._deploy_serverless_fallback(
+                    fallback = self._deploy_serverless_fallback(
                         project_dir, project_id, backend, failed, paid=paid
                     )
-                return self._deploy_vercel_backend(
+                    return self._with_infra(fallback, infra)
+                serverless = self._deploy_vercel_backend(
                     project_dir, project_id, backend, paid=paid
                 )
+                return self._with_infra(serverless, infra)
             if failed is not None:
-                return failed
-            return DeployResult(
+                return self._with_infra(failed, infra)
+            dry = DeployResult(
                 ok=False,
                 platform="render",
                 dry_run=True,
@@ -701,6 +735,7 @@ class Deployer:
                 ),
                 paid=paid,
             )
+            return self._with_infra(dry, infra)
 
         # Статический манифест пишем только там, где он реально нужен: у
         # бэкенд-продукта netlify.toml/vercel.json были бы мусором в репозитории.
@@ -725,6 +760,39 @@ class Deployer:
                 + (" [paid tier approved]" if paid else ""),
             paid=paid,
         )
+
+    # --- инфраструктура продукта (L72) -------------------------------------
+
+    def _provision_infra(
+        self, project_dir: Path, project_id: str
+    ) -> infra_provision.InfraResult:
+        """Инфраструктура продукта-приложения (L72): база и ключи из коробки.
+
+        Зовётся только из ветки с бэкендом и только когда есть хоть один токен
+        хостинга: без хостинга продукт никуда не поедет, и заводить ему
+        облачную базу рано. Без ключей Supabase — честный отказ
+        (`status="refused"`), продукт остаётся на своей SQLite.
+        """
+        if not (self.render_api_key or self.hf_token or self.vercel_token):
+            return infra_provision.InfraResult(
+                status="refused",
+                detail="хостинг бэкенда не настроен — инфраструктура не создаётся",
+            )
+        try:
+            return infra_provision.ensure(self, project_dir, project_id)
+        except Exception as exc:  # noqa: BLE001 — инфраструктура не роняет деплой
+            logger.warning("Инфраструктура %s не создана: %s", project_id, exc)
+            return infra_provision.InfraResult(
+                status="refused", detail=f"сбой провижининга: {exc}"[:200],
+            )
+
+    @staticmethod
+    def _with_infra(result: DeployResult, infra: infra_provision.InfraResult) -> DeployResult:
+        """Приписать деплою итог инфраструктуры (L72) — в отчёт и в лог."""
+        result.infra = infra.as_dict()
+        line = infra.as_line()
+        result.log = f"{result.log} · {line}" if result.log else line
+        return result
 
     # ------------------------------------------------------------------
 
@@ -839,6 +907,7 @@ class Deployer:
         backend: BackendSpec,
         manifest: Path,
         paid: bool = False,
+        env_vars: dict[str, str] | None = None,
     ) -> DeployResult:
         """Render REST API: находим/создаём web service и запускаем деплой (L32).
 
@@ -846,6 +915,8 @@ class Deployer:
         remote деплой невозможен — об этом честно пишем в лог, а не выдумываем URL.
         С `FACTORY_RENDER_PUBLIC_REPO` проект сначала уезжает в отдельный
         публичный репозиторий (L44): приватный Render без GitHub App не читает.
+        `env_vars` (L72) — доступы продукта (пароль БД, ключи Supabase): уходят
+        в тело `POST /v1/services`, а не в `render.yaml` (он лежит в репозитории).
         """
         branch = self._git_branch(project_dir)
         repo, repo_error = self._render_repo(project_dir, project_id, branch)
@@ -877,6 +948,7 @@ class Deployer:
                     )
                 attempt = self._render_find_or_create(
                     client, headers, owner_id, project_id, repo, branch, backend,
+                    env_vars=env_vars,
                 )
                 service_id = attempt.service_id
                 if not service_id:
@@ -1442,6 +1514,7 @@ class Deployer:
     def _render_find_or_create(  # noqa: PLR0913 — параметры из контракта Render API
         self, client: httpx.Client, headers: dict, owner_id: str, project_id: str,
         repo: str, branch: str, backend: BackendSpec,
+        env_vars: dict[str, str] | None = None,
     ) -> RenderAttempt:
         """Найти сервис по имени или создать его (L42: с причиной отказа)."""
         for name in self._name_candidates(project_id):
@@ -1482,6 +1555,13 @@ class Deployer:
                     },
                 },
             }
+            if env_vars:
+                # L72: доступы продукта (пароль БД, ключи Supabase) — в сервис
+                # Render, а не в `render.yaml`: манифест лежит в репозитории и
+                # может быть публичным (FACTORY_RENDER_PUBLIC_REPO).
+                body["envVars"] = [
+                    {"key": key, "value": value} for key, value in sorted(env_vars.items())
+                ]
             try:
                 created = client.post(f"{RENDER_API}/services", headers=headers, json=body)
             except httpx.HTTPError as exc:

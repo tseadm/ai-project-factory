@@ -855,26 +855,8 @@ def deploy(project_id: str = typer.Argument(..., help="ID проекта (пап
     from factory.services.deployer import Deployer
 
     s = get_settings()
-    d = Deployer(
-        workdir_root=s.workdir_root,
-        netlify_token=s.netlify_token,
-        vercel_token=s.vercel_token,
-        platform=getattr(s, "deploy_platform", "auto"),
-        # Бэкенд продукта (L32): пустой ключ -> честный dry-run с render.yaml.
-        render_api_key=getattr(s, "render_api_key", ""),
-        render_owner_id=getattr(s, "render_owner_id", ""),
-        render_region=getattr(s, "render_region", "oregon"),
-        # Per-project публичный репозиторий для Render (L44).
-        render_public_repo=getattr(s, "render_public_repo", ""),
-        render_public_repo_token=getattr(s, "render_public_repo_token", ""),
-        # Контейнер на Hugging Face Spaces (L45) — тоже без карты.
-        hf_token=getattr(s, "hf_token", ""),
-        hf_namespace=getattr(s, "hf_namespace", ""),
-        hf_private=bool(getattr(s, "hf_private", False)),
-        # Бейдж «Сделано в AI Factory» в футере продукта (L61).
-        product_badge=bool(getattr(s, "product_badge", True)),
-        public_url=s.factory_url,
-    )
+    # L72: те же настройки, что у графа и веба (включая `FACTORY_SUPABASE_*`).
+    d = Deployer.from_settings(s)
     res = d.deploy(project_id)
     console.print(
         f"[bold]{'OK' if res.ok else 'FAIL'}[/bold] platform={res.platform} dry={res.dry_run}"

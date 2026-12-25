@@ -223,6 +223,18 @@ class Settings(BaseSettings):
     hf_token: str = ""
     hf_namespace: str = ""
     hf_private: bool = False
+    # Инфраструктура из коробки (L72): базу и ключи продукта-приложения создаёт
+    # сама фабрика, а не владелец. Supabase Management API: токен с правом
+    # создания проектов, организация и регион (пароль БД можно не задавать —
+    # фабрика придумает его сама и положит в data/infra, вне git). Пусто ->
+    # честный отказ с именами переменных, продукт остаётся на своей SQLite.
+    supabase_access_token: str = ""
+    supabase_org_id: str = ""
+    supabase_region: str = "eu-central-1"
+    supabase_db_pass: str = ""
+    # Секреты продуктов (L72): `data/infra/<project_id>.json` — вне git, в файле
+    # только то, что нужно хостингу продукта, а не владельцу фабрики.
+    infra_path: Path = Path("data/infra")
     # --- Публикация контента (Фаза 4) ---
     # Пусто -> publish() только логирует и пишет аудит-запись (dry-run).
     # Заполнено -> реальный вызов Telegram Bot API после одобрения гейта.

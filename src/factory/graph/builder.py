@@ -96,28 +96,9 @@ class FactoryGraph:
             producthunt_token=self.settings.producthunt_token,
         )
         # --- деплой на free-tier хостинг (Netlify/Vercel) ---
-        self.deployer = Deployer(
-            workdir_root=str(self.settings.workdir_root),
-            netlify_token=self.settings.netlify_token,
-            vercel_token=self.settings.vercel_token,
-            deploy_dir=self.settings.deploy_dir,
-            platform=getattr(self.settings, "deploy_platform", "auto"),
-            # Бэкенд продукта (L32): FastAPI/Flask статикой не поднимается.
-            render_api_key=getattr(self.settings, "render_api_key", ""),
-            render_owner_id=getattr(self.settings, "render_owner_id", ""),
-            render_region=getattr(self.settings, "render_region", "oregon"),
-            # Per-project публичный репозиторий для Render (L44).
-            render_public_repo=getattr(self.settings, "render_public_repo", ""),
-            render_public_repo_token=getattr(self.settings, "render_public_repo_token", ""),
-            # Контейнер на Hugging Face Spaces — третий путь без карты (L45).
-            hf_token=getattr(self.settings, "hf_token", ""),
-            hf_namespace=getattr(self.settings, "hf_namespace", ""),
-            hf_private=bool(getattr(self.settings, "hf_private", False)),
-            # Бейдж «Сделано в AI Factory» в футере продукта (L61): владелец
-            # может выключить, адрес фабрики — для обратной ссылки с UTM.
-            product_badge=bool(getattr(self.settings, "product_badge", True)),
-            public_url=self.settings.factory_url,
-        )
+        # L72: один конструктор `from_settings` — иначе новые поля (инфраструктура
+        # продукта, `FACTORY_SUPABASE_*`) снова не доедут до одного из входов.
+        self.deployer = Deployer.from_settings(self.settings)
         # --- метрики: Plausible (трафик) + Stripe (MRR/retention) при токенах ---
         self.metrics = MetricsAggregator(
             workdir_root=str(self.settings.workdir_root),

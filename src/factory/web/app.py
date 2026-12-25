@@ -43,6 +43,7 @@ from pydantic import BaseModel, Field
 from factory.config import clear_settings_cache, get_settings, get_tenant_settings
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
+from factory.services import infra_provision
 from factory.services.api_access import (
     ApiKey,
     RateLimiter,
@@ -787,6 +788,9 @@ def config_view(request: Request) -> dict:
         "has_vercel_token": bool(s.vercel_token),
         "notion_configured": bool(s.notion.get("api_key")),
         "telegram_configured": bool(s.telegram.get("bot_token")),
+        # Инфраструктура из коробки (L72): подключена ли БД для продуктов-приложений
+        # — только «да/нет» и имена недостающих переменных, без токенов.
+        "infra": infra_provision.status(s),
     }
 
 
@@ -1275,22 +1279,9 @@ def deploy_project(req: DeployRequest, request: Request) -> dict:
     from factory.services.deployer import Deployer
 
     s = settings_for(request)
-    d = Deployer(
-        workdir_root=s.workdir_root,
-        netlify_token=s.netlify_token,
-        vercel_token=s.vercel_token,
-        platform=getattr(s, "deploy_platform", "auto"),
-        # Бэкенд продукта (L32/L44): те же настройки, что у CLI.
-        render_api_key=getattr(s, "render_api_key", ""),
-        render_owner_id=getattr(s, "render_owner_id", ""),
-        render_region=getattr(s, "render_region", "oregon"),
-        render_public_repo=getattr(s, "render_public_repo", ""),
-        render_public_repo_token=getattr(s, "render_public_repo_token", ""),
-        # Hugging Face Spaces (L45) — третий путь без карты.
-        hf_token=getattr(s, "hf_token", ""),
-        hf_namespace=getattr(s, "hf_namespace", ""),
-        hf_private=bool(getattr(s, "hf_private", False)),
-    )
+    # L72: те же настройки, что у графа и CLI (включая `FACTORY_SUPABASE_*`),
+    # собираются одним конструктором — иначе поля снова разъедутся.
+    d = Deployer.from_settings(s)
     res = d.deploy(req.project_id)
     return res.as_dict()
 
