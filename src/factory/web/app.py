@@ -1367,6 +1367,60 @@ def preview_file(project_id: str, path: str, request: Request) -> Response:
     return FileResponse(target)
 
 
+# ---------------------------------------------------------------------------
+# L82: чат-правки продукта — слово → дифф → превью → деплой
+# ---------------------------------------------------------------------------
+
+class ChatEditRequest(BaseModel):
+    """Правка продукта словами владельца (L82)."""
+
+    project_id: str = Field(min_length=1, max_length=120)
+    message: str = Field(min_length=1, max_length=2000)
+    deploy: bool = False
+
+
+@app.post("/api/chat")
+def chat_edit_endpoint(req: ChatEditRequest, request: Request) -> dict:
+    """Слово владельца -> правки файлов -> дифф -> живой превью -> деплой (L82).
+
+    Ход синхронный: один вызов модели и запись статики продукта. Превью после
+    этого открывается сразу — пересобирать конвейер не нужно. Деплой — только
+    по флагу `deploy`, и без токена хостинга он честно `skipped`.
+    """
+    from factory.llm import LLMClient
+    from factory.services import chat_edit as ce
+
+    s = settings_for(request)
+    result = ce.chat_edit(
+        s.workdir_root, req.project_id, req.message, LLMClient(s),
+        settings=s, deploy=req.deploy,
+    )
+    return result.model_dump()
+
+
+@app.get("/api/chat/{project_id}")
+def chat_history_endpoint(
+    project_id: str, request: Request, limit: int = Query(default=20, ge=1, le=100),
+) -> dict:
+    """История чат-правок проекта и готовность живого превью (L82)."""
+    from factory.services import chat_edit as ce
+
+    s = settings_for(request)
+    return ce.history_payload(s.workdir_root, project_id, limit=limit)
+
+
+@app.post("/api/chat/{project_id}/revert")
+def chat_revert_endpoint(project_id: str, request: Request) -> dict:
+    """Откат последней чат-правки по «до-снимку» (L82)."""
+    from factory.services import chat_edit as ce
+
+    s = settings_for(request)
+    out = ce.revert_last(Path(s.workdir_root) / project_id)
+    out["project_id"] = project_id
+    out["preview_url"] = ce.history_payload(s.workdir_root, project_id, limit=1)["preview_url"]
+    return out
+
+
 @app.get("/api/metrics")
 def api_metrics_view() -> dict:
     """Латентность и коды ответов по эндпоинтам (in-memory, для диагностики)."""

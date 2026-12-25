@@ -722,6 +722,28 @@ class LLMClient:
             # НЕ ловим по "макет"/"conformance_criteria": они есть и в промптах
             # исполнителя/верификатора (блок утверждённого макета).
             # L50: пофайловая запись — план файлов и «напиши один файл».
+            # L82: чат-правка продукта словами. Заглушка честно правит index.html:
+            # берёт его из контекста промпта и дописывает маркер в <body>.
+            if "правка продукта словами" in low:
+                found = re.search(r"### index\.html\n```\n(.*?)\n```", prompt, re.S)
+                body = found.group(1) if found else ""
+                if body:
+                    marker = "<!-- chat-edit: L82 -->"
+                    body = (
+                        body.replace("</body>", f"{marker}\n</body>", 1)
+                        if "</body>" in body
+                        else f"{body}\n{marker}\n"
+                    )
+                return json.dumps(
+                    {
+                        "reply": "Правка внесена: в index.html добавлен маркер чат-правки.",
+                        "edits": (
+                            [{"path": "index.html", "content": body,
+                              "summary": "маркер чат-правки"}] if body else []
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
             if '"purpose"' in low:
                 return json.dumps(
                     {
