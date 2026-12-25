@@ -50,6 +50,18 @@ def _fresh_settings_cache() -> Iterator[None]:
         clear_settings_cache()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_product_journal(tmp_path, monkeypatch):
+    """Журнал продуктовых метрик (L73) в тестах — в `tmp_path`, не в рабочий `data/`.
+
+    Путь по умолчанию относительный (`data/product_events.jsonl`), а тесты,
+    которые не уводят cwd в `tmp_path`, писали бы события релизов в журнал
+    владельца: метрика фабрики считалась бы по чужим прогонам. Тест, которому
+    нужен свой путь, просто выставляет `FACTORY_PRODUCT_EVENTS_PATH` сам.
+    """
+    monkeypatch.setenv("FACTORY_PRODUCT_EVENTS_PATH", str(tmp_path / "product_events.jsonl"))
+
+
 @pytest.fixture()
 def live_deploy(monkeypatch):
     """Живой деплой для тестов, которым нужен поток ПОСЛЕ отчёта (L58).

@@ -531,6 +531,16 @@
           <div class="card"><h3><span class="dot"></span>Service health</h3><dl class="kv" id="health-kv"></dl></div>
           <div class="card"><h3><span class="dot"></span>Configuration</h3><dl class="kv" id="config-kv"></dl></div>
         </div>
+        <div class="grid cols-4" style="margin-bottom:16px">
+          <div class="card kpi"><div class="label">TTFV, median</div><div class="value" id="pm-ttfv">—</div><div class="foot" id="pm-ttfv-foot">no previews yet</div></div>
+          <div class="card kpi"><div class="label">Win rate</div><div class="value" id="pm-win">—</div><div class="foot" id="pm-win-foot">no runs recorded yet</div></div>
+          <div class="card kpi"><div class="label">Retention D7 / D30</div><div class="value" id="pm-ret">—</div><div class="foot" id="pm-ret-foot">no cohort yet</div></div>
+          <div class="card kpi"><div class="label">Paid accounts</div><div class="value" id="pm-pay">—</div><div class="foot" id="pm-pay-foot">no payments yet</div></div>
+        </div>
+        <div class="card" style="margin-bottom:16px">
+          <h3><span class="dot"></span>Product metrics (L73)</h3>
+          <dl class="kv" id="product-kv"></dl>
+        </div>
         <div class="card">
           <h3><span class="dot"></span>API latency</h3>
           <div id="metrics-summary" class="row" style="margin-bottom:12px"></div>
@@ -1125,6 +1135,65 @@ async function loadMetrics() {
   } catch (e) {
     toast("Metrics: " + e.message, "error");
   }
+  try {
+    S.product = await api("/api/product/metrics");
+    renderProductMetrics();
+  } catch (e) {
+    const kv = document.getElementById("product-kv");
+    if (kv) kv.innerHTML = "<dt>unavailable</dt><dd>" + esc(e.message) + "</dd>";
+  }
+}
+
+/* Product metrics (L73): TTFV, win rate, retention, cost, payment.
+   Unknowns stay unknown: no cohort -> "no cohort yet", not 0%. */
+function renderProductMetrics() {
+  const p = S.product;
+  if (!p) return;
+  const t = p.ttfv || {}, w = p.win_rate || {}, r = p.retention || {};
+  const c = p.cost || {}, pay = p.payment || {};
+  const d7 = r.d7 || {}, d30 = r.d30 || {};
+  const pct = v => (v === null || v === undefined) ? "—" : (Math.round(v * 1000) / 10) + "%";
+  const has = v => v !== null && v !== undefined;
+  document.getElementById("pm-ttfv").textContent =
+    t.available ? fmt(t.median_s, 1) + "s" : "—";
+  document.getElementById("pm-ttfv-foot").textContent = t.available
+    ? ("p90 " + fmt(t.p90_s, 1) + "s · max " + fmt(t.max_s, 1) + "s · n=" + fmt(t.runs, 0))
+    : "no previews yet";
+  document.getElementById("pm-win").textContent = w.available ? pct(w.rate) : "—";
+  document.getElementById("pm-win-foot").textContent = w.available
+    ? (fmt(w.released, 0) + " of " + fmt(w.runs, 0) + " runs reached release")
+    : "no runs recorded yet";
+  document.getElementById("pm-ret").textContent =
+    (d7.available || d30.available) ? (pct(d7.rate) + " / " + pct(d30.rate)) : "—";
+  document.getElementById("pm-ret-foot").textContent =
+    (d7.available ? ("D7 " + fmt(d7.retained, 0) + "/" + fmt(d7.eligible, 0)) : "D7 no cohort") +
+    " · " +
+    (d30.available ? ("D30 " + fmt(d30.retained, 0) + "/" + fmt(d30.eligible, 0)) : "D30 no cohort");
+  document.getElementById("pm-pay").textContent = pay.available ? pct(pay.rate) : "—";
+  document.getElementById("pm-pay-foot").textContent = pay.available
+    ? (fmt(pay.paid_accounts, 0) + " of " + fmt(pay.accounts, 0) + " accounts · " +
+       fmt(pay.payments, 0) + " payments")
+    : "no payments yet";
+  document.getElementById("product-kv").innerHTML = Object.entries({
+    "Cost per run": c.available
+      ? ("$" + c.avg_usd + " avg · $" + c.total_usd + " on " + c.runs + " runs")
+      : "no LLM spend yet",
+    "Cost per release": has(c.avg_per_release_usd)
+      ? ("$" + c.avg_per_release_usd + " · " + c.released + " releases")
+      : "—",
+    "Price check": c.available
+      ? (c.known
+        ? "all calls priced"
+        : (c.unpriced_requests + " calls without a known price — the sum is a lower bound"))
+      : "—",
+    "Revenue": pay.available
+      ? (fmt(pay.revenue_cents, 0) + " cents · " + fmt(pay.credits, 0) + " credits granted")
+      : "—",
+    "Events": has((p.events || {}).total)
+      ? (p.events.total + " (" + JSON.stringify(p.events.kinds || {}) + ")")
+      : "—",
+    "Snapshot": when(p.generated_at),
+  }).map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("");
 }
 
 function renderHealth() {

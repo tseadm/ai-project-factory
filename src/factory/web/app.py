@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field
 from factory.config import clear_settings_cache, get_settings, get_tenant_settings
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
-from factory.services import infra_provision
+from factory.services import infra_provision, product_metrics
 from factory.services.api_access import (
     ApiKey,
     RateLimiter,
@@ -910,9 +910,12 @@ def _run_initial(req: RunRequest) -> dict:
 def run_thread(req: RunRequest, request: Request) -> dict:
     """Запустить новый поток (ideation -> ... -> стоп на гейте)."""
     s = settings_for(request)
+    tenant = resolve_tenant(request)
     _enforce_project_quota(s, req.thread_id)
     _enforce_global_parallelism(s, req.thread_id)
     _spend_credit(request, req.thread_id)
+    # L73: старт забега — знаменатель win rate в продуктовых метриках.
+    product_metrics.record_run_started(s, req.thread_id, account=tenant)
     g = graph_for(request)
     try:
         out = g.run(req.thread_id, initial=_run_initial(req))
@@ -962,6 +965,8 @@ def run_thread_async(req: AsyncRunRequest, request: Request) -> dict:
     _enforce_project_quota(s, req.thread_id)
     _enforce_global_parallelism(s, req.thread_id)
     _spend_credit(request, req.thread_id)
+    # L73: старт забега — знаменатель win rate в продуктовых метриках.
+    product_metrics.record_run_started(s, req.thread_id, account=tenant)
     if req.webhook_url:
         ok, reason = webhook_allowed(req.webhook_url)
         if not ok:
@@ -1063,6 +1068,9 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
     _enforce_global_parallelism(s, thread_id)
     _spend_credit(request, thread_id)
     trusted = _with_trusted_gates(s)
+    # L73: секундомер TTFV — от нажатия «собрать» до живого превью.
+    t0 = time.monotonic()
+    product_metrics.record_run_started(trusted, thread_id, account=tenant)
 
     job = _jobs.create(thread_id)
 
@@ -1076,12 +1084,18 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
                 )),
             )
             deploy = qs.auto_deploy(trusted, thread_id, out or {})
+            entry = qs.preview_entry(trusted.workdir_root, thread_id)
+            if entry:
+                # L73: живой превью — первый результат продукта, это и есть TTFV.
+                product_metrics.record_preview_ready(
+                    trusted, thread_id, time.monotonic() - t0, account=tenant,
+                )
             return {
                 "thread_id": thread_id,
                 "phase": _safe_str(out.get("phase")),
                 "idea_gate_id": _safe_str(out.get("idea_gate_id")),
                 "preview_url": qs.preview_url(thread_id),
-                "preview_entry": qs.preview_entry(trusted.workdir_root, thread_id),
+                "preview_entry": entry,
                 "deploy": deploy,
             }
         finally:
@@ -1162,6 +1176,17 @@ def preview_file(project_id: str, path: str, request: Request) -> Response:
 def api_metrics_view() -> dict:
     """Латентность и коды ответов по эндпоинтам (in-memory, для диагностики)."""
     return _api_metrics.snapshot()
+
+
+@app.get("/api/product/metrics")
+def product_metrics_view(request: Request) -> dict:
+    """Продуктовые метрики (L73): TTFV, retention 7/30, win rate, себестоимость, оплата.
+
+    Инженерные метрики (`/api/metrics`, `/api/economics`) отвечают на вопрос
+    «не сломалось ли», а этот снимок — «пользуются ли этим»: где данных ещё
+    нет, там `available=false` и `null`, а не выдуманный ноль.
+    """
+    return product_metrics.snapshot(settings_for(request))
 
 
 @app.get("/api/v1/openapi.json")

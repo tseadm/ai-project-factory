@@ -16,6 +16,7 @@
   factory dce-check   — приёмка макета проекта гейтами DCE (ручной прогон)
   factory complexity  — сложность продукта: модули, связи между ними, e2e (L54)
   factory promo       — промо-ролик продукта через aicon: канал, рендер, очередь (L55)
+  factory product-metrics — продуктовые метрики: TTFV, retention, win rate, оплата (L73)
   factory mail-test   — живая проверка почтового ящика (порт + тестовое письмо)
 """
 
@@ -1278,6 +1279,26 @@ def cost(
             f"({spend.tokens} токенов){flag}"
         )
     console.print(f"\n[dim]Всего по потокам: ${sum(p.est_cost_usd for p in projects):.4f}[/dim]")
+
+
+@app.command("product-metrics")
+def product_metrics_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Продуктовые метрики (L73): TTFV, retention 7/30, win rate, себестоимость, оплата.
+
+    Читает только файлы: журнал событий `data/product_events.jsonl`, аккаунты,
+    журнал оплат и `llm_spend.json`. Ничего не запускает и денег не тратит.
+    Где данных нет, там честное «когорты нет» / «замеров нет», а не ноль.
+    """
+    from factory.services import product_metrics
+
+    snap = product_metrics.snapshot(get_settings())
+    if json_output:
+        console.print_json(json.dumps(snap, ensure_ascii=False))
+        return
+    for line in product_metrics.as_lines(snap):
+        console.print(line)
 
 
 # ------------------------------------------------------------------ listen

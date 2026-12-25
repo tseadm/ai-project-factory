@@ -41,6 +41,7 @@ from factory.services import (
     content_kit,
     lead_demo,
     niche_templates,
+    product_metrics,
     referrals,
     release,
     showcase,
@@ -2074,6 +2075,17 @@ def release_node(state: FactoryState, deps: GraphDeps) -> dict:
     except Exception as exc:  # noqa: BLE001 — шаблон не должен ронять граф
         logger.warning("template.json не записан: %s", exc)
     if report.released:
+        # Продуктовые метрики (L73): релиз в свет — числитель win rate. Пишем
+        # здесь, а не в веб-слое: релиз бывает и из CLI, и после resume.
+        try:
+            settings = getattr(getattr(deps, "llm", None), "settings", None)
+            # Только с настоящими настройками: у тестовых дабл-ов журнала нет.
+            if getattr(settings, "product_events_path", None):
+                product_metrics.record_released(
+                    settings, pid, account=str(getattr(settings, "tenant_id", "") or ""),
+                )
+        except Exception as exc:  # noqa: BLE001 — метрика не должна ронять релиз
+            logger.warning("Продуктовый релиз не записан: %s", exc)
         # Реферальная петля (L65): приглашённый дошёл до релиза — пригласивший
         # получает бесплатный забег. Начисляем один раз за приглашённого.
         try:

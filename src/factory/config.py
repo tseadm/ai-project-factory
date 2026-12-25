@@ -320,6 +320,11 @@ class Settings(BaseSettings):
     # Журнал обработанных сессий оплаты: одна сессия — одно начисление.
     # Файл общий для всех тенантов (как и accounts_path): он их и связывает.
     billing_path: Path = Path("data/billing.json")
+    # --- Продуктовые метрики (L73) ---
+    # Журнал продуктовых событий (start забега, превью, релиз): по нему считаются
+    # TTFV, win rate и retention. Файл общий для всех тенантов — как и журналы
+    # аккаунтов и оплат: метрики считаются по всей фабрике.
+    product_events_path: Path = Path("data/product_events.jsonl")
     # --- Product Hunt (Фаза 4+) ---
     # true -> гейт PUBLIC_COMMUNICATION получает unlock publish:producthunt и
     # publish_node собирает launch-пакет. У Product Hunt API v2 НЕТ mutation
@@ -451,7 +456,7 @@ class Settings(BaseSettings):
         "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
         "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
         "notion_snapshot_dir", "backup_dir", "clicks_path", "accounts_path",
-        "referrals_path", "billing_path",
+        "referrals_path", "billing_path", "product_events_path",
         mode="before",
     )
     @classmethod
