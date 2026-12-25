@@ -210,6 +210,21 @@ class IndependentVerifier(Agent):
                 file=pages[0] if pages else "",
             ))
 
+        for selector in sorted(wiring.selectors_missing)[:10]:
+            pages = wiring.selectors_missing[selector]
+            missing_tokens = ", ".join(wiring.selector_tokens.get(selector, ()))
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="JS ищет элемент по селектору, которого нет в разметке",
+                detail=(
+                    f"querySelector('{selector}') не находит ничего ни на одной странице "
+                    f"({', '.join(pages)}): в разметке нет {missing_tokens or 'этого элемента'}. "
+                    "Доска, список или форма остаются пустыми, а ошибок в консоли нет. "
+                    "Нужен тот же класс или атрибут в разметке либо поиск по существующему."
+                ),
+                file=pages[0] if pages else "",
+            ))
+
         for item in wiring.broken[:5]:
             page = item.split(" -> ")[0]
             report.findings.append(Finding(

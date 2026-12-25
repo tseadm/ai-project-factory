@@ -376,7 +376,7 @@ def test_node_modules_is_not_scanned(tmp_path: Path) -> None:
     assert report.missing == {}
 
 
-def test_as_lines_prints_the_five_answers(tmp_path: Path) -> None:
+def test_as_lines_prints_the_six_answers(tmp_path: Path) -> None:
     wd = _project(tmp_path)
     _write(
         wd, "index.html",
@@ -387,11 +387,12 @@ def test_as_lines_prints_the_five_answers(tmp_path: Path) -> None:
 
     lines = check_wiring(wd).as_lines()
 
-    assert len(lines) == 5
+    assert len(lines) == 6
     assert "страниц 1, скриптов 1" in lines[0]
     assert "add-item-btn" in lines[1]
     assert "add-item-button" in lines[2]
-    assert lines[3] == "битых ссылок на файлы: нет"
+    assert lines[3] == "селекторов без разметки: нет"
+    assert lines[4] == "битых ссылок на файлы: нет"
 
 
 # -------------------------------------------------------------- верификатор: wiring
