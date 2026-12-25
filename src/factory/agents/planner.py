@@ -14,7 +14,7 @@ from factory.domain.design import DesignSpec
 from factory.domain.idea import Idea
 from factory.domain.task import TaskGraph
 from factory.llm import LLMClient
-from factory.services import infra_provision
+from factory.services import app_scaffold, infra_provision
 from factory.services.plan_contracts import contract_feedback, repair_dependencies
 from factory.services.plan_coverage import coverage_feedback, uncovered_features
 from factory.services.product_kind import ProductKind, classify, is_app, is_mobile
@@ -175,6 +175,9 @@ class PlanningCouncil:
         # приложению фабрика сама заводит БД и ключи и отдаёт их переменными
         # окружения, поэтому план обязан опираться на них (с откатом на SQLite).
         base += infra_provision.plan_line(idea)
+        # L83: вход и БД — часть продукта, а не запись в браузере. План обязан
+        # опираться на таблицы users/sessions и роуты /api/auth/*.
+        base += app_scaffold.plan_line(idea)
         features = list(getattr(idea, "core_features", None) or [])
         if features:
             listed = "\n".join(f"   * {item}" for item in features)

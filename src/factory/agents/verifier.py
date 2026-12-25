@@ -132,6 +132,9 @@ class IndependentVerifier(Agent):
         self._check_design(report, design, design_contract)
         self._check_artifacts(report)
         self._check_wiring(report)
+        # L83: у приложения с входом должны быть настоящие пользователи и БД,
+        # а не запись в localStorage.
+        self._check_auth(report, idea)
         self._check_spec(report, idea, task_graph)
         self._check_contracts(report, task_graph, project_state)
         self._check_external(report)
@@ -251,6 +254,46 @@ class IndependentVerifier(Agent):
                 area="functional", severity="info",
                 title="Файлы лежат в проекте, но их не грузит ни одна страница",
                 detail=", ".join(wiring.orphans[:10]),
+            ))
+
+    # ---------------------------------------------------------------------- вход
+
+    def _check_auth(self, report: VerificationReport, idea: Idea | None) -> None:
+        """L83: настоящие ли в продукте вход и БД.
+
+        До L83 «аккаунт» продукта-приложения жил в `localStorage`: пароль лежал
+        в браузере, данные пропадали вместе с вкладкой, а сервер не знал
+        пользователя. Проверка смотрит смысл, а не имена файлов, поэтому годится
+        и для каркаса фабрики, и для своего кода продукта.
+        """
+        from factory.services import app_scaffold
+
+        info = app_scaffold.check_scaffold(self.workdir, idea)
+        if not info.applicable:
+            return
+        report.checks_run.append("auth:scaffold")
+
+        for path in info.plaintext:
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="Пароль пользователя хранится открытым текстом",
+                detail=(
+                    f"{path}: пароль пишется в БД как есть — при первой же утечке "
+                    "он окажется в открытом виде у всех. Нужен хеш "
+                    "(pbkdf2/bcrypt/argon2) с солью, а не колонка password."
+                ),
+                file=path,
+            ))
+
+        for gap in info.gaps:
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="У приложения нет настоящего входа и БД",
+                detail=(
+                    f"{gap}. Каркас фабрики (L83) кладёт app/db.py, app/auth.py, "
+                    "app/auth_routes.py и тест входа — их достаточно подключить."
+                ),
+                file="",
             ))
 
     # ------------------------------------------------------------------ functional

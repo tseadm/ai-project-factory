@@ -38,6 +38,7 @@ from factory.domain.strategy import StrategyReport
 from factory.domain.task import Task, TaskGraph
 from factory.graph.state import FactoryState
 from factory.services import (
+    app_scaffold,
     content_kit,
     lead_demo,
     niche_templates,
@@ -1082,6 +1083,12 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
         if state.get("design_contract") else None
     )
 
+    # L83: каркас входа и БД — часть забега, а не надежда на модель. Файлы
+    # каркаса дописываются, только если модель их не создала; написанное ею не
+    # перетирается (к готовому app/main.py подключается лишь роутер входа).
+    scaffold = app_scaffold.ensure(workdir, idea)
+    scaffold_note = scaffold.note()
+
     attempt = int(state.get("verification_attempts", 0)) + 1
     quorum = (
         min(deps.verifier_agents, deps.swarm_budget_calls)
@@ -1138,7 +1145,9 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
         "verification_passed": report.verdict == "passed",
         "phase": "verification",
         "swarm": swarm,
-        "audit_log": [f"verification attempt {attempt}: {report.verdict}"],
+        "scaffold": scaffold.as_dict(),
+        "audit_log": [f"verification attempt {attempt}: {report.verdict}"]
+        + ([f"L83 каркас входа: {scaffold_note}"] if scaffold_note else []),
     }
 
     # Авто-фикс вместо эскалации: блокирующие находки -> задачи-фиксы, поток
