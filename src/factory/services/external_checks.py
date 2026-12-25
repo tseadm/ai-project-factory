@@ -113,13 +113,20 @@ print("__PROBE__" + json.dumps(
 
 @dataclass(frozen=True)
 class ExternalCheckResult:
-    """Итог одной внешней проверки. `ran=False` — проверка не запускалась."""
+    """Итог одной внешней проверки. `ran=False` — проверка не запускалась.
+
+    `required=True` (L80) — проверка обязательна для этого продукта: её
+    отсутствие не «неприменимо», а непроверенный продукт. У веб-продукта со
+    стартовой страницей обязательна браузерная проверка: иначе белый экран и
+    мёртвые кнопки уезжают в свет с зелёным вердиктом.
+    """
 
     name: str
     ok: bool = True
     ran: bool = False
     command: str = ""
     detail: str = ""
+    required: bool = False
 
 
 def _tail(text: str, limit: int = 1200) -> str:
@@ -374,7 +381,9 @@ def check_playwright_page(
         )
     if not _has_playwright():
         return ExternalCheckResult(
-            PLAYWRIGHT_PAGE, detail="playwright не установлен — браузерная проверка не выполнялась",
+            PLAYWRIGHT_PAGE, required=True,
+            detail=("playwright не установлен — браузерная проверка не выполнялась "
+                    "(`pip install playwright && playwright install chromium`)"),
         )
     url = page.resolve().as_uri()
     command = f"playwright chromium open {page.name}"
@@ -382,8 +391,11 @@ def check_playwright_page(
     payload = _probe_payload(out)
     if payload is None:
         return ExternalCheckResult(
-            PLAYWRIGHT_PAGE, ok=True, ran=False, command=command,
-            detail=f"браузер не запустился (нет chromium?): {_tail(out, 300)}",
+            PLAYWRIGHT_PAGE, ok=True, ran=False, command=command, required=True,
+            detail=(
+                "браузер не запустился (нет chromium?): "
+                f"{_tail(out, 300)}\n`playwright install chromium`"
+            ),
         )
     problems: list[str] = []
     errors = payload.get("errors") or []

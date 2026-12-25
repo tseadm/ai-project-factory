@@ -34,6 +34,11 @@ FINDING_PENALTY = 5.0
 FINDING_PENALTY_CAP = 25.0
 DEPLOY_PENALTY = 10.0
 ESCALATION_PENALTY = 10.0
+# L80: веб-продукт со стартовой страницей, который в браузере не открывали.
+# Это не «неприменимо», а непроверенный продукт: белый экран и мёртвые кнопки
+# живут именно там, где статический CI молчит.
+UNVERIFIED_BROWSER_PENALTY = 10.0
+UNVERIFIED_BROWSER_MARK = "external:playwright_page:not-run"
 
 GRADES = ((85.0, "A"), (70.0, "B"), (55.0, "C"), (0.0, "D"))
 
@@ -183,6 +188,11 @@ def compute_quality_score(
             penalty = min(FINDING_PENALTY_CAP, FINDING_PENALTY * blocking)
             total -= penalty
             penalties.append(f"блокирующих находок {blocking} (-{penalty:.0f})")
+        if UNVERIFIED_BROWSER_MARK in {str(c) for c in parsed_report.checks_run}:
+            total -= UNVERIFIED_BROWSER_PENALTY
+            penalties.append(
+                f"браузерная проверка не выполнялась (-{UNVERIFIED_BROWSER_PENALTY:.0f})"
+            )
     if missing_features:
         notes.append("функции идеи без задач: " + ", ".join(missing_features[:5]))
     if gap_count:

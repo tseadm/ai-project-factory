@@ -30,6 +30,7 @@ from factory.domain.state import ProjectState
 from factory.domain.task import TaskGraph
 from factory.domain.verification import Finding, VerificationReport
 from factory.llm import LLMClient, StructuredOutputError
+from factory.services.dom_wiring import check_wiring
 from factory.services.external_checks import (
     DOCKER_BUILD,
     IDEMPOTENT_INIT,
@@ -130,6 +131,7 @@ class IndependentVerifier(Agent):
         self._check_functional(report, task_graph, project_state, kind)
         self._check_design(report, design, design_contract)
         self._check_artifacts(report)
+        self._check_wiring(report)
         self._check_spec(report, idea, task_graph)
         self._check_contracts(report, task_graph, project_state)
         self._check_external(report)
@@ -175,6 +177,66 @@ class IndependentVerifier(Agent):
                     detail=f"{rel}: {err}",
                     file=rel,
                 ))
+
+    # --------------------------------------------------------------------- wiring
+
+    def _check_wiring(self, report: VerificationReport) -> None:
+        """L80: связность JS и HTML — без браузера и без сети.
+
+        Живой прогон real-12: 29 проверок зелёные, качество 100/A, деплой ок,
+        а кнопка «+ Добавить позицию» в опубликованном продукте мертва —
+        `app.js` искал `#add-item-btn`, в разметке был `#add-item-button`.
+        Файлы по отдельности валидны, ломается связь; здесь она и проверяется.
+        """
+        wiring = check_wiring(self.workdir)
+        if not wiring.applicable and not wiring.broken:
+            # Ни одной страницы со скриптом и ни одной битой ссылки — сверять
+            # нечего (бэкенд, CLI, библиотека). Битая ссылка — уже дефект,
+            # даже если подключить не удалось ни один скрипт.
+            return
+        report.checks_run.append("wiring:dom")
+
+        for ident in sorted(wiring.missing)[:10]:
+            pages = wiring.missing[ident]
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="JS ищет id, которого нет в разметке",
+                detail=(
+                    f"getElementById('{ident}') не находит элемент ни на одной "
+                    f"странице ({', '.join(pages)}): обработчик не навешивается, "
+                    "кнопка или поле молчит. Нужно либо то же имя в разметке, "
+                    "либо вызов по существующему id."
+                ),
+                file=pages[0] if pages else "",
+            ))
+
+        for item in wiring.broken[:5]:
+            page = item.split(" -> ")[0]
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="Страница ссылается на файл, которого нет",
+                detail=f"{item}: на проде это 404 — страница едет без стилей или скрипта",
+                file=page,
+            ))
+
+        if wiring.unused:
+            names = sorted(wiring.unused)
+            extra = f" (и ещё {len(names) - 10})" if len(names) > 10 else ""
+            report.findings.append(Finding(
+                area="functional", severity="warning",
+                title="В разметке есть id, которые никто не использует",
+                detail=(
+                    "на них не ссылаются ни скрипты, ни CSS, ни подписи/aria: "
+                    + ", ".join(names[:10]) + extra
+                ),
+            ))
+
+        if wiring.orphans:
+            report.findings.append(Finding(
+                area="functional", severity="info",
+                title="Файлы лежат в проекте, но их не грузит ни одна страница",
+                detail=", ".join(wiring.orphans[:10]),
+            ))
 
     # ------------------------------------------------------------------ functional
 
@@ -392,6 +454,22 @@ class IndependentVerifier(Agent):
         if not self.external_checks:
             return
         for res in run_external_checks(self.workdir):
+            if res.name == PLAYWRIGHT_PAGE and res.required and not res.ran:
+                # L80: у веб-продукта стартовая страница есть, а браузер не
+                # поднялся. Раньше это тихо помечалось `:skipped` — и продукт
+                # с мёртвой кнопкой уезжал в свет с вердиктом passed.
+                report.checks_run.append(f"external:{res.name}:not-run")
+                report.findings.append(Finding(
+                    area="functional", severity="warning",
+                    title="Браузерная проверка не выполнялась",
+                    detail=(
+                        "стартовая страница продукта есть, но браузер не "
+                        "запустился: белый экран, `TypeError` в консоли и "
+                        "мёртвые кнопки остались непроверенными\n"
+                        + log_detail(res.detail or "", 600)
+                    ),
+                ))
+                continue
             report.checks_run.append(f"external:{res.name}" + ("" if res.ran else ":skipped"))
             if not res.ran or res.ok:
                 continue
