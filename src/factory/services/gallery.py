@@ -162,7 +162,7 @@ def items(workdir_root: Path | str, *, limit: int = GALLERY_LIMIT) -> list[Item]
 # --------------------------------------------------------------------- HTML
 
 
-def _page(
+def public_page(
     *,
     title: str,
     description: str,
@@ -170,7 +170,11 @@ def _page(
     canonical: str = "",
     index: bool = True,
 ) -> str:
-    """Каркас публичной страницы: мета, Open Graph, инлайновый CSS."""
+    """Каркас публичной страницы: мета, Open Graph, инлайновый CSS.
+
+    Публичный (L79): этим же каркасом собирается страница метрик — одна
+    вёрстка у всех страниц, которые видит человек из поиска.
+    """
     head = [
         "<!doctype html>",
         '<html lang="ru">',
@@ -194,15 +198,25 @@ def _page(
     return "\n".join(head + ["<body>", "  <main>", *body, "  </main>", "</body>", "</html>"]) + "\n"
 
 
-def _footer() -> list[str]:
-    return [
+def public_footer(*, with_metrics: bool = True) -> list[str]:
+    """Футер публичных страниц: одна дорога — галерея, ниши, числа, вход (L79).
+
+    `with_metrics=False` нужен самой странице метрик: ссылка на себя в её
+    футере — шум.
+    """
+    lines = [
         "    <footer>",
         '      <a href="/gallery">Галерея релизов</a>',
         '      <a href="/templates">Шаблоны ниш</a>',
+    ]
+    if with_metrics:
+        lines.append('      <a href="/metrics">Числа фабрики</a>')
+    lines.extend([
         '      <a href="/">Собрать свой продукт</a>',
         '      <a href="/login">Вход</a>',
         "    </footer>",
-    ]
+    ])
+    return lines
 
 
 def _item_html(item: Item) -> list[str]:
@@ -266,9 +280,9 @@ def render_gallery(
             f'    <p class="meta">Шаблонов ниш в каталоге: {len(niches)} '
             '(<a href="/templates">смотреть</a>)</p>'
         )
-    body.extend(_footer())
+    body.extend(public_footer())
     canonical = f"{base}/gallery" if base else ""
-    return _page(
+    return public_page(
         title=f"Галерея релизов — {BADGE}",
         description="Продукты, собранные фабрикой AI Factory: витрина, шаблон ниши и "
         "кнопка «хочу такой же».",
@@ -314,8 +328,8 @@ def render_niches(templates: list[Template], *, base_url: str = "") -> str:
             '    <p class="muted">Шаблонов пока нет: они появляются из нишевой '
             "стратегии (`NicheThesis`) релизов в свете.</p>"
         )
-    body.extend(_footer())
-    return _page(
+    body.extend(public_footer())
+    return public_page(
         title=f"Шаблоны ниш — {BADGE}",
         description="Готовые нишевые стратегии релизов AI Factory: рвы, рынок, "
         "издержки и фазы роста.",
@@ -374,8 +388,8 @@ def render_niche(template: Template) -> str:
             "Открыть продукт</a>"
         )
     body.append('    <p class="meta"><a href="/gallery">Галерея релизов</a></p>')
-    body.extend(_footer())
-    return _page(
+    body.extend(public_footer())
+    return public_page(
         title=f"{template.title} — шаблон ниши — {BADGE}",
         description=template.idea_text or template.title,
         body=body,
@@ -388,9 +402,9 @@ def render_missing() -> str:
         f'    <p class="badge">{_e(BADGE)}</p>',
         "    <h1>Шаблон не найден</h1>",
         '    <p class="muted">Такой ниши нет или продукт ещё не вышел в свет.</p>',
-        *_footer(),
+        *public_footer(),
     ]
-    return _page(
+    return public_page(
         title=f"Шаблон не найден — {BADGE}",
         description="Шаблон ниши не найден.",
         body=body,
@@ -419,6 +433,7 @@ def sitemap(
         (f"{base}/", ""),
         (f"{base}/gallery", ""),
         (f"{base}/templates", ""),
+        (f"{base}/metrics", ""),
         (f"{base}/pricing", ""),
     ]
     for item in cards_items or []:

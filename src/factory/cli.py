@@ -1503,16 +1503,43 @@ def cost(
 @app.command("product-metrics")
 def product_metrics_cmd(
     json_output: bool = typer.Option(False, "--json", help="Машинный вывод"),
+    public: bool = typer.Option(
+        False, "--public", help="То, что уходит наружу (L79): без путей и денег владельца",
+    ),
+    out: str = typer.Option(
+        "", "--out", help="Записать публичную HTML-страницу метрик в файл",
+    ),
 ) -> None:
     """Продуктовые метрики (L73): TTFV, retention 7/30, win rate, себестоимость, оплата.
 
     Читает только файлы: журнал событий `data/product_events.jsonl`, аккаунты,
     журнал оплат и `llm_spend.json`. Ничего не запускает и денег не тратит.
     Где данных нет, там честное «когорты нет» / «замеров нет», а не ноль.
-    """
-    from factory.services import product_metrics
 
-    snap = product_metrics.snapshot(get_settings())
+    `--out` пишет ту же публичную страницу «Числа фабрики», что открывается на
+    `/metrics` (L79), `--public` печатает её снимок машинно — без выручки, числа
+    аккаунтов и пути к журналу на диске.
+    """
+    from factory.services import metrics_public, product_metrics
+
+    settings = get_settings()
+    snap = product_metrics.snapshot(settings)
+    if out:
+        target = Path(out).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            metrics_public.render(
+                metrics_public.public_snapshot(snap), base_url=settings.factory_url,
+            ),
+            encoding="utf-8",
+        )
+        console.print(f"Публичная страница метрик: {target}")
+        return
+    if public:
+        console.print_json(
+            json.dumps(metrics_public.public_snapshot(snap), ensure_ascii=False),
+        )
+        return
     if json_output:
         console.print_json(json.dumps(snap, ensure_ascii=False))
         return

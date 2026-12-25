@@ -524,6 +524,8 @@ def _apply_cors(request: Request, response: Any) -> Any:
 # подпись `Stripe-Signature`, а платёжный сервер ключей наших тенантов не знает.
 _API_KEY_EXEMPT = {
     "/api/health", "/api/unsubscribe", "/api/auth/login", "/api/billing/webhook",
+    # Числа фабрики (L79): та же публичная страница /metrics, только машинно.
+    "/api/metrics/public",
 }
 # Витрина (L59–L60) — единственное, что открыто людям по определению: карточка
 # релиза, который уже в свете. Ключ тут взять неоткуда (человек пришёл по ссылке
@@ -1382,6 +1384,18 @@ def product_metrics_view(request: Request) -> dict:
     return product_metrics.snapshot(settings_for(request))
 
 
+@app.get("/api/metrics/public")
+def public_metrics_view(request: Request) -> dict:
+    """Те же числа наружу (L79): без ключа, без путей, без денег владельца.
+
+    Ровно то же, что на публичной странице `/metrics`: доли и средние, а не
+    выручка и не путь к журналу на диске фабрики.
+    """
+    from factory.services import metrics_public
+
+    return metrics_public.public_snapshot(product_metrics.snapshot(settings_for(request)))
+
+
 @app.get("/api/v1/openapi.json")
 def openapi_v1() -> dict:
     return app.openapi()
@@ -1799,6 +1813,21 @@ def _public_base(request: Request) -> str:
     if base:
         return base
     return f"{request.url.scheme}://{request.url.netloc}"
+
+
+@app.get("/metrics", response_class=HTMLResponse)
+async def metrics_page(request: Request) -> HTMLResponse:
+    """Числа фабрики наружу (L79): TTFV, win rate, retention, себестоимость, оплата.
+
+    Страница публичная и индексируемая: числа продуктовая метрика L73 уже
+    измеряет, а здесь к ним добавлена методика — чтобы им можно было верить.
+    Считается при каждом запросе из журналов фабрики, ничего не кэширует.
+    """
+    from factory.services import metrics_public
+
+    return HTMLResponse(
+        metrics_public.page(get_settings(), base_url=_public_base(request)),
+    )
 
 
 @app.get("/gallery", response_class=HTMLResponse)
