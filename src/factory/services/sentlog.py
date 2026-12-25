@@ -30,6 +30,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from factory.services import journal
 from factory.services.optout import email_domain, normalize_email
 
 logger = logging.getLogger("factory.services.sentlog")
@@ -198,7 +199,24 @@ class SentLedger:
         return result
 
     def _read(self) -> list[dict]:
-        """Записи с диска (кэш по mtime). Битый файл -> `LedgerError`."""
+        """Записи журнала. Битый файл или недоступная база -> `LedgerError`."""
+        if journal.configured():
+            # L74: в Postgres журнал общий для всех инстансов, кэша по mtime нет.
+            try:
+                raw = journal.read(journal.SENTLOG, self.path)
+            except journal.JournalUnavailable as exc:
+                raise LedgerError(str(exc)) from exc
+            raw_entries = raw.get("entries") if isinstance(raw, dict) else raw
+            if raw is None:
+                raw_entries = []
+            if not isinstance(raw_entries, list):
+                raise LedgerError(f"{self.path}: ожидался список записей")
+            self._entries = [
+                entry
+                for entry in raw_entries
+                if isinstance(entry, dict) and normalize_email(entry.get("email"))
+            ]
+            return self._entries
         if not self.path.exists():
             self._entries, self._mtime = [], None
             return []
@@ -224,10 +242,17 @@ class SentLedger:
         return self._entries
 
     def _read_or_reset(self) -> list[dict]:
-        """Записи для изменения: повреждённый файл уводим в резервную копию."""
+        """Записи для изменения: повреждённый файл уводим в резервную копию.
+
+        Недоступная база — не «повреждённый файл»: спасать в `.broken` нечего,
+        поэтому отказ уходит наверх как есть (L74) — иначе письмо записалось бы
+        в пустой журнал, которого никто не увидит.
+        """
         try:
             return list(self._read())
         except LedgerError as exc:
+            if journal.configured():
+                raise
             logger.error(
                 "Журнал отправок повреждён (%s) — файл сохранён как %s.broken",
                 exc, self.path.name,
@@ -244,6 +269,12 @@ class SentLedger:
 
     def _write(self, entries: list[dict]) -> None:
         payload = {"version": STORE_VERSION, "entries": entries}
+        if journal.configured():
+            # Fail-closed: не записалось — письмо не считается отправленным.
+            if not journal.write(journal.SENTLOG, self.path, payload):
+                raise LedgerError("журнал отправок не записан: Postgres недоступен")
+            self._entries = list(entries)
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.write_text(

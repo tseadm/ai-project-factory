@@ -433,6 +433,15 @@ class Settings(BaseSettings):
     aicon_render_timeout_seconds: float = Field(default=3600.0, gt=0)
     aicon_enqueue_timeout_seconds: float = Field(default=300.0, gt=0)
 
+    # --- Публичный инстанс: общие журналы в Postgres (L74) ---
+    # URL базы, куда переезжают журналы фабрики (аккаунты, оплаты, приглашения,
+    # клики, отписки, журнал отправок, продуктовые события). Пусто -> journals
+    # остаются файлами в data/, ровно как до L74. Задан -> и веб, и воркер видят
+    # одно состояние; при недоступной базе журнал честно отказывает (fail-closed),
+    # а не утекает в локальный файл. URL содержит пароль: он не показывается
+    # в /api/config и не пишется в логи.
+    database_url: str = ""
+
     # --- Провайдеры ---
     ollama: ProviderSettings = ProviderSettings()
     openrouter: ProviderSettings = ProviderSettings()

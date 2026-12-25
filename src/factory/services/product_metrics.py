@@ -26,7 +26,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import statistics
 from dataclasses import dataclass
@@ -34,6 +33,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from factory.services import journal
 from factory.services.billing import BillingLedger
 from factory.services.economics import SpendLedger
 
@@ -149,15 +149,8 @@ def record(
         project_id=str(project_id or "").strip()[:MAX_ID_LENGTH],
         value=round(float(value or 0.0), 3),
     )
-    path = path_of(settings)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row.as_dict(), ensure_ascii=False) + "\n")
-    except OSError as exc:
-        logger.warning("%s не записан: %s", path, exc)
-        return False
-    return True
+    # L74: журнал событий — файл или Postgres (journal.py). Метрика не бросает.
+    return journal.append_row(journal.PRODUCT_EVENTS, path_of(settings), row.as_dict())
 
 
 def record_run_started(settings: Any, project_id: str, *, account: str = "") -> bool:
@@ -181,25 +174,15 @@ def record_released(settings: Any, project_id: str, *, account: str = "") -> boo
 
 def load(settings: Any, *, limit: int = MAX_EVENTS) -> list[Event]:
     """Последние события журнала. Битые строки и неизвестные виды пропускаются."""
-    path = path_of(settings)
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+        # L74: события — файл или Postgres (journal.py).
+        rows = journal.read_rows(journal.PRODUCT_EVENTS, path_of(settings), limit)
+    except journal.JournalUnavailable as exc:
+        # Метрике недоступная база — это «данных нет», а не отказ страницы.
+        logger.warning("Продуктовые события не прочитаны: %s", exc)
         return []
-    lines = text.splitlines()
-    if limit > 0:
-        lines = lines[-limit:]
     events: list[Event] = []
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            data = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(data, dict):
-            continue
+    for data in rows:
         event = Event.from_dict(data)
         # Событие без времени или с незнакомым видом бесполезно: оно не попадает
         # ни в одну метрику, но заняло бы место в выборке.

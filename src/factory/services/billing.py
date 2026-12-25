@@ -23,9 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import logging
-import os
 import re
 import time
 from dataclasses import dataclass
@@ -33,6 +31,8 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from factory.services import journal
 
 logger = logging.getLogger(__name__)
 
@@ -304,10 +304,10 @@ class BillingLedger:
         self.path = Path(path)
 
     def _read(self) -> dict[str, Any]:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 — нет файла/битый JSON не повод падать
-            return {}
+        # L74: журнал оплат — файл или Postgres (journal.py). Включённый, но
+        # недоступный Postgres бросает JournalUnavailable: пустой журнал здесь
+        # означал бы «оплат не было» и разрешил бы начислить кредиты дважды.
+        data = journal.read(journal.BILLING, self.path)
         if not isinstance(data, dict):
             return {}
         sessions = data.get("sessions")
@@ -317,17 +317,7 @@ class BillingLedger:
         if len(sessions) > MAX_LEDGER_ENTRIES:
             ordered = sorted(sessions.items(), key=lambda kv: str(kv[1].get("granted_at") or ""))
             sessions = dict(ordered[-MAX_LEDGER_ENTRIES:])
-        payload = {"sessions": sessions}
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8",
-            )
-            os.replace(tmp, self.path)
-            return True
-        except OSError:
-            return False
+        return journal.write(journal.BILLING, self.path, {"sessions": sessions})
 
     def seen(self, session_id: str) -> bool:
         return _str(session_id) in self._read()

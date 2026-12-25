@@ -27,7 +27,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import smtplib
 import socket
@@ -37,6 +36,8 @@ from dataclasses import dataclass
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
+
+from factory.services import journal
 
 logger = logging.getLogger("factory.services.mail")
 
@@ -399,12 +400,14 @@ def load_accounts(path: str | Path = "") -> list[MailConfig]:
     if not raw:
         return []
     target = Path(raw)
-    if not target.is_file():
-        return []
+    # L74: реестр ящиков — файл или Postgres (journal.py). При недоступной базе
+    # честно работаем без пула: письма идут с ящика из окружения, дублей нет.
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        logger.warning("Реестр ящиков %s не прочитан: %s", target, exc)
+        payload = journal.read(journal.MAIL_ACCOUNTS, target)
+    except journal.JournalUnavailable as exc:
+        logger.warning("Реестр ящиков не прочитан из Postgres: %s", exc)
+        return []
+    if payload is None:
         return []
     rows = payload.get("accounts") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):

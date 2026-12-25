@@ -26,6 +26,8 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
+from factory.services import journal
+
 logger = logging.getLogger("factory.services.optout")
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -169,7 +171,24 @@ class OptOutStore:
         return None
 
     def _read(self) -> list[dict]:
-        """Записи с диска (кэш по mtime). Битый файл -> `OptOutStoreError`."""
+        """Записи журнала. Битый файл или недоступная база -> `OptOutStoreError`."""
+        if journal.configured():
+            # L74: в Postgres список общий для всех инстансов, кэша по mtime нет.
+            try:
+                raw = journal.read(journal.OPTOUT, self.path)
+            except journal.JournalUnavailable as exc:
+                raise OptOutStoreError(str(exc)) from exc
+            raw_entries = raw.get("entries") if isinstance(raw, dict) else raw
+            if raw is None:
+                raw_entries = []
+            if not isinstance(raw_entries, list):
+                raise OptOutStoreError(f"{self.path}: ожидался список записей")
+            self._entries = [
+                entry
+                for entry in raw_entries
+                if isinstance(entry, dict) and normalize_email(entry.get("email"))
+            ]
+            return self._entries
         if not self.path.exists():
             self._entries, self._mtime = [], None
             return []
@@ -195,10 +214,17 @@ class OptOutStore:
         return self._entries
 
     def _read_or_reset(self) -> list[dict]:
-        """Записи для изменения: повреждённый файл уводим в резервную копию."""
+        """Записи для изменения: повреждённый файл уводим в резервную копию.
+
+        Недоступная база — не «повреждённый файл»: отказ уходит наверх как есть
+        (L74), иначе отказ от рассылки записался бы в пустой список, которого
+        никто не прочитает.
+        """
         try:
             return list(self._read())
         except OptOutStoreError as exc:
+            if journal.configured():
+                raise
             logger.error(
                 "Список отказов повреждён (%s) — файл сохранён как %s.broken",
                 exc, self.path.name,
@@ -215,6 +241,12 @@ class OptOutStore:
 
     def _write(self, entries: list[dict]) -> None:
         payload = {"version": STORE_VERSION, "entries": entries}
+        if journal.configured():
+            # Fail-closed: отказ записи означает запрет отправки, а не тихую потерю.
+            if not journal.write(journal.OPTOUT, self.path, payload):
+                raise OptOutStoreError("список отказов не записан: Postgres недоступен")
+            self._entries = list(entries)
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.write_text(

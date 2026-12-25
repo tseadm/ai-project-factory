@@ -27,7 +27,9 @@ RUN apt-get update \
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir .
+# extra `postgres` (L74): в образе сразу есть драйвер, поэтому `docker compose up`
+# поднимает фабрику с журналами в Postgres без ручной доустановки пакетов.
+RUN pip install --no-cache-dir ".[postgres]"
 
 # Непривилегированный пользователь + каталог данных, доступный ему на запись.
 RUN useradd --create-home --shell /bin/bash factory \

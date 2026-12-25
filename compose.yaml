@@ -1,0 +1,68 @@
+# AI Project Factory — публичный инстанс одной командой (L74).
+#
+#   FACTORY_DB_PASSWORD=<пароль> docker compose up -d --build
+#   → http://127.0.0.1:8000        дашборд и API
+#   → http://127.0.0.1:8000/api/config  покажет "journal": {"backend": "postgres", …}
+#
+# Зачем это нужно. До L74 фабрика была демо для одного владельца: журналы
+# (аккаунты, оплаты, приглашения, клики, отписки, журнал отправок, продуктовые
+# события) лежали файлами в data/. Один процесс — работает; веб и воркер, а тем
+# более два инстанса за балансировщиком, видят разные файлы и дважды начисляют
+# кредиты за одну оплату. Здесь Postgres — общий носитель этих журналов.
+#
+# Честные границы (важно, чтобы не было сюрпризов):
+#   * чекпоинты LangGraph и файлы сгенерированных продуктов пока остаются на
+#     volume `factory-data` (SQLite + каталоги проектов) — их переезд в общую
+#     очередь это L75, а не этот шаг;
+#   * пароль базы берётся из FACTORY_DB_PASSWORD; значение по умолчанию
+#     «factory» годится только для локального запуска на своей машине;
+#   * ключи LLM и прочие секреты кладите в `.env` рядом с этим файлом — compose
+#     подхватит их сам, в репозиторий они не попадают.
+
+name: ai-project-factory
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: factory
+      POSTGRES_PASSWORD: ${FACTORY_DB_PASSWORD:-factory}
+      POSTGRES_DB: factory
+    volumes:
+      - factory-pg:/var/lib/postgresql/data
+    healthcheck:
+      # Фабрика стартует только после того, как база реально принимает запросы:
+      # иначе первый же /api/accounts упал бы в fail-closed отказ журнала.
+      test: ["CMD-SHELL", "pg_isready -U factory -d factory"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  factory:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      FACTORY_DATABASE_URL: postgresql://factory:${FACTORY_DB_PASSWORD:-factory}@db:5432/factory
+      FACTORY_ENV: prod
+      FACTORY_CHECKPOINT_DB_PATH: /data/checkpoints.sqlite3
+      FACTORY_WORKDIR_ROOT: /data/projects
+      FACTORY_GATES_DIR: /data/gates
+      # Публичный адрес нужен ссылкам в письмах, витринам и sitemap.xml.
+      # Пусто -> берётся адрес запроса (для локального запуска этого достаточно).
+      FACTORY_PUBLIC_URL: ${FACTORY_PUBLIC_URL:-}
+      # Ключи доступа к API и админ-ротация секретов — из .env, не из файла.
+      FACTORY_TENANT_API_KEYS: ${FACTORY_TENANT_API_KEYS:-}
+      FACTORY_ADMIN_TOKEN: ${FACTORY_ADMIN_TOKEN:-}
+      FACTORY_LLM_BACKEND: ${FACTORY_LLM_BACKEND:-stub}
+    ports:
+      - "${FACTORY_PORT:-8000}:8000"
+    volumes:
+      - factory-data:/data
+    restart: unless-stopped
+
+volumes:
+  factory-data:
+  factory-pg:

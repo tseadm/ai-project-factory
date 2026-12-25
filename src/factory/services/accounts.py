@@ -24,14 +24,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
-import os
 import re
 import secrets
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from factory.services import journal
 
 ACCOUNTS_FILE = "accounts.json"
 DEFAULT_PATH = Path("data/accounts.json")
@@ -172,10 +172,8 @@ class AccountStore:
 
     # ------------------------------------------------------------ файл
     def _read(self) -> dict[str, Any]:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 — нет файла/битый JSON не повод падать
-            return {"accounts": {}, "tokens": {}}
+        # L74: журнал аккаунтов — файл или Postgres (journal.py); разбор общий.
+        data = journal.read(journal.ACCOUNTS, self.path)
         if not isinstance(data, dict):
             return {"accounts": {}, "tokens": {}}
         accounts = data.get("accounts") if isinstance(data.get("accounts"), dict) else {}
@@ -184,16 +182,7 @@ class AccountStore:
 
     def _write(self, data: dict[str, Any]) -> bool:
         payload = {"accounts": data.get("accounts") or {}, "tokens": data.get("tokens") or {}}
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8",
-            )
-            os.replace(tmp, self.path)
-            return True
-        except OSError:
-            return False
+        return journal.write(journal.ACCOUNTS, self.path, payload)
 
     # ------------------------------------------------------------ чтение
     def list(self) -> list[Account]:

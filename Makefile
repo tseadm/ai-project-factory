@@ -15,7 +15,7 @@ PORT ?= 8000
 .DEFAULT_GOAL := help
 
 .PHONY: help install install-dev install-check lint lint-fix test smoke demo web docker-build \
-	docker-run clean
+	docker-run compose-up compose-down clean
 
 help: ## Список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -60,6 +60,12 @@ docker-build: ## Собрать образ фабрики
 
 docker-run: ## Запустить дашборд в контейнере на $(PORT) (данные в volume factory-data)
 	docker run --rm -p $(PORT):8000 -v factory-data:/data ai-project-factory:local
+
+compose-up: ## Публичный инстанс: фабрика + Postgres (журналы общие, L74)
+	FACTORY_PORT=$(PORT) docker compose up -d --build
+
+compose-down: ## Остановить публичный инстанс (данные остаются в volume'ах)
+	docker compose down
 
 clean: ## Убрать кэши и дымовые данные
 	rm -rf .smoke .pytest_cache .ruff_cache

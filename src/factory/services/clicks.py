@@ -21,14 +21,13 @@
 
 from __future__ import annotations
 
-import json
-import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from factory.services import journal
 from factory.services.showcase import valid_project_id
 
 CLICKS_FILE = "clicks.json"
@@ -100,11 +99,8 @@ def _channels(value: Any) -> dict[str, int]:
 
 
 def read_all(path: Path | str = DEFAULT_PATH) -> dict[str, dict[str, Any]]:
-    """Весь файл счётчика: `{project_id: {...}}`. Битый файл — пустой словарь."""
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 — нет файла/битый JSON не повод падать
-        return {}
+    """Весь счётчик: `{project_id: {...}}`. Битый журнал — пустой словарь (L74)."""
+    data = journal.read(journal.CLICKS, path)
     projects = data.get("projects") if isinstance(data, dict) else None
     if not isinstance(projects, dict):
         return {}
@@ -182,17 +178,8 @@ def _trim_projects(data: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]
 
 
 def _write(path: Path | str, projects: dict[str, dict[str, Any]]) -> bool:
-    """Записать файл целиком, атомарно (`tmp` + `os.replace`)."""
-    target = Path(path)
-    payload = {"projects": projects}
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, target)
-        return True
-    except OSError:
-        return False
+    """Записать счётчик целиком: файл или Postgres (L74)."""
+    return journal.write(journal.CLICKS, path, {"projects": projects})
 
 
 def clicks_line(stats: ClickStats) -> str:

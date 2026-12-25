@@ -28,13 +28,13 @@ L63 дал аккаунты и кредиты забегов, L64 — витри
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import re
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from factory.services import journal
 
 REFERRALS_FILE = "referrals.json"
 DEFAULT_PATH = Path("data/referrals.json")
@@ -253,10 +253,8 @@ class ReferralStore:
 
     # ------------------------------------------------------------ файл
     def _read(self) -> dict[str, Any]:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 — нет файла/битый JSON не повод падать
-            return {"codes": {}, "invited": {}}
+        # L74: приглашения — файл или Postgres (journal.py); разбор общий.
+        data = journal.read(journal.REFERRALS, self.path)
         if not isinstance(data, dict):
             return {"codes": {}, "invited": {}}
         codes = data.get("codes") if isinstance(data.get("codes"), dict) else {}
@@ -265,16 +263,7 @@ class ReferralStore:
 
     def _write(self, data: dict[str, Any]) -> bool:
         payload = {"codes": data.get("codes") or {}, "invited": data.get("invited") or {}}
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8",
-            )
-            os.replace(tmp, self.path)
-            return True
-        except OSError:
-            return False
+        return journal.write(journal.REFERRALS, self.path, payload)
 
     # ------------------------------------------------------------ коды
     def code_for(self, slug: str) -> str:
