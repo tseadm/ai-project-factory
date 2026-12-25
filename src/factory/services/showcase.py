@@ -194,6 +194,18 @@ def remix_source(project_id: str) -> str:
     return f"{REMIX_PREFIX}:{pid}"
 
 
+def remix_url(project_id: str) -> str:
+    """Адрес входа «сделай такой же»: `/?remix=<id>` — основной вход SPA (L71).
+
+    Галерея, каталог шаблонов и витрина ведут по одному и тому же адресу: SPA
+    открывает быстрый старт с готовой идеей и источником `remix:<id>`. Для
+    негодного id адреса нет — лучше пустая ссылка, чем форма с чужого имени.
+    """
+    if not remix_source(project_id):
+        return ""
+    return f"/?remix={str(project_id).strip()}"
+
+
 def is_remix(idea_source: Any) -> bool:
     """Пришла ли идея с витрины чужого релиза."""
     return str(idea_source or "").split(":")[0] == REMIX_PREFIX

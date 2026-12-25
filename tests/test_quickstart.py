@@ -360,3 +360,54 @@ def test_quickstart_run_is_decided_by_the_policy(client, live_deploy):
     for g in gates:
         if g["gate_type"] in human_only:
             assert g["status"] == "pending"
+
+
+def test_quickstart_carries_the_remix_source(client, live_deploy):
+    """«Сделай такой же» из галереи приходит в быстрый старт с источником (L71)."""
+    r = client.post("/api/quickstart", json={
+        "idea": "Кофейная подписка. Три тарифа и форма заявки.",
+        "thread_id": "qs-remix",
+        "remix_of": "src-1",
+    })
+    assert r.status_code == 202
+    job_id = r.json()["job_id"]
+
+    job: dict = {}
+    for _ in range(120):
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] in ("done", "error"):
+            break
+        time.sleep(0.25)
+    assert job["status"] == "done", job
+
+    gates = client.get("/api/gates", params={"project_id": "qs-remix"}).json()["gates"]
+    idea = next(g for g in gates if g["gate_type"] == "idea_approval")
+    assert idea["context"]["source"] == "owner"
+    assert idea["context"]["remix_of"] == "src-1"
+    st = client.get("/api/threads/qs-remix").json()
+    assert st["idea_source"] == "remix:src-1"
+
+
+def test_quickstart_drops_a_bogus_remix_source(client, live_deploy):
+    """Негодный id источника — не ремейк: забег идёт как своя идея."""
+    r = client.post("/api/quickstart", json={
+        "idea": "Кофейная подписка",
+        "thread_id": "qs-remix-bad",
+        "remix_of": "../etc/passwd",
+    })
+    assert r.status_code == 202
+    job_id = r.json()["job_id"]
+
+    job: dict = {}
+    for _ in range(120):
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] in ("done", "error"):
+            break
+        time.sleep(0.25)
+    assert job["status"] == "done", job
+
+    gates = client.get("/api/gates", params={"project_id": "qs-remix-bad"}).json()["gates"]
+    idea = next(g for g in gates if g["gate_type"] == "idea_approval")
+    assert "remix_of" not in idea["context"]
+    st = client.get("/api/threads/qs-remix-bad").json()
+    assert st["idea_source"] == "owner"

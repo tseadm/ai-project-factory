@@ -393,6 +393,19 @@ def test_items_carry_template_slug(workdir):
     assert by_id["p-1"].as_dict()["template"] == "kofeynaya-podpiska-coffee-club"
 
 
+def test_item_carries_the_remix_entry(workdir):
+    """Карточка галереи знает свой адрес входа «сделай такой же» (L71)."""
+    _publish(workdir, "p-1")
+    item = gallery.items(workdir)[0]
+    assert item.remix_url == "/?remix=p-1"
+    assert item.as_dict()["remix_url"] == "/?remix=p-1"
+
+
+def test_item_without_a_valid_id_has_no_remix_entry():
+    """Негодный id — пустая ссылка, а не форма с чужого имени."""
+    assert gallery.Item(project_id="../etc", title="Продукт").remix_url == ""
+
+
 def test_item_as_line_shows_template_and_url(workdir):
     _publish(workdir, "p-1")
     item = gallery.items(workdir)[0]
@@ -424,6 +437,22 @@ def test_render_gallery_shows_remix_and_template_links(workdir):
     assert "Хочу такой же" in html
     assert "/t/kofeynaya-podpiska-coffee-club" in html
     assert "Шаблон ниши" in html
+
+
+def test_render_gallery_remix_is_the_only_primary_button(workdir):
+    """«Хочу такой же» — кнопка, а не четвёртая ссылка в строке `meta` (L71)."""
+    _publish(workdir, "p-1")
+    html = gallery.render_gallery(gallery.items(workdir))
+    assert '<a class="cta" href="/?remix=p-1">Хочу такой же</a>' in html
+    assert html.count("/?remix=p-1") == 1
+    assert '<p class="meta"><a href="/p/p-1">Витрина</a>' in html
+
+
+def test_render_gallery_tells_what_the_button_does(workdir):
+    """Человек с поиска должен понять кнопку без чтения кода витрины."""
+    _publish(workdir, "p-1")
+    html = gallery.render_gallery(gallery.items(workdir))
+    assert "Кнопка «Хочу такой же» открывает быстрый старт с готовой идеей" in html
 
 
 def test_render_gallery_shows_the_live_product(workdir):
@@ -471,6 +500,13 @@ def test_render_niches_lists_templates(workdir):
     assert "/t/kofeynaya-podpiska-coffee-club" in html
     assert "Аудитория: кофейни и офисы" in html
     assert "/?remix=p-1" in html
+
+
+def test_render_niches_remix_is_a_button(workdir):
+    _publish(workdir, "p-1")
+    html = gallery.render_niches(gallery.niche_catalog(workdir))
+    assert '<a class="cta" href="/?remix=p-1">Собрать такой же</a>' in html
+    assert html.count("/?remix=p-1") == 1
 
 
 def test_render_niches_empty_state():

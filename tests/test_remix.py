@@ -94,6 +94,16 @@ def test_remix_source_rejects_bad_ids(bad):
     assert showcase.remix_source(bad) == ""
 
 
+def test_remix_url_is_the_single_entry_of_the_loop():
+    """Галерея, шаблоны и витрина ведут по одному адресу (L71)."""
+    assert showcase.remix_url("src-1") == "/?remix=src-1"
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "../etc", "a/b", "проект"])
+def test_remix_url_rejects_bad_ids(bad):
+    assert showcase.remix_url(bad) == ""
+
+
 def test_is_remix_reads_the_prefix():
     assert showcase.is_remix("remix:src-1") is True
     assert showcase.is_remix("owner") is False
@@ -298,6 +308,7 @@ def test_showcase_json_serves_released_with_idea(client, workdir):
     assert data["title"] == "Кофейная подписка"
     assert data["remix_idea"] == REMIX_IDEA
     assert data["live_url"] == "https://coffee.example"
+    assert data["remix_url"] == "/?remix=api-1"
 
 
 def test_showcase_json_hides_unreleased(client, workdir):
@@ -396,15 +407,34 @@ def test_cli_run_remix_without_release_fails(env):
 # ------------------------------------------------------------------ SPA
 
 
-def test_spa_form_has_idea_field_and_remix():
-    page = (
+def _spa() -> str:
+    return (
         Path(__file__).resolve().parents[1] / "src" / "factory" / "web" / "static" / "index.html"
     ).read_text(encoding="utf-8")
+
+
+def test_spa_form_has_idea_field_and_remix():
+    page = _spa()
     assert 'id="run-idea"' in page
     assert 'id="run-remix"' in page
     assert "remix_of" in page
     assert "/api/showcase/" in page
     assert "prefillRemix" in page
+
+
+def test_spa_quickstart_prefills_the_idea_and_keeps_the_source():
+    """«Сделай такой же» ведёт в быстрый старт, а не в пустую форму (L71)."""
+    page = _spa()
+    assert 'id="qs-idea"' in page
+    assert 'id="qs-remix"' in page
+    prefill = page.split("async function prefillRemix")[1].split("async function runThread")[0]
+    assert 'document.getElementById("qs-idea").value = idea' in prefill
+    assert 'qsBox.dataset.remix = card.project_id' in prefill
+    assert 'href="/gallery"' in prefill
+    quick = page.split("async function runQuickStart")[1].split("async function pollJob")[0]
+    assert 'getElementById("qs-remix").dataset.remix' in quick
+    assert "remix_of: remixOf" in quick
+    assert "body: JSON.stringify(payload)" in quick
 
 
 def test_showcase_json_is_plain_json(client, workdir):

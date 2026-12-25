@@ -1548,7 +1548,9 @@ async def showcase_card(project_id: str) -> dict:
 
     Публично ровно то же, что уже открыто на `/p/<project_id>` — и только для
     релиза в свете; иначе 404, чтобы по этому адресу нельзя было перебрать
-    чужие проекты. `remix_idea` — текст идеи, которым форма предзаполняется.
+    чужие проекты. `remix_idea` — текст идеи, которым форма предзаполняется,
+    `remix_url` — адрес того же входа `/?remix=<id>`, что и на карточке
+    галереи (L71): у витрины, галереи и каталога шаблонов один и тот же вход.
     """
     from factory.services import showcase as showcase_service
 
@@ -1557,6 +1559,7 @@ async def showcase_card(project_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Релиз не найден")
     data = card.as_dict()
     data["remix_idea"] = showcase_service.remix_idea(card)
+    data["remix_url"] = showcase_service.remix_url(project_id)
     return data
 
 

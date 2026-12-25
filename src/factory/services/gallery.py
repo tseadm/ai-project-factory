@@ -25,7 +25,7 @@ from typing import Any
 
 from factory.services import niche_templates
 from factory.services.niche_templates import PHASE_NAMES, Template
-from factory.services.showcase import BADGE, Card, is_public, read_card
+from factory.services.showcase import BADGE, Card, is_public, read_card, remix_url
 
 # Потолок галереи: страница-список не должна расти бесконечно (SEO-мусор).
 GALLERY_LIMIT = 200
@@ -60,6 +60,7 @@ th { color: #7cc4ff; font-weight: 600; }
 .cta { display: inline-block; margin: 22px 12px 0 0; padding: 12px 22px;
   border-radius: 10px; background: #2f81f7; color: #ffffff; text-decoration: none;
   font-weight: 600; }
+.cards .cta { margin: 6px 0 10px; padding: 10px 18px; font-size: 15px; }
 .muted { color: #7d8b9a; font-size: 15px; line-height: 1.5; }
 footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid #1f2937;
   display: flex; gap: 16px; flex-wrap: wrap; font-size: 14px; }
@@ -89,6 +90,11 @@ class Item:
     built_at: str = ""
     template: str = ""
 
+    @property
+    def remix_url(self) -> str:
+        """Вход «сделай такой же» в SPA: идея подставлена, источник — этот релиз (L71)."""
+        return remix_url(self.project_id)
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "project_id": self.project_id,
@@ -97,6 +103,7 @@ class Item:
             "live_url": self.live_url,
             "built_at": self.built_at,
             "template": self.template,
+            "remix_url": self.remix_url,
         }
 
     def as_line(self) -> str:
@@ -199,21 +206,30 @@ def _footer() -> list[str]:
 
 
 def _item_html(item: Item) -> list[str]:
-    links = [f'<a href="/p/{_e(item.project_id)}">Витрина</a>']
-    if item.live_url:
-        links.append(
-            f'<a href="{_e(item.live_url)}" rel="noopener">Открыть продукт</a>'
-        )
-    links.append(f'<a href="/?remix={_e(item.project_id)}">Хочу такой же</a>')
-    if item.template:
-        links.append(f'<a href="/t/{_e(item.template)}">Шаблон ниши</a>')
+    """Карточка галереи: «Хочу такой же» — главная кнопка, остальное справка (L71).
+
+    До L71 кнопка ремейка стояла четвёртой ссылкой в строке `meta` наравне с
+    витриной и шаблоном: человек с поиска видел список и не понимал, что с ним
+    делать. Теперь вход один — быстрый старт SPA с готовой идеей и источником.
+    """
     lines = [
         "    <li>",
         f'      <h2><a href="/p/{_e(item.project_id)}">{_e(item.title)}</a></h2>',
     ]
     if item.description:
         lines.append(f"      <p>{_e(item.description)}</p>")
-    lines.append(f'      <p class="meta">{"".join(links)}</p>')
+    links = [f'<a href="/p/{_e(item.project_id)}">Витрина</a>']
+    if item.live_url:
+        links.append(
+            f'<a href="{_e(item.live_url)}" rel="noopener">Открыть продукт</a>'
+        )
+    if item.template:
+        links.append(f'<a href="/t/{_e(item.template)}">Шаблон ниши</a>')
+    remix = item.remix_url
+    if remix:
+        lines.append(f'      <p><a class="cta" href="{_e(remix)}">Хочу такой же</a></p>')
+    if links:
+        lines.append(f'      <p class="meta">{"".join(links)}</p>')
     lines.append("    </li>")
     return lines
 
@@ -232,7 +248,8 @@ def render_gallery(
         "    <h1>Галерея релизов</h1>",
         '    <p class="lead">Продукты, которые фабрика уже вывела в свет. Любой можно '
         "открыть и заказать такой же — вместе с нишевой стратегией, из которой он "
-        "вырос.</p>",
+        "вырос. Кнопка «Хочу такой же» открывает быстрый старт с готовой идеей: "
+        "текст можно поправить, источник забега останется за этим релизом.</p>",
     ]
     if cards_items:
         body.append('    <ul class="cards">')
@@ -269,10 +286,10 @@ def _niche_card(template: Template) -> list[str]:
         lines.append(f"      <p>Аудитория: {_e(template.audience)}</p>")
     if template.moats:
         lines.append(f"      <p>Рвы: {_e('; '.join(template.moats[:3]))}</p>")
-    lines.append(
-        f'      <p class="meta">Балл ниши: {template.score:.2f}'
-        f'<a href="/?remix={_e(template.project_id)}">Собрать такой же</a></p>'
-    )
+    remix = remix_url(template.project_id)
+    if remix:
+        lines.append(f'      <p><a class="cta" href="{_e(remix)}">Собрать такой же</a></p>')
+    lines.append(f'      <p class="meta">Балл ниши: {template.score:.2f}</p>')
     lines.append("    </li>")
     return lines
 

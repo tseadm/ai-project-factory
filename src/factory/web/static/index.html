@@ -431,6 +431,9 @@
 
         <div class="card" style="margin-bottom:18px">
           <h3><span class="dot"></span>Quick start — one idea, one field</h3>
+          <div class="banner" id="qs-remix" style="display:none;margin-bottom:12px" data-remix="">
+            <span>ⓘ</span><span id="qs-remix-text"></span>
+          </div>
           <label class="field">What are we building?
             <textarea id="qs-idea" rows="2" placeholder="A booking page for a barbershop with WhatsApp reminders"></textarea>
           </label>
@@ -1522,23 +1525,32 @@ function gateCardMini(g) {
 
 /* ------------------------------------------------------------------ actions */
 
-/* Remix (L60): another release's showcase leads here — /?remix=<project_id>.
-   The card comes from the public /api/showcase/<id>, the idea is prefilled into the form,
-   and the thread source becomes remix:<id>. The text can be edited. */
+/* Remix (L60, L71): another release's showcase or gallery card leads here — /?remix=<project_id>.
+   The card comes from the public /api/showcase/<id>, the idea is prefilled into both forms,
+   and the run source becomes remix:<id>. Quick start is the main entry: one field, one button.
+   The text can be edited. */
 async function prefillRemix() {
   const remix = new URLSearchParams(location.search).get("remix");
   if (!remix) return;
   try {
     const card = await api("/api/showcase/" + encodeURIComponent(remix));
     const idea = card.remix_idea || card.title || "";
+    const note = "Remix of the release <b>" + esc(card.title) + "</b> — the idea is prefilled, edit it as you like. " +
+      '<a href="/p/' + encodeURIComponent(card.project_id) + '" target="_blank">Open the showcase</a>';
+    /* Quick start: the same idea and source, one field (L71). */
+    document.getElementById("qs-idea").value = idea;
+    const qsBox = document.getElementById("qs-remix");
+    qsBox.dataset.remix = card.project_id;
+    qsBox.style.display = "";
+    document.getElementById("qs-remix-text").innerHTML =
+      note + ' · <a href="/gallery" target="_blank">More releases</a>';
+    /* Classic run form: same idea, thread id and source (L60). */
     document.getElementById("run-idea").value = idea;
     document.getElementById("run-thread").value = "remix-" + card.project_id;
     const box = document.getElementById("run-remix");
     box.dataset.remix = card.project_id;
     box.style.display = "";
-    document.getElementById("run-remix-text").innerHTML =
-      "Remix of the release <b>" + esc(card.title) + "</b> — the idea is prefilled, edit it as you like. " +
-      '<a href="/p/' + encodeURIComponent(card.project_id) + '" target="_blank">Open the showcase</a>';
+    document.getElementById("run-remix-text").innerHTML = note;
     setView("overview");
   } catch (e) {
     toast("Remix: " + e.message, "error");
@@ -1586,6 +1598,9 @@ async function runThread() {
 async function runQuickStart() {
   const idea = (document.getElementById("qs-idea").value || "").trim();
   if (!idea) { toast("Describe the idea in a few words", "error"); return; }
+  /* A remix keeps its source: the run is marked remix:<id> (L71). */
+  const remixOf = document.getElementById("qs-remix").dataset.remix || "";
+  const payload = remixOf ? { idea, remix_of: remixOf } : { idea };
   const btn = document.querySelector('[data-action="quickstart"]');
   const old = btn.textContent;
   btn.disabled = true;
@@ -1596,7 +1611,7 @@ async function runQuickStart() {
     const res = await api("/api/quickstart", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idea }),
+      body: JSON.stringify(payload),
     });
     toast("Quick start: " + res.thread_id, "ok");
     box.style.display = "";
