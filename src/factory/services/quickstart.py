@@ -17,6 +17,10 @@ human-in-the-loop целиком и запрещён в prod. Доверенны
   можно показать в браузере и по каким путям;
 * авто-деплой (`auto_deploy`) — если продукт вышел в свет, деплой идёт сам, без
   ожидания кнопки; без токена хостинга — честный `skipped`, а не выдуманный URL.
+
+С L86 к превью добавился черновик-обещание (`first_paint`): пока продукт не
+собран, по тому же адресу показывается страница из слов идеи. Что показывать
+сейчас, решает `preview_view` — настоящий продукт всегда главнее черновика.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from factory.services import first_paint
 from factory.services.permissions import TRUSTED_ALWAYS_HUMAN, TRUSTED_AUTO_GATES
 
 logger = logging.getLogger("factory.quickstart")
@@ -99,6 +104,21 @@ def preview_entry(workdir_root: Path | str, project_id: str) -> str:
         if (root / rel).is_file():
             return rel
     return ""
+
+
+def preview_view(workdir_root: Path | str, project_id: str) -> dict[str, Any]:
+    """Что сейчас показывать по адресу превью: продукт, черновик или ничего (L86).
+
+    Порядок важен и он же — честность: настоящий продукт главнее черновика.
+    Как только появился вход (`preview_entry`), обещание больше не показывают,
+    даже если файл черновика ещё не успели снять.
+    """
+    entry = preview_entry(workdir_root, project_id)
+    if entry:
+        return {"kind": "product", "entry": entry, "url": preview_url(project_id)}
+    if first_paint.has_draft(workdir_root, project_id):
+        return {"kind": "draft", "entry": "", "url": preview_url(project_id)}
+    return {"kind": "none", "entry": "", "url": ""}
 
 
 def preview_asset(workdir_root: Path | str, project_id: str, rel: str) -> Path | None:

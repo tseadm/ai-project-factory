@@ -114,7 +114,7 @@ def _execute_quickstart(
     settings: Any,
 ) -> dict[str, Any]:
     """Забег быстрого старта в воркере: граф -> авто-деплой -> превью -> TTFV."""
-    from factory.services import product_metrics
+    from factory.services import first_paint, product_metrics
     from factory.services import quickstart as qs
 
     base = settings if settings is not None else _settings_for(tenant)
@@ -126,6 +126,8 @@ def _execute_quickstart(
             deploy = qs.auto_deploy(trusted, run.thread_id, out)
             entry = qs.preview_entry(trusted.workdir_root, run.thread_id)
             if entry:
+                # L86: настоящий продукт собран — обещание-черновик снимаем.
+                first_paint.retire_draft(trusted.workdir_root, run.thread_id)
                 # Секундомер TTFV идёт от постановки в очередь: забег ждал в ней
                 # вместе с остальными, и честное время «нажал → увидел» включает это.
                 product_metrics.record_preview_ready(

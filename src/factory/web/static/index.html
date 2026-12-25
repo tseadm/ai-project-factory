@@ -1739,7 +1739,10 @@ async function runQuickStart() {
         ' · live preview <a href="' + esc(res.preview_url) + '" target="_blank">' +
         esc(res.preview_url) + '</a>';
     };
-    show(" is being built");
+    /* L86: the draft page opens the same URL right away — the real build
+       replaces it at that address, no reload of the app is needed. */
+    show(res.draft ? " — draft preview is up, the real build is on its way"
+                   : " is being built");
     const job = await pollJob(res.job_id);
     const r = (job && job.result) || {};
     if (job && job.status === "error") show(" failed: " + (job.error || "unknown error"));

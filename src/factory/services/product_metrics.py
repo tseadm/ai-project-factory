@@ -7,6 +7,9 @@
 
 * **TTFV** (time to first value) — сколько секунд от ввода идеи до живого
   превью: `run_started` → `preview_ready`, пишет `POST /api/quickstart`;
+* **первый пиксель** (L86) — сколько секунд до черновика превью: забег идёт
+  минутами, а слова идеи видны сразу, поэтому `first_paint` меряется отдельно
+  и рядом с TTFV, а не вместо него;
 * **retention 7/30** — доля аккаунтов, вернувшихся на 7-й (30-й) день или
   позже; активность — любой продуктовый забег, оплата или вход;
 * **win rate** — доля забегов, дошедших до релиза в свет
@@ -49,7 +52,9 @@ DEFAULT_BILLING_PATH = "data/billing.json"
 RUN_STARTED = "run_started"
 PREVIEW_READY = "preview_ready"
 RELEASED = "released"
-KINDS = (RUN_STARTED, PREVIEW_READY, RELEASED)
+# L86: первый пиксель — черновик превью, который фабрика пишет сразу.
+FIRST_PAINT = "first_paint"
+KINDS = (RUN_STARTED, PREVIEW_READY, RELEASED, FIRST_PAINT)
 
 # Сколько последних строк журнала читаем: файл растёт построчно, а метрике
 # нужен свежий срез, а не вся история с самого начала.
@@ -167,6 +172,15 @@ def record_preview_ready(
     )
 
 
+def record_first_paint(
+    settings: Any, project_id: str, seconds: float, *, account: str = "",
+) -> bool:
+    """Черновик превью записан (L86): `seconds` — от нажатия до первого пикселя."""
+    return record(
+        settings, FIRST_PAINT, account=account, project_id=project_id, value=seconds,
+    )
+
+
 def record_released(settings: Any, project_id: str, *, account: str = "") -> bool:
     """Продукт вышел в свет (вердикт `release_node`) — числитель win rate."""
     return record(settings, RELEASED, account=account, project_id=project_id)
@@ -194,9 +208,9 @@ def load(settings: Any, *, limit: int = MAX_EVENTS) -> list[Event]:
 # ------------------------------------------------------------------ расчёты
 
 
-def ttfv(events: list[Event]) -> dict[str, Any]:
-    """Время от ввода идеи до живого превью: медиана, p90, максимум."""
-    samples = sorted(e.value for e in events if e.kind == PREVIEW_READY and e.value > 0)
+def _duration(kind: str, events: list[Event]) -> dict[str, Any]:
+    """Медиана, p90 и максимум секунд по событиям одного вида."""
+    samples = sorted(e.value for e in events if e.kind == kind and e.value > 0)
     if not samples:
         return {
             "runs": 0,
@@ -213,6 +227,16 @@ def ttfv(events: list[Event]) -> dict[str, Any]:
         "max_s": round(samples[-1], 2),
         "available": True,
     }
+
+
+def ttfv(events: list[Event]) -> dict[str, Any]:
+    """Время от ввода идеи до живого превью: медиана, p90, максимум."""
+    return _duration(PREVIEW_READY, events)
+
+
+def first_paint(events: list[Event]) -> dict[str, Any]:
+    """Время до черновика превью (L86): честный замер «сколько ждать пикселя»."""
+    return _duration(FIRST_PAINT, events)
 
 
 def win_rate(events: list[Event]) -> dict[str, Any]:
@@ -394,6 +418,7 @@ def snapshot(settings: Any, *, now: datetime | None = None) -> dict[str, Any]:
     return {
         "generated_at": moment.isoformat(timespec="seconds"),
         "ttfv": ttfv(events),
+        "first_paint": first_paint(events),
         "win_rate": win_rate(events),
         "retention": retention(events, accounts, extra_activity=extra, now=moment),
         "cost": cost(settings, events),
@@ -413,6 +438,7 @@ def snapshot(settings: Any, *, now: datetime | None = None) -> dict[str, Any]:
 def as_lines(snap: dict[str, Any]) -> list[str]:
     """Снимок строками для CLI и лога: без нулей вместо неизвестности."""
     ttfv_block = snap.get("ttfv") or {}
+    paint_block = snap.get("first_paint") or {}
     win = snap.get("win_rate") or {}
     ret = snap.get("retention") or {}
     cost_block = snap.get("cost") or {}
@@ -425,6 +451,14 @@ def as_lines(snap: dict[str, Any]) -> list[str]:
         )
     else:
         lines.append("TTFV: замеров нет — быстрый старт ещё не показал превью")
+    if paint_block.get("available"):
+        lines.append(
+            f"Первый пиксель: медиана {paint_block.get('median_s')} c, "
+            f"p90 {paint_block.get('p90_s')} c, максимум {paint_block.get('max_s')} c "
+            f"(замеров {paint_block.get('runs')})",
+        )
+    else:
+        lines.append("Первый пиксель: замеров нет — черновик превью ещё не записан")
     if win.get("available"):
         lines.append(
             f"Win rate: {win.get('released')} из {win.get('runs')} забегов дошли до релиза "

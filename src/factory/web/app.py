@@ -44,6 +44,7 @@ from factory.config import clear_settings_cache, get_settings, get_tenant_settin
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
 from factory.services import (
+    first_paint,
     infra_pool,
     infra_provision,
     journal,
@@ -1233,6 +1234,14 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
     # L73: секундомер TTFV — от нажатия «собрать» до живого превью.
     t0 = time.monotonic()
     product_metrics.record_run_started(trusted, thread_id, account=tenant)
+    # L86: первый пиксель — черновик превью пишется сразу, до всякого графа и
+    # до очереди. Детерминированно, без LLM: владелец видит свои слова по
+    # адресу превью через миллисекунды, а не через минуты забега.
+    draft = first_paint.write_draft(trusted.workdir_root, thread_id, idea)
+    if draft is not None:
+        product_metrics.record_first_paint(
+            trusted, thread_id, time.monotonic() - t0, account=tenant,
+        )
 
     # L75: очередь включена — забег быстрого старта тоже уходит в общую очередь.
     # Воркер повторит весь путь: граф, авто-деплой, превью и секундомер TTFV.
@@ -1260,6 +1269,7 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
             "status": "queued",
             "queue": "postgres",
             "preview_url": qs.preview_url(thread_id),
+            "draft": bool(draft),
             "gates": qs.trusted_profile(trusted),
             "status_url": f"/api/jobs/{run.run_id}",
             "events_url": f"/api/jobs/{run.run_id}/events",
@@ -1281,6 +1291,8 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
                 deploy = qs.auto_deploy(trusted, thread_id, out or {})
                 entry = qs.preview_entry(trusted.workdir_root, thread_id)
                 if entry:
+                    # L86: настоящий продукт собран — обещание-черновик снимаем.
+                    first_paint.retire_draft(trusted.workdir_root, thread_id)
                     # L73: живой превью — первый результат продукта, это и есть TTFV.
                     product_metrics.record_preview_ready(
                         trusted, thread_id, time.monotonic() - t0, account=tenant,
@@ -1302,6 +1314,7 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
         "thread_id": thread_id,
         "status": "queued",
         "preview_url": qs.preview_url(thread_id),
+        "draft": bool(draft),
         "gates": qs.trusted_profile(trusted),
         "status_url": f"/api/jobs/{job.job_id}",
         "events_url": f"/api/jobs/{job.job_id}/events",
@@ -1310,16 +1323,21 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
 
 @app.get("/api/quickstart/{project_id}")
 def quickstart_status(project_id: str, request: Request) -> dict:
-    """Готов ли живой превью быстрого старта: какой файл показываем (L69)."""
+    """Готов ли живой превью быстрого старта: какой файл показываем (L69).
+
+    С L86 различает три состояния: продукт собран (`ready`), показан черновик
+    (`draft`) или ничего нет. Адрес превью непустой в первых двух случаях.
+    """
     from factory.services import quickstart as qs
 
     s = settings_for(request)
-    entry = qs.preview_entry(s.workdir_root, project_id)
+    view = qs.preview_view(s.workdir_root, project_id)
     return {
         "project_id": project_id,
-        "ready": bool(entry),
-        "entry": entry,
-        "preview_url": qs.preview_url(project_id) if entry else "",
+        "ready": view["kind"] == "product",
+        "entry": view["entry"],
+        "draft": view["kind"] == "draft",
+        "preview_url": view["url"],
         "gates": qs.trusted_profile(_with_trusted_gates(s)),
     }
 
@@ -1341,14 +1359,22 @@ def _preview_missing(project_id: str) -> str:
 
 @app.get("/preview/{project_id}")
 def preview_root(project_id: str, request: Request) -> Response:
-    """Живой превью продукта в браузере (L69): вход — redirect на файл."""
+    """Живой превью продукта в браузере (L69): вход — redirect на файл.
+
+    С L86, пока продукта нет, по этому же адресу показывается черновик из слов
+    идеи (`first_paint`): владелец видит обещание за миллисекунды. Черновик
+    устаревает (`STALE_SECONDS`) и не отдаётся вместо продукта — тогда снова
+    честная страница «ещё не собрано».
+    """
     from factory.services import quickstart as qs
 
     s = settings_for(request)
-    entry = qs.preview_entry(s.workdir_root, project_id)
-    if not entry:
-        return HTMLResponse(_preview_missing(project_id), status_code=404)
-    return RedirectResponse(url=f"/preview/{project_id}/{entry}", status_code=307)
+    view = qs.preview_view(s.workdir_root, project_id)
+    if view["kind"] == "product":
+        return RedirectResponse(url=f"/preview/{project_id}/{view['entry']}", status_code=307)
+    if view["kind"] == "draft":
+        return HTMLResponse(first_paint.read_draft(s.workdir_root, project_id))
+    return HTMLResponse(_preview_missing(project_id), status_code=404)
 
 
 @app.get("/preview/{project_id}/{path:path}")
