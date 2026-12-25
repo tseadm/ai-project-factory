@@ -18,6 +18,7 @@
   factory promo       — промо-ролик продукта через aicon: канал, рендер, очередь (L55)
   factory product-metrics — продуктовые метрики: TTFV, retention, win rate, оплата (L73)
   factory worker      — воркер очереди забегов: сколько воркеров — столько забегов (L75)
+  factory infra pool  — пул готовых доступов продукту: «всё включено» без токенов (L77)
   factory mail-test   — живая проверка почтового ящика (порт + тестовое письмо)
 """
 
@@ -60,6 +61,12 @@ account_app = typer.Typer(help="Аккаунты, ключи и кредиты �
 app.add_typer(account_app, name="account")
 referral_app = typer.Typer(help="Реферальная петля: приглашения и бесплатные забеги (L65).")
 app.add_typer(referral_app, name="referral")
+infra_app = typer.Typer(help="Инфраструктура продуктов-приложений: БД и ключи (L72/L77).")
+app.add_typer(infra_app, name="infra")
+infra_pool_app = typer.Typer(
+    help="Пул готовых доступов, которые фабрика выдаёт продукту с первой минуты (L77)."
+)
+infra_app.add_typer(infra_pool_app, name="pool")
 
 console = Console()
 
@@ -907,6 +914,116 @@ def worker(
             str(item.get("gate_id") or item.get("error") or ""),
         )
     console.print(table)
+
+
+# ------------------------------------------------- пул инфраструктуры (L77)
+
+
+@infra_pool_app.command("status")
+def infra_pool_status_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Сколько слотов в пуле и сколько готово к выдаче прямо сейчас (L77)."""
+    from factory.services import infra_pool
+
+    settings = get_settings()
+    view = infra_pool.status(settings)
+    if as_json:
+        console.print_json(json.dumps(view, ensure_ascii=False))
+        return
+    console.print(
+        f"[bold]Пул инфраструктуры[/bold]: всего {view['total']}, "
+        f"свободно {view['free']}, занято {view['leased']} — {view['path']}"
+    )
+    if view["free"]:
+        return
+    console.print(
+        "[yellow]Свободных слотов нет[/yellow] — продукт-приложение останется на SQLite. "
+        "Наполнить: `factory infra pool seed --count 4` (нужны "
+        "FACTORY_SUPABASE_ACCESS_TOKEN и FACTORY_SUPABASE_ORG_ID) или "
+        "`factory infra pool add --db-url ...` своим доступом."
+    )
+
+
+@infra_pool_app.command("seed")
+def infra_pool_seed_cmd(
+    count: int = typer.Option(4, "--count", "-n", help="Сколько слотов создать"),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Наполнить пул проектами Supabase токенами фабрики (L72 -> L77)."""
+    from factory.services import infra_pool
+
+    settings = get_settings()
+    result = infra_pool.seed(settings, count)
+    if as_json:
+        console.print_json(json.dumps(result, ensure_ascii=False))
+        return
+    for slot in result["added"]:
+        console.print(
+            f"[green]+[/green] слот {slot['slot_id']} ({slot['kind']}): "
+            f"{', '.join(slot['env']) or 'без переменных'}"
+        )
+    color = "green" if result["ok"] else "yellow"
+    console.print(f"[{color}]{result['detail']}[/{color}]")
+
+
+@infra_pool_app.command("add")
+def infra_pool_add_cmd(  # noqa: PLR0913 — параметры слота: база, ключи и заметка
+    db_url: str = typer.Option("", "--db-url", help="Строка подключения (DATABASE_URL)"),
+    api_url: str = typer.Option("", "--api-url", help="Адрес API (SUPABASE_URL)"),
+    anon_key: str = typer.Option("", "--anon-key", help="Публичный ключ (SUPABASE_ANON_KEY)"),
+    service_key: str = typer.Option("", "--service-key", help="Серверный ключ (серверные роли)"),
+    ref: str = typer.Option("", "--ref", help="ID проекта у провайдера"),
+    note: str = typer.Option("", "--note", help="Заметка владельца"),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Добавить в пул готовый доступ, заведённый руками (свой Supabase и т.п.)."""
+    from factory.services import infra_pool
+
+    settings = get_settings()
+    slot = infra_pool.add(
+        settings,
+        db_url=db_url,
+        api_url=api_url,
+        anon_key=anon_key,
+        service_key=service_key,
+        project_ref=ref,
+        note=note,
+    )
+    if slot is None:
+        console.print(
+            "[red]Слот не добавлен[/red] — нужен хотя бы один доступ или пул переполнен."
+        )
+        raise typer.Exit(code=1)
+    if as_json:
+        console.print_json(json.dumps(slot.public(), ensure_ascii=False))
+        return
+    console.print(
+        f"[green]В пуле слот {slot.slot_id}[/green]: "
+        f"{', '.join(sorted(slot.env_vars())) or 'без переменных'}"
+    )
+
+
+@infra_pool_app.command("release")
+def infra_pool_release_cmd(
+    project: str = typer.Option(..., "--project", "-p", help="Продукт, за которым слот"),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Вернуть в пул слот, занятый продуктом (продукт удалён или переехал)."""
+    from factory.services import infra_pool
+
+    settings = get_settings()
+    slot = infra_pool.release(settings, project)
+    if slot is None:
+        if as_json:
+            console.print_json(json.dumps({"released": None}, ensure_ascii=False))
+        else:
+            console.print(f"[yellow]За продуктом {project} слота нет.[/yellow]")
+        return
+    if as_json:
+        console.print_json(json.dumps(slot.public(), ensure_ascii=False))
+        return
+    console.print(f"[green]Слот {slot.slot_id} снова свободен[/green] (был за {project}).")
 
 
 # ------------------------------------------------------------------ deploy

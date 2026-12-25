@@ -201,8 +201,10 @@ class InfraResult:
         """Короткая строка для отчёта и лога деплоя — без секретов."""
         if not self.ok:
             return f"инфраструктура: {self.detail or 'не подключена'}"
-        state = "создан" if self.status == "created" else "уже был"
         names = ", ".join(sorted(self.env_vars())) or "нет переменных"
+        if self.status == "pool":
+            return f"инфраструктура: слот пула {self.project_ref} выдан, {names}"
+        state = "создан" if self.status == "created" else "уже был"
         return f"инфраструктура: проект Supabase {self.project_ref} ({state}), {names}"
 
 
@@ -425,6 +427,70 @@ def provision(
     )
 
 
+def _from_pool(settings: Any, project_dir: Path | str, project_id: str) -> InfraResult | None:
+    """Готовый доступ из пула фабрики (L77) — вместо отказа без токенов.
+
+    Пул — это доступы, которые фабрика подготовила заранее
+    (`factory infra pool seed --count 4`). Забег не спрашивает токенов у
+    человека: он **выдаёт** свободный слот продукту. Свободных слотов нет —
+    `None`, и продукт честно остаётся на своей SQLite.
+    """
+    from factory.services import infra_pool
+
+    if not infra_pool.stats(settings)["free"]:
+        return None
+    slot = infra_pool.take(settings, project_id)
+    if slot is None:
+        return None
+    result = InfraResult(
+        ok=True,
+        status="pool",
+        project_ref=slot.project_ref or slot.slot_id,
+        api_url=slot.api_url,
+        db_url=slot.db_url,
+        anon_key=slot.anon_key,
+        service_key=slot.service_key,
+        detail=f"слот пула {slot.slot_id} выдан продукту {project_id}",
+    )
+    _remember(settings, project_dir, project_id, result, extra={"slot_id": slot.slot_id})
+    logger.info("Инфраструктура продукта %s из пула: %s", project_id, slot.slot_id)
+    return result
+
+
+def _remember(
+    settings: Any,
+    project_dir: Path | str,
+    project_id: str,
+    result: InfraResult,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Записать публичную запись продукта и его секреты (0600)."""
+    now = datetime.now(UTC).isoformat()
+    record: dict[str, Any] = {
+        "status": result.status,
+        "name": project_name(project_id),
+        "project_ref": result.project_ref,
+        "api_url": result.api_url,
+        "region": region_of(settings),
+        "env": sorted(result.env_vars()),
+        "detail": result.detail,
+        "created_at": now,
+    }
+    record.update(extra or {})
+    _write_json(record_path(project_dir), record)
+    _write_json(
+        secrets_path(settings, project_id),
+        {
+            "project_ref": result.project_ref,
+            "api_url": result.api_url,
+            "env": result.env_vars(),
+            "created_at": now,
+        },
+        private=True,
+    )
+
+
 def ensure(
     settings: Any,
     project_dir: Path | str,
@@ -434,9 +500,11 @@ def ensure(
 ) -> InfraResult:
     """Довести инфраструктуру продукта до готовности — без второго проекта.
 
-    Порядок: `infra.json` продукта и секреты в `data/infra` -> сеть. Уже
-    созданный проект возвращается как `status="ready"` и в сеть не ходит:
-    повторный деплой не заводит вторую базу.
+    Порядок: `infra.json` продукта и секреты в `data/infra` -> свои токены ->
+    пул фабрики (L77). Уже созданный проект возвращается как `status="ready"`
+    и в сеть не ходит: повторный деплой не заводит вторую базу. Своих токенов
+    нет, зато в пуле есть свободный слот — продукт получает готовый доступ
+    (`status="pool"`), а не отказ.
     """
     record = read_record(project_dir)
     stored = stored_env(settings, project_id)
@@ -453,31 +521,11 @@ def ensure(
             detail=_str(record.get("detail")) or f"проект Supabase {ref}",
         )
     result = provision(settings, project_id, timeout=timeout)
-    if not result.ok:
-        logger.warning("Инфраструктура продукта %s не создана: %s", project_id, result.detail)
+    if result.ok:
+        _remember(settings, project_dir, project_id, result)
         return result
-    now = datetime.now(UTC).isoformat()
-    _write_json(
-        record_path(project_dir),
-        {
-            "status": result.status,
-            "name": project_name(project_id),
-            "project_ref": result.project_ref,
-            "api_url": result.api_url,
-            "region": region_of(settings),
-            "env": sorted(result.env_vars()),
-            "detail": result.detail,
-            "created_at": now,
-        },
-    )
-    _write_json(
-        secrets_path(settings, project_id),
-        {
-            "project_ref": result.project_ref,
-            "api_url": result.api_url,
-            "env": result.env_vars(),
-            "created_at": now,
-        },
-        private=True,
-    )
+    logger.warning("Инфраструктура продукта %s не создана: %s", project_id, result.detail)
+    pooled = _from_pool(settings, project_dir, project_id)
+    if pooled is not None:
+        return pooled
     return result

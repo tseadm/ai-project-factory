@@ -818,6 +818,9 @@ function renderConfig() {
     "Vercel": c.has_vercel_token ? "token present" : "dry-run",
     "Notion": c.notion_configured ? "connected" : "—",
     "Telegram": c.telegram_configured ? "connected" : "dry-run",
+    "Infra pool": c.infra_pool
+      ? (c.infra_pool.free || 0) + " free / " + (c.infra_pool.total || 0) + " slots"
+      : "—",
   }).map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("");
 }
 

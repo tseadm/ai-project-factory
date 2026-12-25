@@ -43,7 +43,14 @@ from pydantic import BaseModel, Field
 from factory.config import clear_settings_cache, get_settings, get_tenant_settings
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
-from factory.services import infra_provision, journal, product_metrics, run_queue, run_trace
+from factory.services import (
+    infra_pool,
+    infra_provision,
+    journal,
+    product_metrics,
+    run_queue,
+    run_trace,
+)
 from factory.services.api_access import (
     ApiKey,
     RateLimiter,
@@ -798,6 +805,9 @@ def config_view(request: Request) -> dict:
         # Инфраструктура из коробки (L72): подключена ли БД для продуктов-приложений
         # — только «да/нет» и имена недостающих переменных, без токенов.
         "infra": infra_provision.status(s),
+        # Пул инфраструктуры (L77): сколько готовых доступов фабрика может выдать
+        # продукту прямо сейчас — только числа и путь, без строк подключения.
+        "infra_pool": infra_pool.status(s),
         # Публичный инстанс (L74): куда пишутся журналы — файлы или Postgres.
         # URL базы (в нём пароль) наружу не отдаётся никогда: только «задан/нет».
         "journal": journal.status(),
