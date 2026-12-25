@@ -1,8 +1,9 @@
 <!DOCTYPE html>
-<html lang="ru" data-theme="dark">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>AI Project Factory — Control Room</title>
 <style>
   :root {
@@ -59,6 +60,7 @@
     font-size: 14px;
     line-height: 1.55;
     -webkit-font-smoothing: antialiased;
+    -webkit-text-size-adjust: 100%;
   }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
@@ -71,7 +73,9 @@
     border-right: 1px solid var(--border-soft);
     display: flex; flex-direction: column; gap: 18px;
     position: sticky; top: 0; height: 100vh; backdrop-filter: blur(12px);
+    overflow-y: auto; scrollbar-width: none;
   }
+  .sidebar::-webkit-scrollbar { display: none; }
   .brand { display: flex; align-items: center; gap: 11px; padding: 4px 6px 10px; }
   .brand .mark {
     width: 38px; height: 38px; border-radius: 12px; flex: 0 0 38px;
@@ -119,7 +123,7 @@
     background: var(--bg2); border: 1px solid var(--border); border-radius: 10px;
     padding: 7px 11px; color: var(--muted);
   }
-  .search input { all: unset; flex: 1; color: var(--text); font-size: 13px; }
+  .search input { all: unset; flex: 1; min-width: 0; color: var(--text); font-size: 13px; }
   .search input::placeholder { color: var(--muted); }
   .content { padding: 22px 24px 40px; max-width: 1320px; width: 100%; margin: 0 auto; }
   .view { display: none; animation: fade .22s ease; }
@@ -131,18 +135,20 @@
     background: color-mix(in srgb, var(--bg2) 92%, transparent);
     border: 1px solid var(--border-soft); border-radius: var(--radius);
     padding: 20px; box-shadow: 0 1px 0 rgba(255,255,255,.02) inset;
+    min-width: 0;
   }
-  .card h3 { font-size: 14px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
+  .card h3 { font-size: 14px; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .card h3 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
-  .grid { display: grid; gap: 16px; }
+  .grid { display: grid; gap: 16px; min-width: 0; }
   .grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .grid > * { min-width: 0; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   .stack { display: flex; flex-direction: column; gap: 10px; }
   .muted { color: var(--muted); }
   .dim { color: var(--dim); }
-  .mono { font-family: var(--mono); font-size: 12px; }
+  .mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
   .divider { height: 1px; background: var(--border-soft); margin: 14px 0; }
   .pill {
     display: inline-flex; align-items: center; gap: 6px; border-radius: 999px;
@@ -160,6 +166,7 @@
     font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
     border-radius: 9px; padding: 8px 14px; border: 1px solid var(--border);
     background: var(--bg3); color: var(--text); transition: all .15s;
+    min-height: 36px;
   }
   button:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); transform: translateY(-1px); }
   button:active { transform: none; }
@@ -168,15 +175,15 @@
   button.ghost { background: transparent; }
   button.green { background: color-mix(in srgb, var(--green) 16%, transparent); color: var(--green); border-color: color-mix(in srgb, var(--green) 40%, transparent); }
   button.red { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
-  button.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+  button.small { padding: 5px 10px; font-size: 12px; border-radius: 8px; min-height: 30px; }
   input, textarea, select {
     font-family: inherit; font-size: 13px; color: var(--text);
     background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
-    padding: 9px 12px; width: 100%; transition: border-color .15s;
+    padding: 9px 12px; width: 100%; min-width: 0; transition: border-color .15s;
   }
   input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent); }
   textarea { resize: vertical; min-height: 74px; }
-  label.field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--dim); }
+  label.field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--dim); min-width: 0; }
   .form-grid { display: grid; grid-template-columns: 220px 1fr auto; gap: 12px; align-items: end; }
 
   /* ---------------- kpi ---------------- */
@@ -186,17 +193,17 @@
     border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%);
   }
   .kpi .label { font-size: 12px; color: var(--muted); }
-  .kpi .value { font-size: 28px; font-weight: 800; letter-spacing: -.5px; line-height: 1.15; }
+  .kpi .value { font-size: 28px; font-weight: 800; letter-spacing: -.5px; line-height: 1.15; overflow-wrap: anywhere; }
   .kpi .foot { font-size: 12px; color: var(--dim); }
 
   /* ---------------- threads ---------------- */
-  .threads { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 16px; }
+  .threads { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 16px; }
   .thread {
     background: color-mix(in srgb, var(--bg2) 94%, transparent);
     border: 1px solid var(--border-soft); border-radius: var(--radius);
     padding: 18px; display: flex; flex-direction: column; gap: 12px;
     transition: transform .18s, border-color .18s, box-shadow .18s;
-    position: relative; overflow: hidden;
+    position: relative; overflow: hidden; min-width: 0;
   }
   .thread::before {
     content: ""; position: absolute; inset: 0 auto 0 0; width: 3px;
@@ -208,30 +215,30 @@
   .thread.phase-execution::before, .thread.phase-qa::before { background: var(--yellow); }
   .thread.phase-ideation::before, .thread.phase-design::before, .thread.phase-planning::before { background: var(--accent); }
   .thread .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-  .thread .head h4 { font-size: 15px; font-weight: 700; word-break: break-word; }
-  .thread .head .id { color: var(--muted); font-size: 11px; font-family: var(--mono); }
+  .thread .head h4 { font-size: 15px; font-weight: 700; word-break: break-word; overflow-wrap: anywhere; }
+  .thread .head .id { color: var(--muted); font-size: 11px; font-family: var(--mono); overflow-wrap: anywhere; }
   .thread .brief { color: var(--dim); font-size: 12.5px; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .progress { display: flex; align-items: center; gap: 10px; }
   .bar { flex: 1; height: 7px; background: var(--bg4); border-radius: 999px; overflow: hidden; }
   .bar > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .5s; }
   .bar > i.full { background: linear-gradient(90deg, var(--green), var(--cyan)); }
-  .thread .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; }
+  .thread .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; flex-wrap: wrap; }
   .empty { text-align: center; padding: 44px 20px; color: var(--muted); border: 1px dashed var(--border); border-radius: var(--radius); }
 
   /* ---------------- gates / signals ---------------- */
-  .gate { border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 16px; background: var(--bg3); display: flex; flex-direction: column; gap: 9px; }
+  .gate { border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 16px; background: var(--bg3); display: flex; flex-direction: column; gap: 9px; min-width: 0; }
   .gate.pending { border-left: 3px solid var(--yellow); }
   .gate.approved { border-left: 3px solid var(--green); }
   .gate.rejected, .gate.expired { border-left: 3px solid var(--red); }
   .gate .title { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .gate .title h4 { font-size: 13.5px; }
-  .gate .desc { color: var(--dim); font-size: 12.5px; }
+  .gate .title h4 { font-size: 13.5px; overflow-wrap: anywhere; }
+  .gate .desc { color: var(--dim); font-size: 12.5px; overflow-wrap: anywhere; }
   .ctx {
     font-family: var(--mono); font-size: 11.5px; color: var(--dim); white-space: pre-wrap;
     background: var(--bg); border: 1px solid var(--border-soft); border-radius: 8px;
-    padding: 10px; max-height: 190px; overflow: auto;
+    padding: 10px; max-height: 190px; overflow: auto; overflow-wrap: anywhere;
   }
-  .signal { border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 14px; background: var(--bg3); }
+  .signal { border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 14px; background: var(--bg3); min-width: 0; }
   .signal .t { font-weight: 600; margin-bottom: 3px; }
   .signal .s { color: var(--muted); font-size: 12px; }
 
@@ -247,9 +254,10 @@
   }
   @keyframes slide { from { transform: translateX(28px); opacity: .4; } to { transform: none; opacity: 1; } }
   .drawer-head { padding: 18px 22px; border-bottom: 1px solid var(--border-soft); display: flex; align-items: flex-start; gap: 14px; }
-  .drawer-head h3 { font-size: 18px; font-weight: 800; }
+  .drawer-head h3 { font-size: 18px; font-weight: 800; overflow-wrap: anywhere; }
   .drawer-head .sub { color: var(--muted); font-size: 12px; margin-top: 3px; }
-  .drawer-tabs { display: flex; gap: 4px; padding: 10px 18px; border-bottom: 1px solid var(--border-soft); overflow-x: auto; }
+  .drawer-tabs { display: flex; gap: 4px; padding: 10px 18px; border-bottom: 1px solid var(--border-soft); overflow-x: auto; scrollbar-width: none; }
+  .drawer-tabs::-webkit-scrollbar { display: none; }
   .drawer-tabs button { border: none; background: transparent; color: var(--muted); padding: 7px 12px; border-radius: 8px; font-size: 12.5px; white-space: nowrap; }
   .drawer-tabs button.active { background: var(--bg3); color: var(--text); }
   .drawer-body { padding: 20px 22px 40px; overflow-y: auto; flex: 1; }
@@ -258,10 +266,10 @@
   .drawer-close { margin-left: auto; }
   .kv { display: grid; grid-template-columns: 170px 1fr; gap: 6px 14px; font-size: 12.5px; }
   .kv dt { color: var(--muted); }
-  .kv dd { color: var(--text); word-break: break-word; }
+  .kv dd { color: var(--text); word-break: break-word; overflow-wrap: anywhere; }
   .erc-columns { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
   .erc {
-    background: var(--bg3); border: 1px solid var(--border-soft); border-radius: 10px; padding: 12px;
+    background: var(--bg3); border: 1px solid var(--border-soft); border-radius: 10px; padding: 12px; min-width: 0;
   }
   .erc .h { font-size: 12px; font-weight: 800; letter-spacing: .4px; text-transform: uppercase; margin-bottom: 7px; }
   .erc.eliminate .h { color: var(--red); }
@@ -300,12 +308,12 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 12px; color: var(--dim); }
   .switch input { display: none; }
-  .switch .track { width: 34px; height: 19px; border-radius: 999px; background: var(--bg4); border: 1px solid var(--border); position: relative; transition: background .15s; }
+  .switch .track { width: 34px; height: 19px; border-radius: 999px; background: var(--bg4); border: 1px solid var(--border); position: relative; transition: background .15s; flex: 0 0 34px; }
   .switch .track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--dim); transition: all .15s; }
   .switch input:checked + .track { background: color-mix(in srgb, var(--accent) 45%, transparent); border-color: var(--accent); }
   .switch input:checked + .track::after { left: 17px; background: #fff; }
   .filters { display: flex; gap: 6px; flex-wrap: wrap; }
-  .filters button { border-radius: 999px; padding: 4px 12px; font-size: 12px; background: var(--bg3); }
+  .filters button { border-radius: 999px; padding: 4px 12px; font-size: 12px; background: var(--bg3); min-height: 30px; }
   .filters button.active { background: color-mix(in srgb, var(--accent) 20%, transparent); border-color: var(--accent); color: var(--text); }
   .banner {
     display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: 10px;
@@ -314,28 +322,57 @@
   }
   .banner b { color: var(--text); }
 
-  @media (max-width: 1080px) {
+  /* ---------------- responsive ---------------- */
+  @media (max-width: 1180px) {
     .grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 1080px) {
     .grid.cols-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 860px) {
     .app { display: block; }
-    .sidebar { width: auto; height: auto; position: static; flex-direction: row; align-items: center; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border-soft); padding: 10px 14px; }
-    .brand { padding: 0 10px 0 0; }
+    .sidebar {
+      width: auto; height: auto; position: static; flex-direction: row; align-items: center;
+      overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border-soft);
+      padding: 10px 14px; gap: 10px;
+    }
+    .brand { padding: 0 10px 0 0; flex: 0 0 auto; }
     .brand h1 { font-size: 13px; }
     .brand small { display: none; }
     .nav { flex-direction: row; gap: 2px; }
-    .nav button { padding: 8px 10px; white-space: nowrap; }
+    .nav button { padding: 8px 10px; white-space: nowrap; flex: 0 0 auto; }
     .nav .count { display: none; }
-    .side-foot { margin: 0; flex-direction: row; }
+    .side-foot { margin: 0; flex-direction: row; flex: 0 0 auto; }
     .side-foot .hint { display: none; }
-    .topbar { padding: 10px 14px; flex-wrap: wrap; }
+    .topbar { padding: 10px 14px; flex-wrap: wrap; gap: 10px; }
+    .topbar .spacer { display: none; }
+    .search { flex: 1 1 240px; min-width: 0; }
     .content { padding: 16px 14px 32px; }
     .grid.cols-2, .grid.cols-3, .grid.cols-4 { grid-template-columns: 1fr; }
     .form-grid { grid-template-columns: 1fr; }
     .erc-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .drawer { width: 100%; }
     .kv { grid-template-columns: 130px 1fr; }
+    table { min-width: 560px; }
+  }
+  @media (max-width: 560px) {
+    .content { padding: 12px 10px 28px; }
+    .card { padding: 14px; }
+    .kpi .value { font-size: 22px; }
+    .topbar h2 { font-size: 15px; }
+    .topbar .sub { font-size: 11px; }
+    th, td { padding: 6px 8px; }
+    .kv { grid-template-columns: 1fr; gap: 2px 0; }
+    .kv dt { font-size: 11px; text-transform: uppercase; letter-spacing: .3px; margin-top: 6px; }
+    .erc-columns { grid-template-columns: 1fr; }
+    .drawer-head, .drawer-body { padding: 14px; }
+    .drawer-tabs { padding: 8px 10px; }
+    .toast { left: 10px; right: 10px; bottom: 10px; max-width: none; }
+    .banner { align-items: flex-start; }
+    .threads { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
   }
 </style>
 </head>
@@ -347,19 +384,19 @@
       <h1>AI Project Factory<small>Control Room</small></h1>
     </div>
     <nav class="nav" id="nav">
-      <button data-view="overview" class="active"><span class="ico">◉</span>Обзор<span class="count" id="nav-threads">0</span></button>
-      <button data-view="gates"><span class="ico">◆</span>Гейты<span class="count" id="nav-gates">0</span></button>
-      <button data-view="outreach"><span class="ico">✉</span>Проспектинг<span class="count" id="nav-leads">0</span></button>
-      <button data-view="signals"><span class="ico">✦</span>Сигналы</button>
-      <button data-view="metrics"><span class="ico">▦</span>Метрики</button>
-      <button data-view="account"><span class="ico">◍</span>Аккаунт</button>
-      <button data-view="settings"><span class="ico">⚙</span>Настройки</button>
+      <button data-view="overview" class="active"><span class="ico">◉</span>Overview<span class="count" id="nav-threads">0</span></button>
+      <button data-view="gates"><span class="ico">◆</span>Gates<span class="count" id="nav-gates">0</span></button>
+      <button data-view="outreach"><span class="ico">✉</span>Outreach<span class="count" id="nav-leads">0</span></button>
+      <button data-view="signals"><span class="ico">✦</span>Signals</button>
+      <button data-view="metrics"><span class="ico">▦</span>Metrics</button>
+      <button data-view="account"><span class="ico">◍</span>Account</button>
+      <button data-view="settings"><span class="ico">⚙</span>Settings</button>
     </nav>
     <div class="side-foot">
-      <div class="hint">Human-in-the-loop: публикация, деньги и изменения продукта требуют решения владельца.</div>
+      <div class="hint">Human-in-the-loop: publishing, spending and product changes need the owner's decision.</div>
       <div class="row">
-        <button class="small ghost" data-action="toggle-theme" title="Тема">◐ Тема</button>
-        <button class="small ghost" data-action="refresh-all" title="Обновить">↻ Refresh</button>
+        <button class="small ghost" data-action="toggle-theme" title="Theme">◐ Theme</button>
+        <button class="small ghost" data-action="refresh-all" title="Refresh">↻ Refresh</button>
       </div>
     </div>
   </aside>
@@ -367,18 +404,18 @@
   <main class="main">
     <div class="topbar">
       <div>
-        <h2 id="view-title">Обзор</h2>
-        <div class="sub" id="view-sub">Потоки, прогресс и решения владельца</div>
+        <h2 id="view-title">Overview</h2>
+        <div class="sub" id="view-sub">Threads, progress and owner decisions</div>
       </div>
       <div class="spacer"></div>
       <div class="search">
         <span>⌕</span>
-        <input id="search" placeholder="Поиск потоков, идей, гейтов..." autocomplete="off">
+        <input id="search" placeholder="Search threads, ideas, gates..." autocomplete="off">
       </div>
-      <label class="switch" title="Автообновление раз в 10 секунд">
+      <label class="switch" title="Auto-refresh every 10 seconds">
         <input type="checkbox" id="auto-refresh">
         <span class="track"></span>
-        <span>Авто</span>
+        <span>Auto</span>
       </label>
       <span class="pill" id="pill-env">—</span>
     </div>
@@ -386,52 +423,52 @@
     <div class="content">
       <section class="view active" id="view-overview">
         <div class="grid cols-4" style="margin-bottom:16px">
-          <div class="card kpi"><div class="label">Потоки</div><div class="value" id="kpi-threads">—</div><div class="foot" id="kpi-threads-foot">в работе и завершённые</div></div>
-          <div class="card kpi"><div class="label">Гейты ждут решения</div><div class="value" id="kpi-gates">—</div><div class="foot">human-in-the-loop</div></div>
-          <div class="card kpi"><div class="label">Средний прогресс</div><div class="value" id="kpi-progress">—</div><div class="foot">по всем потокам</div></div>
-          <div class="card kpi"><div class="label">Провайдеры LLM</div><div class="value" id="kpi-providers">—</div><div class="foot" id="kpi-backend">backend</div></div>
+          <div class="card kpi"><div class="label">Threads</div><div class="value" id="kpi-threads">—</div><div class="foot" id="kpi-threads-foot">active and finished</div></div>
+          <div class="card kpi"><div class="label">Gates awaiting a decision</div><div class="value" id="kpi-gates">—</div><div class="foot">human-in-the-loop</div></div>
+          <div class="card kpi"><div class="label">Average progress</div><div class="value" id="kpi-progress">—</div><div class="foot">across all threads</div></div>
+          <div class="card kpi"><div class="label">LLM providers</div><div class="value" id="kpi-providers">—</div><div class="foot" id="kpi-backend">backend</div></div>
         </div>
 
         <div class="card" style="margin-bottom:18px">
-          <h3><span class="dot"></span>Запустить поток</h3>
+          <h3><span class="dot"></span>Start a thread</h3>
           <div class="form-grid">
-            <label class="field">ID потока
+            <label class="field">Thread ID
               <input id="run-thread" placeholder="my-product">
             </label>
-            <label class="field">Бриф (что строим)
-              <input id="run-brief" placeholder="Мини-SaaS для онлайн-записи и напоминаний">
+            <label class="field">Brief (what we build)
+              <input id="run-brief" placeholder="Mini-SaaS for online booking and reminders">
             </label>
-            <label class="field" style="grid-column:1/-1">Своя идея (необязательно)
-              <textarea id="run-idea" rows="2" placeholder="Опишите продукт своими словами — фабрика построит ровно его, скауты не вызываются"></textarea>
+            <label class="field" style="grid-column:1/-1">Own idea (optional)
+              <textarea id="run-idea" rows="2" placeholder="Describe the product in your own words — the factory builds exactly that, scouts are not called"></textarea>
             </label>
             <div class="row">
-              <label class="switch" title="Запуск через /api/threads/run-async">
+              <label class="switch" title="Run via /api/threads/run-async">
                 <input type="checkbox" id="run-async">
                 <span class="track"></span>
                 <span>Async</span>
               </label>
-              <button class="primary" data-action="run-thread">Запустить</button>
+              <button class="primary" data-action="run-thread">Start</button>
             </div>
           </div>
           <div class="banner" id="run-remix" style="display:none;margin-top:12px" data-remix="">
             <span>ⓘ</span><span id="run-remix-text"></span>
           </div>
           <div class="banner" style="margin-top:12px" id="run-hint">
-            <span>ⓘ</span><span>Поток остановится на гейтах: идея, деньги, публикация и изменения продукта. Решения — на вкладке «Гейты».</span>
+            <span>ⓘ</span><span>The thread stops at the gates: idea, spend, publishing and product changes. Decisions are made on the Gates tab.</span>
           </div>
         </div>
 
         <div class="row" style="justify-content:space-between;margin-bottom:10px">
-          <h3 style="font-size:14px">Потоки</h3>
+          <h3 style="font-size:14px">Threads</h3>
           <div class="filters" id="thread-filters">
-            <button data-filter="all" class="active">Все</button>
-            <button data-filter="active">В работе</button>
-            <button data-filter="done">Завершённые</button>
-            <button data-filter="blocked">Ждут гейт</button>
+            <button data-filter="all" class="active">All</button>
+            <button data-filter="active">Active</button>
+            <button data-filter="done">Finished</button>
+            <button data-filter="blocked">Awaiting gate</button>
           </div>
         </div>
         <div class="threads" id="threads-list">
-          <div class="empty">Загрузка...</div>
+          <div class="empty">Loading...</div>
         </div>
       </section>
 
@@ -441,44 +478,44 @@
             <button data-gate-filter="pending" class="active">Pending</button>
             <button data-gate-filter="approved">Approved</button>
             <button data-gate-filter="rejected">Rejected</button>
-            <button data-gate-filter="all">Все</button>
+            <button data-gate-filter="all">All</button>
           </div>
-          <button class="small" data-action="refresh-gates">↻ Обновить</button>
+          <button class="small" data-action="refresh-gates">↻ Refresh</button>
         </div>
-        <div class="grid cols-2" id="gates-list"><div class="empty">Загрузка...</div></div>
+        <div class="grid cols-2" id="gates-list"><div class="empty">Loading...</div></div>
       </section>
 
       <section class="view" id="view-outreach">
         <div class="card" style="margin-bottom:14px">
-          <h3><span class="dot"></span>Проспектинг: карты → лиды → письма</h3>
+          <h3><span class="dot"></span>Outreach: maps → leads → letters</h3>
           <div class="row" style="gap:10px;flex-wrap:wrap">
-            <label class="field" style="min-width:240px">Поток (проект)
+            <label class="field" style="min-width:240px">Thread (project)
               <input id="outreach-project" list="outreach-projects" placeholder="my-product">
               <datalist id="outreach-projects"></datalist>
             </label>
-            <button class="primary small" data-action="load-outreach">Показать</button>
-            <button class="small ghost" data-action="refresh-outreach">↻ Обновить</button>
+            <button class="primary small" data-action="load-outreach">Show</button>
+            <button class="small ghost" data-action="refresh-outreach">↻ Refresh</button>
           </div>
-          <div class="banner" style="margin-top:12px"><span>ⓘ</span><span>Письма предприятиям уходят только после approve на гейте PUBLIC_COMMUNICATION — по одному разрешению на адресата.</span></div>
+          <div class="banner" style="margin-top:12px"><span>ⓘ</span><span>Letters to businesses leave only after an approve on the PUBLIC_COMMUNICATION gate — one permission per recipient.</span></div>
         </div>
-        <div id="outreach-body"><div class="empty">Выберите поток и нажмите «Показать».</div></div>
+        <div id="outreach-body"><div class="empty">Pick a thread and press Show.</div></div>
       </section>
 
       <section class="view" id="view-signals">
         <div class="row" style="justify-content:space-between;margin-bottom:12px">
           <div class="dim" id="signals-total">—</div>
-          <button class="small" data-action="refresh-signals">↻ Обновить</button>
+          <button class="small" data-action="refresh-signals">↻ Refresh</button>
         </div>
-        <div class="grid cols-3" id="signals-list"><div class="empty">Загрузка...</div></div>
+        <div class="grid cols-3" id="signals-list"><div class="empty">Loading...</div></div>
       </section>
 
       <section class="view" id="view-metrics">
         <div class="grid cols-2" style="margin-bottom:16px">
-          <div class="card"><h3><span class="dot"></span>Состояние сервиса</h3><dl class="kv" id="health-kv"></dl></div>
-          <div class="card"><h3><span class="dot"></span>Конфигурация</h3><dl class="kv" id="config-kv"></dl></div>
+          <div class="card"><h3><span class="dot"></span>Service health</h3><dl class="kv" id="health-kv"></dl></div>
+          <div class="card"><h3><span class="dot"></span>Configuration</h3><dl class="kv" id="config-kv"></dl></div>
         </div>
         <div class="card">
-          <h3><span class="dot"></span>Латентность API</h3>
+          <h3><span class="dot"></span>API latency</h3>
           <div id="metrics-summary" class="row" style="margin-bottom:12px"></div>
           <div style="overflow:auto"><table id="metrics-table"><thead><tr><th>Endpoint</th><th>Count</th><th>Avg, ms</th><th>p95, ms</th><th>Max, ms</th></tr></thead><tbody></tbody></table></div>
         </div>
@@ -486,49 +523,49 @@
 
       <section class="view" id="view-account">
         <div class="grid cols-4" style="margin-bottom:16px">
-          <div class="card kpi"><div class="label">Кредитов забегов</div><div class="value" id="acc-credits">—</div><div class="foot">1 новый поток = 1 забег</div></div>
-          <div class="card kpi"><div class="label">Тенант</div><div class="value" id="acc-slug">—</div><div class="foot" id="acc-email">вход не выполнен</div></div>
-          <div class="card kpi"><div class="label">Приглашено</div><div class="value" id="acc-invited">—</div><div class="foot" id="acc-invited-foot">дошли до релиза: —</div></div>
-          <div class="card kpi"><div class="label">Заработано забегов</div><div class="value" id="acc-reward">—</div><div class="foot" id="acc-reward-foot">за релизы приглашённых</div></div>
+          <div class="card kpi"><div class="label">Run credits</div><div class="value" id="acc-credits">—</div><div class="foot">1 new thread = 1 run</div></div>
+          <div class="card kpi"><div class="label">Tenant</div><div class="value" id="acc-slug">—</div><div class="foot" id="acc-email">not signed in</div></div>
+          <div class="card kpi"><div class="label">Invited</div><div class="value" id="acc-invited">—</div><div class="foot" id="acc-invited-foot">reached release: —</div></div>
+          <div class="card kpi"><div class="label">Credits earned</div><div class="value" id="acc-reward">—</div><div class="foot" id="acc-reward-foot">for invitees' releases</div></div>
         </div>
         <div class="grid cols-2" style="margin-bottom:16px">
           <div class="card">
-            <h3><span class="dot"></span>Ключ доступа к API</h3>
+            <h3><span class="dot"></span>API access key</h3>
             <div class="stack">
               <label class="field">Authorization: Bearer
-                <input id="acc-key" type="password" placeholder="ключ появится после входа по ссылке" autocomplete="off">
+                <input id="acc-key" type="password" placeholder="the key appears after signing in via the link" autocomplete="off">
               </label>
               <div class="row">
-                <button class="small" data-action="toggle-key">Показать / скрыть</button>
-                <button class="small" data-action="copy-key">Скопировать</button>
-                <button class="small ghost" data-action="refresh-account">↻ Обновить</button>
+                <button class="small" data-action="toggle-key">Show / hide</button>
+                <button class="small" data-action="copy-key">Copy</button>
+                <button class="small ghost" data-action="refresh-account">↻ Refresh</button>
               </div>
-              <div class="muted" style="font-size:12px" id="acc-key-hint">Войдите по ссылке /login — ключ и тенант подставятся сами.</div>
+              <div class="muted" style="font-size:12px" id="acc-key-hint">Sign in via /login — the key and the tenant fill in by themselves.</div>
             </div>
           </div>
           <div class="card">
-            <h3><span class="dot"></span>Приглашение</h3>
+            <h3><span class="dot"></span>Invite</h3>
             <div class="stack">
-              <label class="field">Ссылка для друзей
-                <input id="acc-invite" readonly placeholder="нужен вход по ссылке">
+              <label class="field">Link for friends
+                <input id="acc-invite" readonly placeholder="sign in via the link first">
               </label>
               <div class="row">
-                <button class="small" data-action="copy-invite">Скопировать ссылку</button>
-                <a class="small" href="/pricing" target="_blank" rel="noopener">Тарифы и кредиты</a>
+                <button class="small" data-action="copy-invite">Copy link</button>
+                <a class="small" href="/pricing" target="_blank" rel="noopener">Pricing and credits</a>
               </div>
-              <div class="muted" style="font-size:12px">Бесплатный забег начислится, когда продукт приглашённого выйдет в свет (L65).</div>
+              <div class="muted" style="font-size:12px">A free run is credited when an invitee's product ships (L65).</div>
             </div>
           </div>
         </div>
         <div class="card">
-          <h3><span class="dot"></span>Пополнить и выйти</h3>
+          <h3><span class="dot"></span>Top up and sign out</h3>
           <div class="stack">
             <pre id="acc-grant" style="white-space:pre-wrap;margin:0">—</pre>
             <div class="row">
-              <a class="small" href="/login" target="_blank" rel="noopener">Войти другим аккаунтом</a>
-              <button class="small" data-action="logout">Выйти из кабинета</button>
+              <a class="small" href="/login" target="_blank" rel="noopener">Sign in as another account</a>
+              <button class="small" data-action="logout">Sign out</button>
             </div>
-            <div class="muted" style="font-size:12px">«Выйти» стирает тенант и ключ из этого браузера (localStorage). Кредиты начисляет владелец — чекаута картой пока нет.</div>
+            <div class="muted" style="font-size:12px">Sign out wipes the tenant and the key from this browser (localStorage). Credits are granted by the owner — there is no card checkout yet.</div>
           </div>
         </div>
       </section>
@@ -536,34 +573,34 @@
       <section class="view" id="view-settings">
         <div class="grid cols-2">
           <div class="card">
-            <h3><span class="dot"></span>Доступ к API</h3>
+            <h3><span class="dot"></span>API access</h3>
             <div class="stack">
               <label class="field">Tenant ID (X-Tenant-Id)
                 <input id="set-tenant" placeholder="acme">
               </label>
-              <label class="field">API-ключ (Authorization: Bearer)
+              <label class="field">API key (Authorization: Bearer)
                 <input id="set-key" type="password" placeholder="tenant key">
               </label>
-              <label class="field">Admin token (для reload)
+              <label class="field">Admin token (for reload)
                 <input id="set-admin" type="password" placeholder="FACTORY_ADMIN_TOKEN">
               </label>
               <div class="row">
-                <button class="primary" data-action="save-access">Сохранить</button>
+                <button class="primary" data-action="save-access">Save</button>
                 <button data-action="reload-settings">↻ Reload settings</button>
               </div>
-              <div class="muted" style="font-size:12px">Значения хранятся только в localStorage этого браузера.</div>
+              <div class="muted" style="font-size:12px">Values live only in this browser's localStorage.</div>
             </div>
           </div>
           <div class="card">
-            <h3><span class="dot"></span>О интерфейсе</h3>
+            <h3><span class="dot"></span>About the interface</h3>
             <dl class="kv">
-              <dt>Режим</dt><dd>SPA без сборки, один файл</dd>
-              <dt>Гейты</dt><dd>idea, spend, public_comm, product_change, hosting, kill/continue</dd>
-              <dt>Асинхронный запуск</dt><dd>202 + job_id, polling и SSE</dd>
-              <dt>Документация</dt><dd><a href="/docs" target="_blank" rel="noopener">Swagger /docs</a> · <a href="/openapi.json" target="_blank" rel="noopener">OpenAPI</a></dd>
+              <dt>Mode</dt><dd>SPA with no build step, a single file</dd>
+              <dt>Gates</dt><dd>idea, spend, public_comm, product_change, hosting, kill/continue</dd>
+              <dt>Async run</dt><dd>202 + job_id, polling and SSE</dd>
+              <dt>Docs</dt><dd><a href="/docs" target="_blank" rel="noopener">Swagger /docs</a> · <a href="/openapi.json" target="_blank" rel="noopener">OpenAPI</a></dd>
             </dl>
             <div class="divider"></div>
-            <div class="banner"><span>ⓘ</span><span>Публикация и траты не выполняются без approve на гейте — даже из этого интерфейса.</span></div>
+            <div class="banner"><span>ⓘ</span><span>Publishing and spending never happen without an approve on the gate — not even from this interface.</span></div>
           </div>
         </div>
       </section>
@@ -576,18 +613,18 @@
   <aside class="drawer" role="dialog" aria-modal="true">
     <div class="drawer-head">
       <div>
-        <h3 id="drawer-title">Поток</h3>
+        <h3 id="drawer-title">Thread</h3>
         <div class="sub" id="drawer-sub"></div>
       </div>
-      <button class="small drawer-close" data-action="close-drawer">Закрыть</button>
+      <button class="small drawer-close" data-action="close-drawer">Close</button>
     </div>
     <div class="drawer-tabs" id="drawer-tabs">
-      <button data-ptab="overview" class="active">Обзор</button>
-      <button data-ptab="market">Рынок и ERRC</button>
-      <button data-ptab="tasks">Задачи</button>
-      <button data-ptab="gates">Гейты</button>
-      <button data-ptab="artifacts">Артефакты</button>
-      <button data-ptab="audit">Аудит</button>
+      <button data-ptab="overview" class="active">Overview</button>
+      <button data-ptab="market">Market & ERRC</button>
+      <button data-ptab="tasks">Tasks</button>
+      <button data-ptab="gates">Gates</button>
+      <button data-ptab="artifacts">Artifacts</button>
+      <button data-ptab="audit">Audit</button>
     </div>
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
@@ -609,7 +646,7 @@ function esc(s) {
 }
 function fmt(n, d) {
   if (n == null || Number.isNaN(Number(n))) return "—";
-  return Number(n).toLocaleString("ru-RU", { maximumFractionDigits: d == null ? 1 : d });
+  return Number(n).toLocaleString("en-US", { maximumFractionDigits: d == null ? 1 : d });
 }
 function fmtSize(n) {
   if (n == null) return "";
@@ -621,7 +658,7 @@ function when(iso) {
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso).slice(0, 19);
-  return d.toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" });
+  return d.toLocaleString("en-US", { dateStyle: "short", timeStyle: "short" });
 }
 function phasePill(p) {
   const v = String(p || "?");
@@ -671,13 +708,13 @@ async function api(path, opts) {
 /* ------------------------------------------------------------------ navigation */
 
 const VIEWS = {
-  overview: ["Обзор", "Потоки, прогресс и решения владельца"],
-  gates: ["Гейты", "Human-in-the-loop: approve / reject"],
-  outreach: ["Проспектинг", "Лиды из карт, письма и журнал отправок"],
-  signals: ["Сигналы", "Тренды из Hacker News, GitHub, Product Hunt"],
-  metrics: ["Метрики", "Состояние сервиса и латентность API"],
-  account: ["Аккаунт", "Кредиты, ключ доступа и приглашения"],
-  settings: ["Настройки", "Доступ, тема и документация"],
+  overview: ["Overview", "Threads, progress and owner decisions"],
+  gates: ["Gates", "Human-in-the-loop: approve / reject"],
+  outreach: ["Outreach", "Leads from maps, letters and the send log"],
+  signals: ["Signals", "Trends from Hacker News, GitHub, Product Hunt"],
+  metrics: ["Metrics", "Service health and API latency"],
+  account: ["Account", "Credits, access key and invites"],
+  settings: ["Settings", "Access, theme and documentation"],
 };
 
 function setView(name) {
@@ -703,14 +740,14 @@ async function loadHealth() {
     const p = document.getElementById("pill-env");
     p.textContent = "env: " + S.health.env + " · " + S.health.llm_backend;
     p.className = "pill " + (S.health.llm_backend === "real" ? "green" : "accent");
-  } catch (e) { /* тихо: health может быть закрыт ключом */ }
+  } catch (e) { /* silent: health may be behind a key */ }
 }
 
 async function loadConfig() {
   try {
     S.config = await api("/api/config");
     renderConfig();
-  } catch (e) { /* не критично */ }
+  } catch (e) { /* not critical */ }
 }
 
 function renderConfig() {
@@ -722,13 +759,13 @@ function renderConfig() {
   kv.innerHTML = Object.entries({
     "env": c.env,
     "LLM backend": c.llm_backend,
-    "Авто-одобрение гейтов": c.auto_approve_gates ? "включено (только dev)" : "выключено",
-    "Дневной лимит LLM, USD": c.daily_llm_spend_limit_usd,
-    "Провайдеры": (c.providers_enabled || []).join(", ") || "—",
-    "Netlify": c.has_netlify_token ? "токен есть" : "dry-run",
-    "Vercel": c.has_vercel_token ? "токен есть" : "dry-run",
-    "Notion": c.notion_configured ? "подключён" : "—",
-    "Telegram": c.telegram_configured ? "подключён" : "dry-run",
+    "Auto-approve gates": c.auto_approve_gates ? "on (dev only)" : "off",
+    "Daily LLM limit, USD": c.daily_llm_spend_limit_usd,
+    "Providers": (c.providers_enabled || []).join(", ") || "—",
+    "Netlify": c.has_netlify_token ? "token present" : "dry-run",
+    "Vercel": c.has_vercel_token ? "token present" : "dry-run",
+    "Notion": c.notion_configured ? "connected" : "—",
+    "Telegram": c.telegram_configured ? "connected" : "dry-run",
   }).map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("");
 }
 
@@ -745,10 +782,10 @@ async function loadThreads() {
       : 0;
     document.getElementById("kpi-progress").textContent = avg + "%";
     document.getElementById("kpi-threads-foot").textContent =
-      S.threads.filter(t => (t.phase || "") !== "done").length + " в работе";
+      S.threads.filter(t => (t.phase || "") !== "done").length + " active";
   } catch (e) {
     document.getElementById("threads-list").innerHTML =
-      '<div class="empty">Не удалось загрузить потоки: ' + esc(e.message) + '</div>';
+      '<div class="empty">Failed to load threads: ' + esc(e.message) + '</div>';
   }
 }
 
@@ -774,7 +811,7 @@ function renderThreads() {
   const el = document.getElementById("threads-list");
   const list = threadFiltered(S.threads);
   if (!list.length) {
-    el.innerHTML = '<div class="empty">Потоков нет. Запустите первый поток выше.</div>';
+    el.innerHTML = '<div class="empty">No threads yet. Start the first one above.</div>';
     return;
   }
   el.innerHTML = list.map(t => {
@@ -787,16 +824,16 @@ function renderThreads() {
           phasePill(t.phase) +
         '</div>' +
         (t.brief ? '<div class="brief">' + esc(t.brief) + '</div>' : '') +
-        (pending ? '<div class="pill yellow">◆ Ждёт решения владельца</div>' : '') +
+        (pending ? '<div class="pill yellow">◆ Awaiting the owner\'s decision</div>' : '') +
         '<div class="progress"><span class="dim mono">' + (t.tasks_done || 0) + '/' + (t.tasks_total || 0) + '</span>' +
           '<div class="bar"><i class="' + (pct >= 100 ? 'full' : '') + '" style="width:' + pct + '%"></i></div>' +
           '<span class="dim mono">' + pct + '%</span></div>' +
         ((t.errors || []).length ? '<div class="muted" style="color:var(--red);font-size:12px">⛔ ' + esc((t.errors || []).slice(-1)[0]) + '</div>' : '') +
-        '<div class="dim" style="font-size:11.5px">Обновлён: ' + esc(when(t.updated_at)) + '</div>' +
+        '<div class="dim" style="font-size:11.5px">Updated: ' + esc(when(t.updated_at)) + '</div>' +
         '<div class="foot"><div class="row">' +
-          '<button class="small primary" data-action="open-thread" data-id="' + esc(t.thread_id) + '">Открыть</button>' +
+          '<button class="small primary" data-action="open-thread" data-id="' + esc(t.thread_id) + '">Open</button>' +
           '<button class="small" data-action="resume-thread" data-id="' + esc(t.thread_id) + '">Resume</button>' +
-        '</div><button class="small ghost" data-action="deploy-thread" data-id="' + esc(t.project_id || t.thread_id) + '">Деплой</button></div>' +
+        '</div><button class="small ghost" data-action="deploy-thread" data-id="' + esc(t.project_id || t.thread_id) + '">Deploy</button></div>' +
       '</article>'
     );
   }).join("");
@@ -811,7 +848,7 @@ async function loadGates() {
     document.getElementById("nav-gates").textContent = String(pending);
     document.getElementById("kpi-gates").textContent = String(pending);
   } catch (e) {
-    document.getElementById("gates-list").innerHTML = '<div class="empty">Ошибка: ' + esc(e.message) + '</div>';
+    document.getElementById("gates-list").innerHTML = '<div class="empty">Error: ' + esc(e.message) + '</div>';
   }
 }
 
@@ -834,7 +871,7 @@ function renderGates() {
       .some(v => String(v || "").toLowerCase().includes(q));
   });
   if (!list.length) {
-    el.innerHTML = '<div class="empty">Гейтов с таким фильтром нет.</div>';
+    el.innerHTML = '<div class="empty">No gates match this filter.</div>';
     return;
   }
   el.innerHTML = list.map(g => {
@@ -845,18 +882,18 @@ function renderGates() {
         '<div class="title"><h4>' + esc(g.gate_type) + '</h4>' + statusPill(g.status) + '</div>' +
         '<div class="desc">' + esc(g.description) + '</div>' +
         '<div class="dim mono" style="font-size:11px">' + esc(g.gate_id) + ' · ' + esc(g.project_id) + '</div>' +
-        '<div class="dim" style="font-size:11.5px">Создан: ' + esc(when(g.created_at)) +
-          (g.expires_at ? ' · истекает: ' + esc(when(g.expires_at)) : '') + '</div>' +
+        '<div class="dim" style="font-size:11.5px">Created: ' + esc(when(g.created_at)) +
+          (g.expires_at ? ' · expires: ' + esc(when(g.expires_at)) : '') + '</div>' +
         (unlocks ? '<div class="row">' + unlocks + '</div>' : '') +
         gateContext(g) +
         (pending
           ? '<div class="row" style="margin-top:4px">' +
-              '<input id="comment-' + esc(g.gate_id) + '" placeholder="Комментарий (опционально)" style="flex:1;min-width:160px">' +
+              '<input id="comment-' + esc(g.gate_id) + '" placeholder="Comment (optional)" style="flex:1;min-width:160px">' +
               '<button class="green small" data-action="decide-gate" data-id="' + esc(g.gate_id) + '" data-approved="1">✓ Approve</button>' +
               '<button class="red small" data-action="decide-gate" data-id="' + esc(g.gate_id) + '" data-approved="0">✗ Reject</button>' +
             '</div>'
           : (g.decision
-              ? '<div class="dim" style="font-size:11.5px">Решение: ' + esc(g.decision.decision || "") +
+              ? '<div class="dim" style="font-size:11.5px">Decision: ' + esc(g.decision.decision || "") +
                 ' · ' + esc(g.decision.decided_by || "") + ' · ' + esc(when(g.decision.decided_at)) + '</div>'
               : '')) +
       '</div>'
@@ -881,15 +918,15 @@ async function loadOutreach() {
   const project = ((input && input.value) || "").trim();
   S.outreachProject = project;
   if (!project) {
-    body.innerHTML = '<div class="empty">Укажите ID потока: проспектинг живёт в состоянии потока.</div>';
+    body.innerHTML = '<div class="empty">Enter a thread ID: outreach lives in the thread state.</div>';
     return;
   }
-  body.innerHTML = '<div class="empty">Загрузка...</div>';
+  body.innerHTML = '<div class="empty">Loading...</div>';
   try {
     S.outreach = await api("/api/outreach/" + encodeURIComponent(project));
     renderOutreach();
   } catch (e) {
-    body.innerHTML = '<div class="empty">Не удалось загрузить проспектинг: ' + esc(e.message) + '</div>';
+    body.innerHTML = '<div class="empty">Failed to load outreach: ' + esc(e.message) + '</div>';
   }
 }
 
@@ -924,42 +961,42 @@ function renderOutreach() {
 
   parts.push(
     '<div class="grid cols-4" style="margin-bottom:16px">' +
-      '<div class="card kpi"><div class="label">Лиды из карт</div><div class="value">' + esc(c.leads || 0) +
-        '</div><div class="foot">' + esc(c.drafted || 0) + ' с готовым письмом</div></div>' +
-      '<div class="card kpi"><div class="label">Отправлено</div><div class="value">' + esc(c.sent || 0) +
-        '</div><div class="foot">' + esc(c.denied || 0) + ' отклонено · ' + esc(c.suppressed || 0) + ' отказ</div></div>' +
-      '<div class="card kpi"><div class="label">Троттлинг</div><div class="value">' + esc(c.throttled || 0) +
-        '</div><div class="foot">' + esc(c.duplicate || 0) + ' уже писали</div></div>' +
-      '<div class="card kpi"><div class="label">Писем за сутки</div><div class="value">' + esc(sentLog.today || 0) +
-        '</div><div class="foot">лимит ' + esc(limits.daily) + ' · домен ' + esc(limits.domain) + '</div></div>' +
+      '<div class="card kpi"><div class="label">Leads from maps</div><div class="value">' + esc(c.leads || 0) +
+        '</div><div class="foot">' + esc(c.drafted || 0) + ' with a ready letter</div></div>' +
+      '<div class="card kpi"><div class="label">Sent</div><div class="value">' + esc(c.sent || 0) +
+        '</div><div class="foot">' + esc(c.denied || 0) + ' denied · ' + esc(c.suppressed || 0) + ' unsubscribed</div></div>' +
+      '<div class="card kpi"><div class="label">Throttled</div><div class="value">' + esc(c.throttled || 0) +
+        '</div><div class="foot">' + esc(c.duplicate || 0) + ' already contacted</div></div>' +
+      '<div class="card kpi"><div class="label">Letters today</div><div class="value">' + esc(sentLog.today || 0) +
+        '</div><div class="foot">limit ' + esc(limits.daily) + ' · domain ' + esc(limits.domain) + '</div></div>' +
     '</div>'
   );
 
   parts.push(
-    '<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Почта и предохранители</h3>' +
+    '<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Mail and guardrails</h3>' +
       '<dl class="kv">' +
         '<dt>SMTP</dt><dd>' + (limits.smtp_configured
-          ? "настроен — письма уйдут после approve"
-          : "dry-run: без SMTP письмо пишется только в аудит") + '</dd>' +
-        '<dt>Пауза между письмами</dt><dd>' + esc(limits.delay_seconds) + ' с</dd>' +
-        '<dt>Cooldown адресата</dt><dd>' + esc(limits.cooldown_days) + ' дн.</dd>' +
-        '<dt>Журнал отправок</dt><dd class="mono">' + esc(sentLog.path || "") + '</dd>' +
-        '<dt>Записей в журнале</dt><dd>' + esc((sentLog.entries || []).length) + '</dd>' +
+          ? "configured — letters go out after an approve"
+          : "dry-run: without SMTP a letter only lands in the audit trail") + '</dd>' +
+        '<dt>Delay between letters</dt><dd>' + esc(limits.delay_seconds) + ' s</dd>' +
+        '<dt>Recipient cooldown</dt><dd>' + esc(limits.cooldown_days) + ' days</dd>' +
+        '<dt>Send log</dt><dd class="mono">' + esc(sentLog.path || "") + '</dd>' +
+        '<dt>Log entries</dt><dd>' + esc((sentLog.entries || []).length) + '</dd>' +
       '</dl>' +
       (sentLog.error
-        ? '<div class="banner" style="margin-top:10px"><span>⛔</span><span>Журнал не читается: ' +
+        ? '<div class="banner" style="margin-top:10px"><span>⛔</span><span>Send log is unreadable: ' +
           esc(sentLog.error) + '</span></div>'
         : '') +
     '</div>'
   );
 
-  parts.push('<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Лиды (' + leads.length + ')</h3>');
+  parts.push('<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Leads (' + leads.length + ')</h3>');
   if (!leads.length) {
-    parts.push('<div class="empty">Лидов нет. Включите FACTORY_OUTREACH_ENABLED=true и прогоните поток.</div>');
+    parts.push('<div class="empty">No leads. Set FACTORY_OUTREACH_ENABLED=true and run a thread.</div>');
   } else {
     parts.push(
       '<div style="overflow:auto"><table><thead><tr>' +
-        '<th>Предприятие</th><th>Город</th><th>Канал</th><th>Контакт</th><th>Письмо</th>' +
+        '<th>Business</th><th>City</th><th>Channel</th><th>Contact</th><th>Letter</th>' +
       '</tr></thead><tbody>' +
       leads.map(l => {
         const id = String(l.lead_id || "");
@@ -969,7 +1006,7 @@ function renderOutreach() {
           '<td>' + esc(l.city || "—") + '</td>' +
           '<td>' + esc(outreachChannel(l)) + '</td>' +
           '<td>' + esc(l.email || l.phone || l.website || "—") + '</td>' +
-          '<td>' + (draft ? esc(draft.subject || "") : '<span class="dim">не готовится</span>') + '</td>' +
+          '<td>' + (draft ? esc(draft.subject || "") : '<span class="dim">not drafted</span>') + '</td>' +
         '</tr>';
       }).join("") +
       '</tbody></table></div>'
@@ -979,9 +1016,9 @@ function renderOutreach() {
 
   if (log.length) {
     parts.push(
-      '<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Журнал отправок потока</h3>' +
+      '<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Thread send log</h3>' +
       '<div style="overflow:auto"><table><thead><tr>' +
-        '<th>Лид</th><th>Статус</th><th>Кому</th><th>Причина</th>' +
+        '<th>Lead</th><th>Status</th><th>To</th><th>Reason</th>' +
       '</tr></thead><tbody>' +
       log.map(item => '<tr>' +
         '<td>' + esc(item.lead || item.lead_id || "") + '</td>' +
@@ -994,14 +1031,14 @@ function renderOutreach() {
   }
 
   if (gates.length) {
-    parts.push('<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Гейты проспектинга</h3>');
+    parts.push('<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Outreach gates</h3>');
     parts.push(gates.map(g => {
       const allowed = (g.unlocks || []).filter(u => String(u).startsWith("send_to_customer:"));
       const pending = String(g.status || "") === "pending";
       return '<div class="row" style="justify-content:space-between;margin-bottom:10px;gap:10px">' +
         '<div><b>' + esc(g.gate_id || "") + '</b> <span class="dim">' + esc(g.description || "") + '</span>' +
-          '<div class="dim" style="font-size:12px">разрешит письма: ' + allowed.length +
-          ' · статус: ' + esc(g.status || "—") + '</div>' +
+          '<div class="dim" style="font-size:12px">allows letters: ' + allowed.length +
+          ' · status: ' + esc(g.status || "—") + '</div>' +
         '</div>' +
         (pending
           ? '<div class="row">' +
@@ -1015,14 +1052,14 @@ function renderOutreach() {
   }
 
   parts.push(
-    '<div class="card"><h3><span class="dot"></span>Список отказов (' + opt.length + ')</h3>' +
+    '<div class="card"><h3><span class="dot"></span>Unsubscribe list (' + opt.length + ')</h3>' +
     (opt.length
-      ? '<div style="overflow:auto"><table><thead><tr><th>Адрес</th><th>Причина</th><th>Когда</th></tr></thead><tbody>' +
+      ? '<div style="overflow:auto"><table><thead><tr><th>Address</th><th>Reason</th><th>When</th></tr></thead><tbody>' +
         opt.map(e => '<tr><td class="mono">' + esc(e.email || "") + '</td><td>' + esc(e.reason || "") +
           '</td><td>' + esc(when(e.created_at)) + '</td></tr>').join("") +
         '</tbody></table></div>'
-      : '<div class="empty">Отказов нет — никому из списка не пишем.</div>') +
-    '<div class="dim" style="font-size:12px;margin-top:8px">Файл: <span class="mono">' +
+      : '<div class="empty">No unsubscribes — nobody on this list gets a letter.</div>') +
+    '<div class="dim" style="font-size:12px;margin-top:8px">File: <span class="mono">' +
       esc((d.optout || {}).path || "") + '</span></div>' +
     '</div>'
   );
@@ -1032,11 +1069,11 @@ function renderOutreach() {
 
 async function loadSignals() {
   const el = document.getElementById("signals-list");
-  el.innerHTML = '<div class="empty">Загрузка сигналов...</div>';
+  el.innerHTML = '<div class="empty">Loading signals...</div>';
   try {
     const data = await api("/api/signals");
     document.getElementById("signals-total").textContent =
-      "Всего: " + data.total + " · backend: " + (data.backend || "—");
+      "Total: " + data.total + " · backend: " + (data.backend || "—");
     const list = (data.signals || []).filter(s => {
       if (!S.q) return true;
       const q = S.q.toLowerCase();
@@ -1049,9 +1086,9 @@ async function loadSignals() {
           (s.snippet ? '<div class="dim" style="margin-top:6px;font-size:12px">' + esc(s.snippet).slice(0, 220) + '</div>' : '') +
           '</div>'
         )).join("")
-      : '<div class="empty">Сигналов нет (или все отфильтрованы).</div>';
+      : '<div class="empty">No signals (or everything is filtered out).</div>';
   } catch (e) {
-    el.innerHTML = '<div class="empty">Не удалось загрузить сигналы: ' + esc(e.message) + '</div>';
+    el.innerHTML = '<div class="empty">Failed to load signals: ' + esc(e.message) + '</div>';
   }
 }
 
@@ -1064,7 +1101,7 @@ async function loadMetrics() {
     renderConfig();
     renderMetrics();
   } catch (e) {
-    toast("Метрики: " + e.message, "error");
+    toast("Metrics: " + e.message, "error");
   }
 }
 
@@ -1075,7 +1112,7 @@ function renderHealth() {
     "status": h.status,
     "env": h.env,
     "LLM backend": h.llm_backend,
-    "auto-approve": h.auto_approve_gates ? "включено" : "выключено",
+    "auto-approve": h.auto_approve_gates ? "on" : "off",
     "providers": (h.providers_enabled || []).join(", ") || "—",
     "time": when(h.time),
   }).map(([k, v]) => "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("");
@@ -1086,12 +1123,12 @@ function renderMetrics() {
   if (!m) return;
   const summary = document.getElementById("metrics-summary");
   const statuses = Object.entries(m.statuses || {}).map(([k, v]) => '<span class="pill">' + esc(k) + ': ' + esc(v) + '</span>').join(" ");
-  summary.innerHTML = '<span class="pill accent">Запросов: ' + esc(m.total_requests) + '</span>' + statuses;
+  summary.innerHTML = '<span class="pill accent">Requests: ' + esc(m.total_requests) + '</span>' + statuses;
   const rows = Object.entries(m.paths || {}).sort((a, b) => b[1].count - a[1].count);
   document.querySelector("#metrics-table tbody").innerHTML = rows.map(([path, v]) => (
     '<tr><td class="mono">' + esc(path) + '</td><td>' + esc(v.count) + '</td><td>' + esc(v.avg_ms) +
     '</td><td>' + esc(v.p95_ms) + '</td><td>' + esc(v.max_ms) + '</td></tr>'
-  )).join("") || '<tr><td colspan="5" class="muted">Пока нет данных.</td></tr>';
+  )).join("") || '<tr><td colspan="5" class="muted">No data yet.</td></tr>';
 }
 
 function fillAccess() {
@@ -1109,13 +1146,13 @@ async function loadAccount() {
   if (!S.access.key) {
     document.getElementById("acc-slug").textContent = S.access.tenant || "—";
     document.getElementById("acc-credits").textContent = "—";
-    document.getElementById("acc-email").textContent = "вход не выполнен";
+    document.getElementById("acc-email").textContent = "not signed in";
     document.getElementById("acc-invited").textContent = "—";
     document.getElementById("acc-reward").textContent = "—";
     document.getElementById("acc-invite").value = "";
     document.getElementById("acc-grant").textContent =
-      "Получите ключ на /login: после входа по ссылке кабинет заполнится сам.";
-    if (hint) hint.textContent = "Ключа в браузере нет: откройте /login и войдите по ссылке.";
+      "Get a key at /login: after signing in via the link the cabinet fills in by itself.";
+    if (hint) hint.textContent = "No key in this browser: open /login and sign in via the link.";
     return;
   }
   try {
@@ -1125,10 +1162,10 @@ async function loadAccount() {
   } catch (e) {
     document.getElementById("acc-slug").textContent = S.access.tenant || "—";
     document.getElementById("acc-credits").textContent = "—";
-    document.getElementById("acc-email").textContent = "ключ не принят";
+    document.getElementById("acc-email").textContent = "key rejected";
     document.getElementById("acc-invite").value = "";
     document.getElementById("acc-grant").textContent = "";
-    if (hint) hint.textContent = "Аккаунт не отвечает: " + e.message;
+    if (hint) hint.textContent = "The account is not responding: " + e.message;
   }
 }
 
@@ -1139,19 +1176,19 @@ function renderAccount(a) {
   document.getElementById("acc-email").textContent = a.email || "—";
   document.getElementById("acc-invited").textContent = fmt(r.invited, 0);
   document.getElementById("acc-invited-foot").textContent =
-    "дошли до релиза: " + fmt(r.released, 0);
+    "reached release: " + fmt(r.released, 0);
   document.getElementById("acc-reward").textContent = fmt(r.credits, 0);
   document.getElementById("acc-reward-foot").textContent =
-    "по " + fmt(r.reward, 0) + " за релиз приглашённого";
+    fmt(r.reward, 0) + " per invitee's release";
   const hint = document.getElementById("acc-key-hint");
   if (hint) {
-    hint.textContent = "Ключ в браузере: " + (a.key_hint || "—") +
-      " · последний вход: " + when(a.last_login_at);
+    hint.textContent = "Key in this browser: " + (a.key_hint || "—") +
+      " · last sign-in: " + when(a.last_login_at);
   }
   const inv = document.getElementById("acc-invite");
   if (inv) inv.value = r.url || r.path || "";
   document.getElementById("acc-grant").textContent =
-    "Пополнение: factory account grant " + (a.email || "<e-mail>") + " 5";
+    "Top-up: factory account grant " + (a.email || "<e-mail>") + " 5";
 }
 
 function logout() {
@@ -1161,16 +1198,16 @@ function logout() {
   const keyInput = document.getElementById("acc-key");
   if (keyInput) keyInput.value = "";
   loadAccount();
-  toast("Вы вышли: тенант и ключ стёрты из браузера", "ok");
+  toast("Signed out: tenant and key wiped from this browser", "ok");
 }
 
 function copyText(text, label) {
-  if (!text) { toast("Нечего копировать", "error"); return; }
-  const done = () => toast(label + " скопировано", "ok");
+  if (!text) { toast("Nothing to copy", "error"); return; }
+  const done = () => toast(label + " copied", "ok");
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(
       done,
-      () => toast("Браузер не дал скопировать", "error")
+      () => toast("The browser refused to copy", "error")
     );
     return;
   }
@@ -1179,7 +1216,7 @@ function copyText(text, label) {
   document.body.appendChild(ta);
   ta.select();
   try { document.execCommand("copy"); done(); }
-  catch (e) { toast("Браузер не дал скопировать", "error"); }
+  catch (e) { toast("The browser refused to copy", "error"); }
   document.body.removeChild(ta);
 }
 
@@ -1189,9 +1226,9 @@ function toggleKey() {
   input.type = input.type === "password" ? "text" : "password";
 }
 
-/* Мостик из /auth/<токен> (L67): тенант и ключ приходят во фрагменте адреса
-   `/#acct=<тенант>&key=<ключ>`. Фрагмент на сервер не уходит, а после чтения
-   адрес чистится — ключ не остаётся в истории и закладках. */
+/* Bridge from /auth/<token> (L67): the tenant and the key arrive in the URL fragment
+   `/#acct=<tenant>&key=<key>`. The fragment never reaches the server, and once read the
+   address is cleaned up — the key does not stay in history or bookmarks. */
 function applyAuthHash() {
   const h = String(location.hash || "");
   if (h.indexOf("acct=") < 0) return false;
@@ -1215,16 +1252,16 @@ async function openThread(id) {
     const t = await api("/api/threads/" + encodeURIComponent(id));
     S.thread = t;
     S.ptab = "overview";
-    document.getElementById("drawer-title").textContent = "Поток " + t.thread_id;
+    document.getElementById("drawer-title").textContent = "Thread " + t.thread_id;
     document.getElementById("drawer-sub").innerHTML =
       phasePill(t.phase) + ' <span class="dim">' + (t.tasks_done || 0) + '/' + (t.tasks_total || 0) +
-      ' задач · ' + Math.round(t.overall_progress_pct || 0) + '% · ' + esc(t.project_id || "") + '</span>';
+      ' tasks · ' + Math.round(t.overall_progress_pct || 0) + '% · ' + esc(t.project_id || "") + '</span>';
     document.querySelectorAll("#drawer-tabs button").forEach(b => b.classList.toggle("active", b.dataset.ptab === "overview"));
     renderDrawer();
     document.getElementById("drawer").classList.add("open");
     document.body.style.overflow = "hidden";
   } catch (e) {
-    toast("Поток: " + e.message, "error");
+    toast("Thread: " + e.message, "error");
   }
 }
 
@@ -1235,11 +1272,11 @@ function closeDrawer() {
 
 function drawerPane(name) {
   const t = S.thread;
-  if (!t) return '<div class="empty">Нет данных.</div>';
+  if (!t) return '<div class="empty">No data.</div>';
   if (name === "overview") return paneOverview(t);
   if (name === "market") return paneMarket(t);
   if (name === "tasks") return paneTasks(t);
-  if (name === "gates") return (t.gates || []).length ? t.gates.map(g => gateCardMini(g)).join("") : '<div class="empty">Гейтов нет.</div>';
+  if (name === "gates") return (t.gates || []).length ? t.gates.map(g => gateCardMini(g)).join("") : '<div class="empty">No gates.</div>';
   if (name === "artifacts") return paneArtifacts(t);
   if (name === "audit") return paneAudit(t);
   return "";
@@ -1251,36 +1288,35 @@ function renderDrawer() {
 }
 
 function paneOverview(t) {
-  const files = t.files || [];
   const published = t.published || [];
   const strategy = t.strategy;
   return (
     '<div class="grid cols-2">' +
-      '<div class="card"><h3><span class="dot"></span>Состояние</h3><dl class="kv">' +
-        '<dt>Фаза</dt><dd>' + phasePill(t.phase) + '</dd>' +
-        '<dt>Прогресс</dt><dd>' + esc(t.overall_progress_pct) + '% · ' + esc(t.tasks_done) + '/' + esc(t.tasks_total) + '</dd>' +
-        '<dt>Проект</dt><dd class="mono">' + esc(t.project_id) + '</dd>' +
+      '<div class="card"><h3><span class="dot"></span>State</h3><dl class="kv">' +
+        '<dt>Phase</dt><dd>' + phasePill(t.phase) + '</dd>' +
+        '<dt>Progress</dt><dd>' + esc(t.overall_progress_pct) + '% · ' + esc(t.tasks_done) + '/' + esc(t.tasks_total) + '</dd>' +
+        '<dt>Project</dt><dd class="mono">' + esc(t.project_id) + '</dd>' +
         '<dt>Workdir</dt><dd class="mono">' + esc(t.workdir || "—") + '</dd>' +
-        '<dt>Бриф</dt><dd>' + esc(t.brief || "—") + '</dd>' +
-        '<dt>Обновлён</dt><dd>' + esc(when(t.updated_at)) + '</dd>' +
+        '<dt>Brief</dt><dd>' + esc(t.brief || "—") + '</dd>' +
+        '<dt>Updated</dt><dd>' + esc(when(t.updated_at)) + '</dd>' +
       '</dl>' +
       '<div class="row" style="margin-top:14px">' +
         '<button class="small" data-action="resume-thread" data-id="' + esc(t.thread_id) + '">▶ Resume</button>' +
-        '<button class="small" data-action="deploy-thread" data-id="' + esc(t.project_id || t.thread_id) + '">Деплой</button>' +
+        '<button class="small" data-action="deploy-thread" data-id="' + esc(t.project_id || t.thread_id) + '">Deploy</button>' +
       '</div></div>' +
-      '<div class="card"><h3><span class="dot"></span>Публикация и стратегия</h3>' +
+      '<div class="card"><h3><span class="dot"></span>Publishing and strategy</h3>' +
         '<dl class="kv">' +
           '<dt>Publish gate</dt><dd class="mono">' + esc(t.publish_gate_id || "—") + '</dd>' +
-          '<dt>Опубликовано</dt><dd>' + (published.length ? published.map(p => esc(p.platform || "")).join(", ") : "—") + '</dd>' +
+          '<dt>Published</dt><dd>' + (published.length ? published.map(p => esc(p.platform || "")).join(", ") : "—") + '</dd>' +
           '<dt>Strategy action</dt><dd>' + (strategy ? esc(strategy.next_action) : "—") + '</dd>' +
           '<dt>Strategy cycle</dt><dd>' + esc(t.strategy_cycles || 0) + '</dd>' +
-          '<dt>Feedback</dt><dd>' + ((t.feedback_report || {}).feedback_count || 0) + ' отзывов</dd>' +
+          '<dt>Feedback</dt><dd>' + ((t.feedback_report || {}).feedback_count || 0) + ' reviews</dd>' +
         '</dl>' +
         (strategy ? strategyBlock(strategy) : "") +
       '</div>' +
     '</div>' +
-    (t.latest_report ? '<div class="card" style="margin-top:16px"><h3><span class="dot"></span>Ежедневный отчёт</h3><pre class="ctx" style="max-height:none">' + esc(t.latest_report) + '</pre></div>' : '') +
-    ((t.errors || []).length ? '<div class="card" style="margin-top:16px"><h3><span class="dot"></span>Ошибки</h3>' +
+    (t.latest_report ? '<div class="card" style="margin-top:16px"><h3><span class="dot"></span>Daily report</h3><pre class="ctx" style="max-height:none">' + esc(t.latest_report) + '</pre></div>' : '') +
+    ((t.errors || []).length ? '<div class="card" style="margin-top:16px"><h3><span class="dot"></span>Errors</h3>' +
       t.errors.map(e => '<div class="dim" style="color:var(--red);font-size:12.5px">⛔ ' + esc(e) + '</div>').join("") + '</div>' : '')
   );
 }
@@ -1301,8 +1337,8 @@ function strategyBlock(s) {
 function paneMarket(t) {
   const analyses = t.market_analyses || [];
   const raw = t.shortlisted || t.ideas || [];
-  // Скауты могут вернуть одну и ту же идею несколько раз (одинаковый idea_id):
-  // в панели владельца она должна быть ровно одна.
+  // Scouts may return the same idea several times (the same idea_id):
+  // in the owner's panel it must appear exactly once.
   const seen = new Set();
   const ideas = raw.filter(i => {
     const key = i.idea_id || i.title;
@@ -1319,10 +1355,10 @@ function paneMarket(t) {
         (ma && ma.is_blue_ocean ? '<span class="pill cyan">◈ Blue Ocean</span>' : '<span class="pill">red ocean</span>') +
       '</div>' +
       '<div class="dim" style="margin:6px 0 10px">' + esc(i.description || "") + '</div>' +
-      (ma ? marketSummary(ma) + ercBlock(ma.blue_ocean) : '<div class="muted">Анализ рынка ещё не выполнен.</div>') +
+      (ma ? marketSummary(ma) + ercBlock(ma.blue_ocean) : '<div class="muted">The market analysis has not run yet.</div>') +
     '</div>';
   }).join("");
-  return ideaCards || '<div class="empty">Идей пока нет.</div>';
+  return ideaCards || '<div class="empty">No ideas yet.</div>';
 }
 
 function marketSummary(m) {
@@ -1334,11 +1370,11 @@ function marketSummary(m) {
     kpiMini("Market score", score == null ? "—" : fmt(score, 3)) +
   '</div>' +
   '<dl class="kv">' +
-    '<dt>Персона</dt><dd>' + esc((m.target_user || {}).name || "—") + ' · ' + esc((m.target_user || {}).segment || "") + '</dd>' +
+    '<dt>Persona</dt><dd>' + esc((m.target_user || {}).name || "—") + ' · ' + esc((m.target_user || {}).segment || "") + '</dd>' +
     '<dt>TAM / SAM / SOM</dt><dd>' + esc(fmt(m.tam_usd, 0)) + ' / ' + esc(fmt(m.sam_usd, 0)) + ' / ' + esc(fmt(m.som_usd, 0)) + '</dd>' +
-    '<dt>Рвы</dt><dd>' + esc((m.moats || []).join(", ") || "—") + '</dd>' +
-    '<dt>Инвестиции</dt><dd>' + esc(fmt(m.investment_potential_usd, 0)) + ' · payback ' + esc(m.payback_months) + ' мес.</dd>' +
-    '<dt>Вердикт LLM / детерминированный</dt><dd>' + esc(m.verdict || "—") + ' / ' + esc(m.deterministic_verdict || "—") + '</dd>' +
+    '<dt>Moats</dt><dd>' + esc((m.moats || []).join(", ") || "—") + '</dd>' +
+    '<dt>Investment</dt><dd>' + esc(fmt(m.investment_potential_usd, 0)) + ' · payback ' + esc(m.payback_months) + ' mo</dd>' +
+    '<dt>LLM verdict / deterministic</dt><dd>' + esc(m.verdict || "—") + ' / ' + esc(m.deterministic_verdict || "—") + '</dd>' +
   '</dl>';
 }
 
@@ -1355,7 +1391,7 @@ function ercBlock(bo) {
   );
   return '<div class="divider"></div>' +
     '<div class="row" style="justify-content:space-between;margin-bottom:8px"><b>Blue Ocean / ERRC</b>' +
-      '<span class="dim">score: ' + esc(fmt(bo.score, 3)) + ' · ' + (bo.is_blue_ocean ? 'квалифицирован' : 'не квалифицирован') + '</span></div>' +
+      '<span class="dim">score: ' + esc(fmt(bo.score, 3)) + ' · ' + (bo.is_blue_ocean ? 'qualified' : 'not qualified') + '</span></div>' +
     '<div class="erc-columns">' +
       col("eliminate", "Eliminate", bo.eliminate) +
       col("reduce", "Reduce", bo.reduce) +
@@ -1374,23 +1410,23 @@ function paneTasks(t) {
       statusPill((r || {}).status) + '</td><td>' + esc((r || {}).test_result || "—") + '</td><td class="mono">' +
       esc((r || {}).commit || "") + '</td><td class="dim">' + esc(((r || {}).error_log || "").slice(0, 120)) + '</td></tr>';
   }).join("");
-  return '<div class="card"><h3><span class="dot"></span>Задачи (' + Object.keys(tasks).length + ')</h3>' +
-    '<div style="overflow:auto"><table><thead><tr><th>ID</th><th>Задача</th><th>Статус</th><th>Тест</th><th>Коммит</th><th>Ошибка</th></tr></thead>' +
-    '<tbody>' + (rows || '<tr><td colspan="6" class="muted">Нет задач.</td></tr>') + '</tbody></table></div>' +
+  return '<div class="card"><h3><span class="dot"></span>Tasks (' + Object.keys(tasks).length + ')</h3>' +
+    '<div style="overflow:auto"><table><thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Test</th><th>Commit</th><th>Error</th></tr></thead>' +
+    '<tbody>' + (rows || '<tr><td colspan="6" class="muted">No tasks.</td></tr>') + '</tbody></table></div>' +
     (t.verification_report ? verificationBlock(t.verification_report) : "") + '</div>';
 }
 
 function verificationBlock(v) {
   const findings = (v.findings || []).slice(0, 20);
   return '<div class="divider"></div><div class="row" style="justify-content:space-between">' +
-    '<b>Верификация</b><span class="pill ' + (v.verdict === "passed" ? "green" : v.verdict === "escalated" ? "yellow" : "red") + '">' +
+    '<b>Verification</b><span class="pill ' + (v.verdict === "passed" ? "green" : v.verdict === "escalated" ? "yellow" : "red") + '">' +
     esc(v.verdict) + '</span></div>' +
-    '<div class="dim" style="font-size:12px;margin:4px 0">модель: ' + esc(v.verifier_model || "—") + ' · попыток: ' + esc(v.attempts) + '</div>' +
+    '<div class="dim" style="font-size:12px;margin:4px 0">model: ' + esc(v.verifier_model || "—") + ' · attempts: ' + esc(v.attempts) + '</div>' +
     (findings.length ? findings.map(f => (
       '<div class="dim" style="font-size:12px;margin-top:4px">' +
         '<span class="pill ' + (f.severity === "critical" || f.severity === "error" ? "red" : "yellow") + '">' + esc(f.severity) + '</span> ' +
         esc(f.title) + ' <span class="muted">— ' + esc((f.detail || "").slice(0, 160)) + '</span></div>'
-    )).join("") : '<div class="muted" style="font-size:12px">Замечаний нет.</div>');
+    )).join("") : '<div class="muted" style="font-size:12px">No findings.</div>');
 }
 
 function paneArtifacts(t) {
@@ -1402,23 +1438,23 @@ function paneArtifacts(t) {
     '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>'
   )).join("");
   return '<div class="grid cols-2">' +
-    '<div class="card"><h3><span class="dot"></span>Файлы проекта (' + files.length + ')</h3>' +
-      '<div style="max-height:420px;overflow:auto"><table><thead><tr><th>Путь</th><th>Размер</th></tr></thead><tbody>' +
-      (fileRows || '<tr><td colspan="2" class="muted">Нет файлов.</td></tr>') + '</tbody></table></div></div>' +
-    '<div class="card"><h3><span class="dot"></span>Маркетинг</h3>' +
-      (kit ? '<dl class="kv">' + kit + '</dl>' : '<div class="muted">Комплект ещё не готов.</div>') +
-      '<div class="divider"></div><b>Публикации</b>' +
+    '<div class="card"><h3><span class="dot"></span>Project files (' + files.length + ')</h3>' +
+      '<div style="max-height:420px;overflow:auto"><table><thead><tr><th>Path</th><th>Size</th></tr></thead><tbody>' +
+      (fileRows || '<tr><td colspan="2" class="muted">No files.</td></tr>') + '</tbody></table></div></div>' +
+    '<div class="card"><h3><span class="dot"></span>Marketing</h3>' +
+      (kit ? '<dl class="kv">' + kit + '</dl>' : '<div class="muted">The kit is not ready yet.</div>') +
+      '<div class="divider"></div><b>Published</b>' +
       (published.length ? published.map(p => '<div class="dim" style="font-size:12px">' + esc(p.platform) +
         ' · dry_run=' + esc(p.dry_run) + ' · ' + esc(p.published_at || "") +
-        (p.error ? ' · ошибка: ' + esc(p.error) : '') + '</div>').join("") : '<div class="muted" style="font-size:12px">Нет.</div>') +
+        (p.error ? ' · error: ' + esc(p.error) : '') + '</div>').join("") : '<div class="muted" style="font-size:12px">None.</div>') +
     '</div></div>';
 }
 
 function paneAudit(t) {
   const log = (t.audit_log || []).slice(-80).reverse();
-  return '<div class="card"><h3><span class="dot"></span>Аудит-трейл (' + (t.audit_log || []).length + ')</h3>' +
+  return '<div class="card"><h3><span class="dot"></span>Audit trail (' + (t.audit_log || []).length + ')</h3>' +
     (log.length ? log.map(line => '<div class="mono" style="padding:6px 0;border-bottom:1px solid var(--border-soft);color:var(--dim)">' +
-      esc(line) + '</div>').join("") : '<div class="empty">Аудит пуст.</div>') + '</div>';
+      esc(line) + '</div>').join("") : '<div class="empty">The audit trail is empty.</div>') + '</div>';
 }
 
 function gateCardMini(g) {
@@ -1427,7 +1463,7 @@ function gateCardMini(g) {
     '<div class="title"><h4>' + esc(g.gate_type) + '</h4>' + statusPill(g.status) + '</div>' +
     '<div class="desc">' + esc(g.description) + '</div>' +
     '<div class="mono dim" style="font-size:11px">' + esc(g.gate_id) + '</div>' +
-    (pending ? '<div class="row"><input id="comment-' + esc(g.gate_id) + '" placeholder="Комментарий">' +
+    (pending ? '<div class="row"><input id="comment-' + esc(g.gate_id) + '" placeholder="Comment">' +
       '<button class="green small" data-action="decide-gate" data-id="' + esc(g.gate_id) + '" data-approved="1">✓</button>' +
       '<button class="red small" data-action="decide-gate" data-id="' + esc(g.gate_id) + '" data-approved="0">✗</button></div>' : "") +
   '</div>';
@@ -1435,9 +1471,9 @@ function gateCardMini(g) {
 
 /* ------------------------------------------------------------------ actions */
 
-/* Ремейк (L60): витрина чужого релиза ведёт сюда — /?remix=<project_id>.
-   Карточка берётся публичным /api/showcase/<id>, идея подставляется в форму,
-   а источником потока становится remix:<id>. Текст можно поправить. */
+/* Remix (L60): another release's showcase leads here — /?remix=<project_id>.
+   The card comes from the public /api/showcase/<id>, the idea is prefilled into the form,
+   and the thread source becomes remix:<id>. The text can be edited. */
 async function prefillRemix() {
   const remix = new URLSearchParams(location.search).get("remix");
   if (!remix) return;
@@ -1450,11 +1486,11 @@ async function prefillRemix() {
     box.dataset.remix = card.project_id;
     box.style.display = "";
     document.getElementById("run-remix-text").innerHTML =
-      "Ремейк релиза <b>" + esc(card.title) + "</b> — идея подставлена, её можно поправить. " +
-      '<a href="/p/' + encodeURIComponent(card.project_id) + '" target="_blank">Открыть витрину</a>';
+      "Remix of the release <b>" + esc(card.title) + "</b> — the idea is prefilled, edit it as you like. " +
+      '<a href="/p/' + encodeURIComponent(card.project_id) + '" target="_blank">Open the showcase</a>';
     setView("overview");
   } catch (e) {
-    toast("Ремейк: " + e.message, "error");
+    toast("Remix: " + e.message, "error");
   }
 }
 
@@ -1469,7 +1505,7 @@ async function runThread() {
   const btn = document.querySelector('[data-action="run-thread"]');
   btn.disabled = true;
   const old = btn.textContent;
-  btn.innerHTML = '<span class="spinner"></span> Запуск';
+  btn.innerHTML = '<span class="spinner"></span> Starting';
   try {
     if (asyncMode) {
       const res = await api("/api/threads/run-async", {
@@ -1477,7 +1513,7 @@ async function runThread() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      toast("Задание " + res.job_id + " запущено");
+      toast("Job " + res.job_id + " started");
       await pollJob(res.job_id);
     } else {
       const res = await api("/api/threads/run", {
@@ -1485,11 +1521,11 @@ async function runThread() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      toast(res.message || "Поток запущен", "ok");
+      toast(res.message || "Thread started", "ok");
     }
     await Promise.all([loadThreads(), loadGates()]);
   } catch (e) {
-    toast("Запуск: " + e.message, "error");
+    toast("Start: " + e.message, "error");
   } finally {
     btn.disabled = false;
     btn.textContent = old;
@@ -1501,11 +1537,11 @@ async function pollJob(jobId) {
     await new Promise(r => setTimeout(r, 1500));
     try {
       const job = await api("/api/jobs/" + encodeURIComponent(jobId));
-      if (job.status === "done") { toast("Задание завершено", "ok"); return job; }
-      if (job.status === "error") { toast("Задание упало: " + (job.error || ""), "error"); return job; }
-    } catch (e) { /* продолжаем */ }
+      if (job.status === "done") { toast("Job finished", "ok"); return job; }
+      if (job.status === "error") { toast("Job failed: " + (job.error || ""), "error"); return job; }
+    } catch (e) { /* keep polling */ }
   }
-  toast("Задание всё ещё выполняется — откройте поток позже");
+  toast("The job is still running — open the thread later");
 }
 
 async function resumeThread(id) {
@@ -1515,7 +1551,7 @@ async function resumeThread(id) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ thread_id: id }),
     });
-    toast("Поток " + id + ": " + (res.message || "продолжен"), "ok");
+    toast("Thread " + id + ": " + (res.message || "resumed"), "ok");
     await Promise.all([loadThreads(), loadGates()]);
     if (S.thread && S.thread.thread_id === id) openThread(id);
   } catch (e) {
@@ -1530,9 +1566,9 @@ async function deployProject(id) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ project_id: id }),
     });
-    toast("Деплой: " + (res.url || res.status || "готово"), res.ok ? "ok" : "error");
+    toast("Deploy: " + (res.url || res.status || "done"), res.ok ? "ok" : "error");
   } catch (e) {
-    toast("Деплой: " + e.message, "error");
+    toast("Deploy: " + e.message, "error");
   }
 }
 
@@ -1545,11 +1581,11 @@ async function decideGate(id, approved) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ approved, decided_by: "web-owner", comment }),
     });
-    toast("Гейт " + id + " → " + res.status, approved ? "ok" : "error");
+    toast("Gate " + id + " → " + res.status, approved ? "ok" : "error");
     await Promise.all([loadGates(), loadThreads()]);
     if (S.thread && (S.thread.gates || []).some(g => g.gate_id === id)) openThread(S.thread.thread_id);
   } catch (e) {
-    toast("Решение гейта: " + e.message, "error");
+    toast("Gate decision: " + e.message, "error");
   }
 }
 
@@ -1558,7 +1594,7 @@ async function reloadSettings() {
     const headers = {};
     if (S.access.admin) headers["X-Admin-Token"] = S.access.admin;
     const res = await api("/api/admin/reload-settings", { method: "POST", headers });
-    toast("Настройки перечитаны: " + res.status, "ok");
+    toast("Settings reloaded: " + res.status, "ok");
     await Promise.all([loadHealth(), loadConfig()]);
   } catch (e) {
     toast("Reload: " + e.message, "error");
@@ -1572,7 +1608,7 @@ function saveAccess() {
     admin: document.getElementById("set-admin").value.trim(),
   };
   localStorage.setItem("factory.access", JSON.stringify(S.access));
-  toast("Доступ сохранён в браузере", "ok");
+  toast("Access saved in this browser", "ok");
   refreshAll();
 }
 
@@ -1640,9 +1676,9 @@ document.addEventListener("click", (ev) => {
   else if (a === "reload-settings") reloadSettings();
   else if (a === "refresh-account") loadAccount();
   else if (a === "toggle-key") toggleKey();
-  else if (a === "copy-key") copyText(S.access.key || "", "Ключ");
+  else if (a === "copy-key") copyText(S.access.key || "", "Key");
   else if (a === "copy-invite") copyText(
-    (document.getElementById("acc-invite") || {}).value || "", "Ссылка приглашения");
+    (document.getElementById("acc-invite") || {}).value || "", "Invite link");
   else if (a === "logout") logout();
 });
 

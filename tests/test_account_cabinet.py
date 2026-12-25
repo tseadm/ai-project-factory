@@ -438,7 +438,7 @@ def test_spa_has_the_account_view():
 
 def test_spa_account_view_is_wired_into_the_router():
     html = _spa()
-    assert 'account: ["Аккаунт"' in html
+    assert 'account: ["Account"' in html
     assert 'if (name === "account") loadAccount();' in html
 
 
@@ -463,7 +463,7 @@ def test_spa_logout_clears_the_stored_access():
     html = _spa()
     assert "function logout()" in html
     assert 'localStorage.removeItem("factory.access")' in html
-    assert 'toast("Вы вышли' in html
+    assert 'toast("Signed out' in html
 
 
 def test_spa_is_served_with_the_account_view(client):

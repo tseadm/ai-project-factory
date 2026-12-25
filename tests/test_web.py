@@ -375,7 +375,8 @@ def test_index_html_has_prospecting_view(client):
     assert 'id="outreach-project"' in html, "выбор потока (проекта)"
     assert "loadOutreach" in html, "загрузка данных раздела"
     assert "/api/outreach/" in html, "эндпоинт проспектинга"
-    assert "Проспектинг" in html
+    # L68: интерфейс дашборда — на английском, поэтому пункт называется «Outreach».
+    assert "Outreach" in html
 
 
 def test_favicon(client):
