@@ -135,6 +135,9 @@ class IndependentVerifier(Agent):
         # L83: у приложения с входом должны быть настоящие пользователи и БД,
         # а не запись в localStorage.
         self._check_auth(report, idea)
+        # L84: если продукт продаёт — у него должны быть провайдер, подписанный
+        # вебхук и записанные заказы, а не кнопка «Оплатить».
+        self._check_payments(report, idea)
         self._check_spec(report, idea, task_graph)
         self._check_contracts(report, task_graph, project_state)
         self._check_external(report)
@@ -292,6 +295,45 @@ class IndependentVerifier(Agent):
                 detail=(
                     f"{gap}. Каркас фабрики (L83) кладёт app/db.py, app/auth.py, "
                     "app/auth_routes.py и тест входа — их достаточно подключить."
+                ),
+                file="",
+            ))
+
+    # -------------------------------------------------------------------- оплата
+
+    def _check_payments(self, report: VerificationReport, idea: Idea | None) -> None:
+        """L84: настоящая ли в продукте оплата.
+
+        Продукт, который обещает «тарифы» или «подписку», а денег не принимает,
+        — это демо. Проверка смотрит смысл (провайдер, создание чекаута, вебхук
+        с проверкой подписи, таблицы заказов, тест), а не имена файлов.
+        """
+        from factory.services import product_payments
+
+        info = product_payments.check_payments(self.workdir, idea)
+        if not info.applicable:
+            return
+        report.checks_run.append("payments:scaffold")
+
+        for path in info.card_data:
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="Карта плательщика проходит через продукт",
+                detail=(
+                    f"{path}: в продукте есть поля PAN/CVC — это PCI DSS, а не "
+                    "оплата. Карту должен принимать провайдер (Stripe Checkout), "
+                    "а продукт — получать только подписанный вебхук."
+                ),
+                file=path,
+            ))
+
+        for gap in info.gaps:
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="У продукта нет настоящей оплаты",
+                detail=(
+                    f"{gap}. Каркас фабрики (L84) кладёт app/payments.py, "
+                    "app/payment_routes.py и тест оплаты — их достаточно подключить."
                 ),
                 file="",
             ))

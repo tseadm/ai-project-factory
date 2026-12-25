@@ -43,6 +43,7 @@ from factory.services import (
     lead_demo,
     niche_templates,
     product_metrics,
+    product_payments,
     referrals,
     release,
     showcase,
@@ -1088,6 +1089,10 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
     # перетирается (к готовому app/main.py подключается лишь роутер входа).
     scaffold = app_scaffold.ensure(workdir, idea)
     scaffold_note = scaffold.note()
+    # L84: оплата — тоже часть забега. Каркас оплаты опирается на контракт L83
+    # (сессия и `user_by_token`), поэтому идёт вторым и тоже ничего не перетирает.
+    payments = product_payments.ensure(workdir, idea)
+    payments_note = payments.note()
 
     attempt = int(state.get("verification_attempts", 0)) + 1
     quorum = (
@@ -1146,8 +1151,10 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
         "phase": "verification",
         "swarm": swarm,
         "scaffold": scaffold.as_dict(),
+        "payments": payments.as_dict(),
         "audit_log": [f"verification attempt {attempt}: {report.verdict}"]
-        + ([f"L83 каркас входа: {scaffold_note}"] if scaffold_note else []),
+        + ([f"L83 каркас входа: {scaffold_note}"] if scaffold_note else [])
+        + ([f"L84 каркас оплаты: {payments_note}"] if payments_note else []),
     }
 
     # Авто-фикс вместо эскалации: блокирующие находки -> задачи-фиксы, поток
