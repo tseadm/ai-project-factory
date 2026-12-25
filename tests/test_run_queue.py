@@ -788,9 +788,11 @@ def test_execute_of_a_plain_run_asks_the_graph(fake_queue, monkeypatch):
     seen: dict = {}
 
     class _Graph:
-        def run(self, thread_id: str, initial=None):  # noqa: ANN001
+        # `on_step` (L76) — зритель «театра шагов»: воркер отдаёт его графу.
+        def run(self, thread_id: str, initial=None, on_step=None):  # noqa: ANN001
             seen["thread_id"] = thread_id
             seen["initial"] = initial
+            seen["on_step"] = on_step
             return {"phase": "verification", "idea_gate_id": "gate-9"}
 
         def close(self) -> None:
@@ -801,6 +803,7 @@ def test_execute_of_a_plain_run_asks_the_graph(fake_queue, monkeypatch):
     outcome = worker.execute(run)
     assert seen["thread_id"] == "thread-x"
     assert seen["initial"] == {"brief": "бриф"}
+    assert callable(seen["on_step"]), "шаги забега должен писать зритель (L76)"
     assert seen["closed"] is True
     assert outcome["gate_id"] == "gate-9"
 

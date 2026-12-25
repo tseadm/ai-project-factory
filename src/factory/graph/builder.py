@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from typing import Any
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
@@ -460,8 +461,17 @@ class FactoryGraph:
 
     # ------------------------------------------------------------------
 
-    def run(self, thread_id: str, initial: dict | None = None) -> dict:
+    def run(
+        self,
+        thread_id: str,
+        initial: dict | None = None,
+        on_step: Any = None,
+    ) -> dict:
         """Запустить/продолжить поток. Возвращает итоговое состояние.
+
+        `on_step` (L76) — зритель «театра шагов»: граф идёт потоком и после
+        каждого узла отдаёт `(узел, что он вернул)` наружу. Без зрителя забег
+        исполняется одним `invoke`, как раньше.
 
         Обработчик KILL_CONTINUE: решение владельца по гейту ежедневного отчёта
         не имеет собственного узла графа, поэтому применяется при resume:
@@ -489,7 +499,9 @@ class FactoryGraph:
             or thread_id
         )
         with bind_project(str(project_id)):
-            return self._run(thread_id, initial)
+            if on_step is None:
+                return self._run(thread_id, initial)
+            return self._run(thread_id, initial, on_step)
 
     def publish_from_gate(self, gate_id: str, thread_id: str = "") -> dict:
         """Последняя миля публикации: одобренный гейт -> черновик уходит в свет (L28).
@@ -657,7 +669,12 @@ class FactoryGraph:
                 merged[field] = list(st.get(field) or []) + list(merged[field] or [])
         return merged
 
-    def _run(self, thread_id: str, initial: dict | None = None) -> dict:
+    def _run(
+        self,
+        thread_id: str,
+        initial: dict | None = None,
+        on_step: Any = None,
+    ) -> dict:
         """Тело прогона (без привязки расхода к потоку)."""
         config = {"configurable": {"thread_id": thread_id}}
         if not initial:
@@ -710,7 +727,10 @@ class FactoryGraph:
         # Владелец потока — часть записи (L29): без него чекпоинт нельзя
         # проверить на принадлежность, если БД общая для нескольких тенантов.
         payload["tenant_id"] = self.tenant_id
-        out = self.graph.invoke(payload, config=config)
+        if on_step is None:
+            out = self.graph.invoke(payload, config=config)
+        else:
+            out = _streamed(self.graph, payload, config, on_step)
         return out
 
     def _resume_after_escalation(self, config: dict, st: dict) -> dict:
@@ -810,3 +830,41 @@ def create_factory_graph(
     if tenant_id:
         return FactoryGraph(get_tenant_settings(tenant_id))
     return FactoryGraph(get_settings())
+
+
+def _chunk(chunk: Any) -> tuple[str, Any]:
+    """Чанк потока LangGraph -> (режим, данные). Незнакомая форма — как `values`."""
+    if isinstance(chunk, tuple) and len(chunk) == 2 and isinstance(chunk[0], str):
+        return chunk[0], chunk[1]
+    return "values", chunk
+
+
+def _streamed(graph: Any, payload: dict, config: dict, on_step: Any) -> dict:
+    """Прогнать граф потоком и отдать каждый шаг узла наружу (L76).
+
+    `stream_mode=["updates", "values"]` даёт и шаги (`updates` — что вернул
+    узел), и состояние целиком (`values`): последний `values` равен результату
+    `invoke`, поэтому итог забега не меняется — меняется только то, что
+    владелец видит по дороге к нему.
+
+    Зритель не участвует в забеге: его ошибка — потерянная строка ленты, а не
+    отказ продукта. Граф-дабл без `stream` исполняется обычным `invoke`.
+    """
+    stream = getattr(graph, "stream", None)
+    if not callable(stream):
+        return graph.invoke(payload, config=config)
+    out: dict = {}
+    for chunk in stream(payload, config=config, stream_mode=["updates", "values"]):
+        mode, data = _chunk(chunk)
+        if mode == "values":
+            if isinstance(data, dict):
+                out = data
+        elif mode == "updates" and isinstance(data, dict):
+            for node, update in data.items():
+                try:
+                    on_step(node, update)
+                except Exception as exc:  # noqa: BLE001 — зритель не роняет забег
+                    logger.warning("Шаг узла %s не отдан зрителю: %s", node, exc)
+    if not out:
+        logger.warning("Поток графа не дал состояния — итог забега пуст")
+    return out

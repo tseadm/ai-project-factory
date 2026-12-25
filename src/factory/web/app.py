@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field
 from factory.config import clear_settings_cache, get_settings, get_tenant_settings
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
-from factory.services import infra_provision, journal, product_metrics, run_queue
+from factory.services import infra_provision, journal, product_metrics, run_queue, run_trace
 from factory.services.api_access import (
     ApiKey,
     RateLimiter,
@@ -1081,16 +1081,21 @@ def run_thread_async(req: AsyncRunRequest, request: Request) -> dict:
 
     def _work() -> dict:
         g = create_factory_graph(tenant) if tenant else create_factory_graph()
-        try:
-            out = g.run(req.thread_id, initial=_run_initial(req))
-            return {
-                "thread_id": req.thread_id,
-                "phase": _safe_str(out.get("phase")),
-                "idea_gate_id": _safe_str(out.get("idea_gate_id")),
-                "state": _state_summary(req.thread_id, out or {}),
-            }
-        finally:
-            g.close()
+        # L76: «театр шагов» — каждый узел графа становится строкой ленты, а не
+        # тишиной на минуту: человек видит, что происходит, пока забег идёт.
+        with run_trace.watch(s, run_id=job.job_id, thread_id=req.thread_id) as on_step:
+            try:
+                out = g.run(
+                    req.thread_id, initial=_run_initial(req), on_step=on_step,
+                )
+                return {
+                    "thread_id": req.thread_id,
+                    "phase": _safe_str(out.get("phase")),
+                    "idea_gate_id": _safe_str(out.get("idea_gate_id")),
+                    "state": _state_summary(req.thread_id, out or {}),
+                }
+            finally:
+                g.close()
 
     _jobs.start(job, _work, webhook_url=req.webhook_url)
     return {
@@ -1125,14 +1130,39 @@ def get_job(job_id: str) -> dict:
     return payload
 
 
+@app.get("/api/jobs/{job_id}/steps")
+def job_steps(job_id: str, request: Request) -> dict:
+    """L76: шаги забега — какой узел графа уже отработал и что изменилось.
+
+    Работает и для забега из очереди: шаги пишет тот процесс, который его
+    исполняет (`factory worker`), а читает веб — через общий журнал (L74).
+    """
+    settings = settings_for(request)
+    payload = run_trace.steps_payload(settings, job_id)
+    if _job_payload(job_id) is None and not payload["count"]:
+        raise HTTPException(status_code=404, detail=f"Задание {job_id} не найдено")
+    return payload
+
+
 @app.get("/api/jobs/{job_id}/events")
-def job_events(job_id: str) -> StreamingResponse:
-    """SSE-поток статуса задания до завершения (максимум ~5 минут)."""
-    if _job_payload(job_id) is None:
+def job_events(job_id: str, request: Request) -> StreamingResponse:
+    """SSE-поток задания: статус + шаги графа до завершения (L76, ~5 минут).
+
+    В одном потоке два вида кадров: `event: step` — шаг узла (лента «театра
+    шагов») и обычный `data:` — статус задания, как раньше. Забег в очереди
+    (L75) исполняется другим процессом, поэтому шаги читаются из журнала.
+    """
+    settings = settings_for(request)
+    if _job_payload(job_id) is None and not run_trace.read(settings, job_id):
         raise HTTPException(status_code=404, detail=f"Задание {job_id} не найдено")
 
     async def _stream():
+        seen = 0
         for _ in range(600):
+            steps = run_trace.read(settings, job_id)
+            for step in steps[seen:]:
+                yield run_trace.sse(step)
+            seen = max(seen, len(steps))
             payload = _job_payload(job_id)
             yield sse_payload(payload if payload is not None else {"status": "not_found"})
             if payload is not None and payload.get("status") in ("done", "error"):
@@ -1227,30 +1257,32 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
 
     def _work() -> dict:
         g = create_factory_graph(tenant, trusted)
-        try:
-            out = g.run(
-                thread_id,
-                initial=_run_initial(RunRequest(
-                    thread_id=thread_id, idea=idea, remix_of=req.remix_of,
-                )),
-            )
-            deploy = qs.auto_deploy(trusted, thread_id, out or {})
-            entry = qs.preview_entry(trusted.workdir_root, thread_id)
-            if entry:
-                # L73: живой превью — первый результат продукта, это и есть TTFV.
-                product_metrics.record_preview_ready(
-                    trusted, thread_id, time.monotonic() - t0, account=tenant,
+        with run_trace.watch(trusted, run_id=job.job_id, thread_id=thread_id) as on_step:
+            try:
+                out = g.run(
+                    thread_id,
+                    initial=_run_initial(RunRequest(
+                        thread_id=thread_id, idea=idea, remix_of=req.remix_of,
+                    )),
+                    on_step=on_step,
                 )
-            return {
-                "thread_id": thread_id,
-                "phase": _safe_str(out.get("phase")),
-                "idea_gate_id": _safe_str(out.get("idea_gate_id")),
-                "preview_url": qs.preview_url(thread_id),
-                "preview_entry": entry,
-                "deploy": deploy,
-            }
-        finally:
-            g.close()
+                deploy = qs.auto_deploy(trusted, thread_id, out or {})
+                entry = qs.preview_entry(trusted.workdir_root, thread_id)
+                if entry:
+                    # L73: живой превью — первый результат продукта, это и есть TTFV.
+                    product_metrics.record_preview_ready(
+                        trusted, thread_id, time.monotonic() - t0, account=tenant,
+                    )
+                return {
+                    "thread_id": thread_id,
+                    "phase": _safe_str(out.get("phase")),
+                    "idea_gate_id": _safe_str(out.get("idea_gate_id")),
+                    "preview_url": qs.preview_url(thread_id),
+                    "preview_entry": entry,
+                    "deploy": deploy,
+                }
+            finally:
+                g.close()
 
     _jobs.start(job, _work)
     return {

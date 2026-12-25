@@ -325,6 +325,11 @@ class Settings(BaseSettings):
     # TTFV, win rate и retention. Файл общий для всех тенантов — как и журналы
     # аккаунтов и оплат: метрики считаются по всей фабрике.
     product_events_path: Path = Path("data/product_events.jsonl")
+    # --- Театр шагов (L76) ---
+    # Журнал шагов забега: какой узел графа сработал и что изменилось. Из него
+    # SPA строит живую ленту шагов по SSE. Файл общий для всех тенантов — как
+    # и журнал метрик: шаги читает владелец забега, а не тенант.
+    run_events_path: Path = Path("data/run_events.jsonl")
     # --- Product Hunt (Фаза 4+) ---
     # true -> гейт PUBLIC_COMMUNICATION получает unlock publish:producthunt и
     # publish_node собирает launch-пакет. У Product Hunt API v2 НЕТ mutation
@@ -465,7 +470,7 @@ class Settings(BaseSettings):
         "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
         "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
         "notion_snapshot_dir", "backup_dir", "clicks_path", "accounts_path",
-        "referrals_path", "billing_path", "product_events_path",
+        "referrals_path", "billing_path", "product_events_path", "run_events_path",
         mode="before",
     )
     @classmethod

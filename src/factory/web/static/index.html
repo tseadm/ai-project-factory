@@ -315,6 +315,20 @@
   .filters { display: flex; gap: 6px; flex-wrap: wrap; }
   .filters button { border-radius: 999px; padding: 4px 12px; font-size: 12px; background: var(--bg3); min-height: 30px; }
   .filters button.active { background: color-mix(in srgb, var(--accent) 20%, transparent); border-color: var(--accent); color: var(--text); }
+  /* Step theater (L76): one row per graph node, straight from the SSE stream. */
+  .steps { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; max-height: 340px; overflow-y: auto; }
+  .step {
+    display: grid; grid-template-columns: 78px 128px 1fr; gap: 10px; align-items: baseline;
+    padding: 7px 11px; border: 1px solid var(--border-soft); border-radius: var(--radius-sm);
+    background: var(--bg3); font-size: 12.5px;
+  }
+  .step time { color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .step .when { font-weight: 600; }
+  .step .what { color: var(--dim); overflow-wrap: anywhere; }
+  .step.kind-run_started, .step.kind-run_finished {
+    border-color: color-mix(in srgb, var(--green) 30%, transparent);
+  }
+  .step.kind-failed { border-color: color-mix(in srgb, var(--red) 34%, transparent); }
   .banner {
     display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: 10px;
     background: color-mix(in srgb, var(--accent) 9%, transparent);
@@ -473,6 +487,12 @@
           <div class="banner" style="margin-top:12px" id="run-hint">
             <span>ⓘ</span><span>The thread stops at the gates: idea, spend, publishing and product changes. Decisions are made on the Gates tab.</span>
           </div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Step theater (L76)</h3>
+          <div class="muted" id="step-state">Start a build or an async thread — every node the graph runs shows up here while it runs.</div>
+          <div class="steps" id="step-list"></div>
         </div>
 
         <div class="row" style="justify-content:space-between;margin-bottom:10px">
@@ -1646,6 +1666,7 @@ async function runThread() {
         body: JSON.stringify(payload),
       });
       toast("Job " + res.job_id + " started");
+      openStepStream(res.job_id);
       await pollJob(res.job_id);
     } else {
       const res = await api("/api/threads/run", {
@@ -1683,6 +1704,7 @@ async function runQuickStart() {
       body: JSON.stringify(payload),
     });
     toast("Quick start: " + res.thread_id, "ok");
+    openStepStream(res.job_id);
     box.style.display = "";
     const show = (note) => {
       text.innerHTML = 'Thread <b>' + esc(res.thread_id) + '</b>' + esc(note || "") +
@@ -1716,6 +1738,61 @@ async function pollJob(jobId) {
     } catch (e) { /* keep polling */ }
   }
   toast("The job is still running — open the thread later");
+}
+
+/* Step theater (L76): the job stream carries `event: step` frames — one per
+   graph node — next to the usual status frames. The story of the run arrives
+   as it happens, so nobody stares at a spinner for a minute. */
+let stepStream = null;
+function closeStepStream() {
+  if (stepStream) { try { stepStream.close(); } catch (e) { /* ignore */ } stepStream = null; }
+}
+function stepRow(step) {
+  const row = document.createElement("div");
+  const failed = step.title === "Run failed";
+  row.className = "step kind-" + (failed ? "failed" : (step.kind || "node"));
+  const bits = [];
+  if (step.detail) bits.push(step.detail);
+  if (step.gate_id) bits.push("gate " + step.gate_id);
+  if (step.phase) bits.push("phase " + step.phase);
+  if (step.tasks_total) bits.push(step.tasks_done + "/" + step.tasks_total + " tasks");
+  if (step.changed && step.changed.length) bits.push("changed: " + step.changed.join(", "));
+  row.innerHTML = "<time>" + esc(String(step.ts || "").slice(11, 19)) + "</time>" +
+    '<span class="when">' + esc(step.title || step.node || step.kind || "step") + "</span>" +
+    '<span class="what">' + esc(bits.join(" · ")) + "</span>";
+  return row;
+}
+function openStepStream(jobId) {
+  closeStepStream();
+  const list = document.getElementById("step-list");
+  const state = document.getElementById("step-state");
+  if (list) list.innerHTML = "";
+  if (state) state.textContent = "Job " + jobId + " — listening to /api/jobs/" + jobId + "/events";
+  if (!window.EventSource) return null;
+  const seen = new Set();
+  const es = new EventSource("/api/jobs/" + encodeURIComponent(jobId) + "/events");
+  stepStream = es;
+  es.addEventListener("step", (ev) => {
+    let step = null;
+    try { step = JSON.parse(ev.data); } catch (e) { return; }
+    /* The stream may be reopened: a step is shown once, never twice. */
+    const key = [step.ts, step.kind, step.node, step.detail].join("|");
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (list) { list.appendChild(stepRow(step)); list.scrollTop = list.scrollHeight; }
+  });
+  es.onmessage = (ev) => {
+    let job = null;
+    try { job = JSON.parse(ev.data); } catch (e) { return; }
+    const steps = list ? list.children.length : 0;
+    if (state) state.textContent = "Job " + jobId + " — " + (job.status || "queued") + " · " + steps + " steps";
+    if (job.status === "done" || job.status === "error") closeStepStream();
+  };
+  /* A dropped stream is not a failed job: pollJob keeps the status honest. */
+  es.onerror = () => {
+    if (state) state.textContent = "Job " + jobId + " — stream reconnecting, polling keeps the status";
+  };
+  return es;
 }
 
 async function resumeThread(id) {

@@ -22,7 +22,7 @@ from typing import Any
 
 from factory.config import get_settings, get_tenant_settings
 from factory.graph.builder import create_factory_graph
-from factory.services import jobs, run_queue
+from factory.services import jobs, run_queue, run_trace
 
 logger = logging.getLogger("factory.worker")
 
@@ -89,15 +89,21 @@ def execute(run: run_queue.Run, *, settings: Any = None) -> dict[str, Any]:
         return _execute_quickstart(run, payload, tenant, initial, settings)
 
     g = create_factory_graph(tenant, settings)
-    try:
-        out = g.run(run.thread_id, initial=initial or None) or {}
-        return {
-            "thread_id": run.thread_id,
-            "phase": str(out.get("phase") or ""),
-            "gate_id": _gate_of(out),
-        }
-    finally:
-        g.close()
+    # L76: «театр шагов» — воркер пишет шаги забега в общий журнал, чтобы SPA
+    # в веб-процессе показала ленту узлов, хотя граф исполняет другой процесс.
+    with run_trace.watch(
+        settings if settings is not None else _settings_for(tenant),
+        run_id=run.run_id, thread_id=run.thread_id,
+    ) as on_step:
+        try:
+            out = g.run(run.thread_id, initial=initial or None, on_step=on_step) or {}
+            return {
+                "thread_id": run.thread_id,
+                "phase": str(out.get("phase") or ""),
+                "gate_id": _gate_of(out),
+            }
+        finally:
+            g.close()
 
 
 def _execute_quickstart(
@@ -114,29 +120,30 @@ def _execute_quickstart(
     base = settings if settings is not None else _settings_for(tenant)
     trusted = _trusted(base)
     g = create_factory_graph(tenant, trusted)
-    try:
-        out = g.run(run.thread_id, initial=initial or None) or {}
-        deploy = qs.auto_deploy(trusted, run.thread_id, out)
-        entry = qs.preview_entry(trusted.workdir_root, run.thread_id)
-        if entry:
-            # Секундомер TTFV идёт от постановки в очередь: забег ждал в ней
-            # вместе с остальными, и честное время «нажал → увидел» включает это.
-            product_metrics.record_preview_ready(
-                trusted,
-                run.thread_id,
-                _seconds_since(payload.get("enqueued_at")),
-                account=tenant,
-            )
-        return {
-            "thread_id": run.thread_id,
-            "phase": str(out.get("phase") or ""),
-            "gate_id": _gate_of(out),
-            "preview_url": qs.preview_url(run.thread_id),
-            "preview_entry": entry,
-            "deploy": deploy,
-        }
-    finally:
-        g.close()
+    with run_trace.watch(trusted, run_id=run.run_id, thread_id=run.thread_id) as on_step:
+        try:
+            out = g.run(run.thread_id, initial=initial or None, on_step=on_step) or {}
+            deploy = qs.auto_deploy(trusted, run.thread_id, out)
+            entry = qs.preview_entry(trusted.workdir_root, run.thread_id)
+            if entry:
+                # Секундомер TTFV идёт от постановки в очередь: забег ждал в ней
+                # вместе с остальными, и честное время «нажал → увидел» включает это.
+                product_metrics.record_preview_ready(
+                    trusted,
+                    run.thread_id,
+                    _seconds_since(payload.get("enqueued_at")),
+                    account=tenant,
+                )
+            return {
+                "thread_id": run.thread_id,
+                "phase": str(out.get("phase") or ""),
+                "gate_id": _gate_of(out),
+                "preview_url": qs.preview_url(run.thread_id),
+                "preview_entry": entry,
+                "deploy": deploy,
+            }
+        finally:
+            g.close()
 
 
 def _webhook(run: run_queue.Run, outcome: dict[str, Any]) -> str:

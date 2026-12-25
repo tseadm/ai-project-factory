@@ -47,6 +47,8 @@ OPTOUT = "optout"
 SENTLOG = "outreach_sent"
 PRODUCT_EVENTS = "product_events"
 MAIL_ACCOUNTS = "mail_accounts"
+# L76: шаги забега для «театра шагов» (узел графа, что изменилось).
+RUN_EVENTS = "run_events"
 
 # Схема. Создаётся при первом подключении: `docker compose up` поднимает пустую
 # базу, и заводить таблицы руками — лишний шаг владельца.
@@ -382,6 +384,40 @@ def append_row(name: str, path: Path | str, row: dict[str, Any]) -> bool:
         (name, json.dumps(row, ensure_ascii=False)),
     )
     return rows is not None
+
+
+def read_rows_where(
+    name: str, path: Path | str, field: str, value: str, limit: int = 0,
+) -> list[dict[str, Any]]:
+    """Строки-события, у которых поле `field` равно `value` (L76).
+
+    Нужно «театру шагов»: шаги одного забега, а не последние N строк вообще.
+    В базе фильтр делает SQL (`payload ->> 'run_id'`), в файле — проход по
+    JSONL: иначе при двух забегах подряд шаги первого уже не попали бы в
+    выборку «последних N».
+    """
+    if not configured():
+        rows = _read_file_rows(path, 0)
+        found = [row for row in rows if str(row.get(field) or "") == str(value)]
+        return found[-int(limit):] if limit and limit > 0 else found
+    sql = "SELECT payload FROM factory_events WHERE name = %s AND payload ->> %s = %s"
+    params: tuple = (name, str(field), str(value))
+    if limit and limit > 0:
+        sql += " ORDER BY id DESC LIMIT %s"
+        params = (name, str(field), str(value), int(limit))
+    else:
+        sql += " ORDER BY id"
+    rows = _query(sql, params)
+    if rows is None:
+        raise JournalUnavailable(_degraded_detail or "Postgres недоступен")
+    out: list[dict[str, Any]] = []
+    for item in rows:
+        data = _decode(item[0])
+        if isinstance(data, dict):
+            out.append(data)
+    if limit and limit > 0:
+        out.reverse()
+    return out
 
 
 def read_rows(name: str, path: Path | str, limit: int = 0) -> list[dict[str, Any]]:
