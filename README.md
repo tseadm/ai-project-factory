@@ -2886,6 +2886,107 @@ heartbeat, `status` без утечки пароля и с недоступно�
 `--once --json` — итог, `--workers 0` — код 2) и обвязка (`compose.yaml`,
 `.env.example`, `factory_runs` в `SCHEMA`).
 
+### Театр шагов: узлы графа в потоке SPA (L76)
+
+До L76 у владельца было два состояния — «идёт» и «готово». Между ними 14 узлов
+графа (`ideation → pitch → design → planning → execution → qa → verification →
+ops → growth → publish → release → reporting → feedback → strategy`), и человек
+не видел ни одного: SSE-поток `/api/jobs/{id}/events` слал только статус
+задания. L76 добавляет третий вид кадра — `event: step`: узел, короткая строка
+факта («2 ideas, 0 to build», «1 of 2 tasks done», «in the light: https://…»),
+гейт, прогресс задач и что узел изменил в состоянии.
+
+```bash
+# живой забег и его шаги (mock-LLM — без токенов и без сети)
+curl -s -X POST localhost:8000/api/quickstart \
+     -H 'Content-Type: application/json' \
+     -d '{"idea": "учёт заявок для клининга"}' | python -m json.tool
+curl -N localhost:8000/api/jobs/<job_id>/events   # event: step + статус задания
+curl -s localhost:8000/api/jobs/<job_id>/steps | python -m json.tool
+# в SPA: карточка «Step theater (L76)» заполняется сама после «Start»
+```
+
+Что сделано:
+
+* [`run_trace.py`](src/factory/services/run_trace.py:1) — «театр шагов»:
+  [`Step`](src/factory/services/run_trace.py:136) (момент, забег, поток, вид,
+  узел, заголовок, факт, что изменилось, фаза, гейт, задачи),
+  [`describe`](src/factory/services/run_trace.py:198) — перевод ответа узла в
+  одну строку факта (идеи и гейт, слайды питча, «design approved», план задач,
+  «X of Y tasks done», проверки QA, вердикт верификатора, переменные ops,
+  контент-кит, публикации, «in the light: URL», качество и деньги, фидбэк,
+  витки стратегии; незнакомый узел честно остаётся своим именем, мусор не
+  роняет забег), [`record`](src/factory/services/run_trace.py:319) и
+  [`step_recorder`](src/factory/services/run_trace.py:368) — запись шага
+  (никогда не бросает), [`watch`](src/factory/services/run_trace.py:403) —
+  контекст забега: `run_started` → шаги узлов → `run_finished` (а при падении
+  «Run failed» и исключение уходит дальше),
+  [`read`](src/factory/services/run_trace.py:444),
+  [`steps_payload`](src/factory/services/run_trace.py:466) и
+  [`sse`](src/factory/services/run_trace.py:476) — чтение и кадр
+  `event: step`. Потолок ленты — [`MAX_STEPS`](src/factory/services/run_trace.py:52)
+  (200 шагов), заголовки узлов английские
+  ([`NODE_TITLES`](src/factory/services/run_trace.py:58)) — их читает SPA.
+* **Журнал, а не память процесса.** Шаги пишутся в общий журнал
+  (`run_events`, [`journal.RUN_EVENTS`](src/factory/services/journal.py:51)):
+  с L74 — таблица `factory_events`, без базы — JSONL
+  `data/run_events.jsonl` ([`run_events_path`](src/factory/config.py:332),
+  `FACTORY_RUN_EVENTS_PATH`). Поэтому лента видна и у забега из очереди L75,
+  который исполняет воркер в другом процессе. Чтобы «последние N строк» не
+  оказались чужими, у журнала появился
+  [`read_rows_where`](src/factory/services/journal.py:389): фильтр по `run_id`
+  делает SQL (`payload ->> 'run_id' = %s`), а не питон.
+* **Поток вместо `invoke`.** [`_streamed`](src/factory/graph/builder.py:842)
+  идёт `graph.stream(..., stream_mode=["updates", "values"])`: после каждого узла
+  зритель получает `(узел, что узел вернул)`, а итог берётся из последнего
+  `values` (проверено тестом: поток == `invoke`). Без зрителя
+  [`run()`](src/factory/graph/builder.py:464) по-прежнему делает один `invoke`;
+  у графа без `stream` — откат на `invoke`; упавший зритель забег не ломает.
+* **Кто смотрит.** [`worker.execute`](src/factory/services/worker.py:78) и
+  `_execute_quickstart` (забег из очереди), `_work` в `run-async` и в
+  `quickstart` ([`app.py`](src/factory/web/app.py:1082)) оборачивают граф в
+  [`watch`](src/factory/services/run_trace.py:403) — один и тот же поток шагов
+  независимо от того, кто исполняет забег.
+* **API.** Новый `GET /api/jobs/{id}/steps`
+  ([`job_steps`](src/factory/web/app.py:1134)) — `{"run_id", "count", "steps"}`,
+  404 только если нет ни задания, ни шагов; существующий SSE
+  [`job_events`](src/factory/web/app.py:1148) перед кадрами статуса отдаёт
+  новые шаги (по курсору, поэтому переоткрытие потока не дублирует ленту).
+* **SPA.** Карточка «Step theater (L76)» в `index.html`: таблица шагов
+  (`time`, `node`, факт + гейт + `X/Y tasks`), `EventSource` на
+  `/api/jobs/{id}/events`, подписка на `step`
+  ([`openStepStream`](src/factory/web/static/index.html:1765),
+  [`stepRow`](src/factory/web/static/index.html:1750)), дедупликация по
+  «момент + вид + узел + факт» при переоткрытии, закрытие потока на
+  `done`/`error`. `pollJob` остаётся страховкой статуса. Тексты — только
+  английские (это проверяет тест).
+
+Честные границы:
+
+* «вау»-секунда проверена на mock-LLM: живой прогон показал 13 кадров
+  `event: step` (`run_started` → 11 узлов → `run_finished`) за 3 с, но на
+  настоящих моделях узлы идут дольше и с паузами — театр это показывает, а не
+  ускоряет;
+* шаг — это факт узла, а не поток токенов: файл в него не попадает, только
+  «что изменилось» (имена ключей состояния, до 12) и строка факта;
+* лента читается из журнала опросом раз в 0,5 с — при 200 шагах и нескольких
+  зрителях это по-прежнему дешевле, но не «push»;
+* в ленте нет вложенных шагов задачи (`execution` — один шаг на вызов узла:
+  «1 of 2 tasks done», «2 of 2 tasks done»).
+
+Тесты: [`tests/test_run_trace.py`](tests/test_run_trace.py) — 32 проверки:
+журнал (round-trip, изоляция забегов, неизвестный вид и пустой `run_id`,
+сломанная запись, недоступная база — `[]`, фильтр по `run_id` внутри SQL,
+fail-closed), `describe` по узлам и на мусоре, `watch` (старт → шаги → финиш,
+«Run failed» с пробросом исключения, пропуск служебных `__interrupt__`), кадр
+SSE, разбор мусора в `Step.from_dict`, `steps_payload`, `_streamed` (поток ==
+`invoke`, откат без `stream`, сломанный зритель), `run()` без зрителя — один
+`invoke`, веб (настоящий забег `quickstart` → `/api/jobs/{id}/steps`: первый
+шаг `run_started`, последний `run_finished`, узлы начинаются с `ideation`,
+у всех шагов один `thread_id`; SSE-поток несёт `event: step`, 404 на
+неизвестное задание, шаги «чужого процесса» видны) и SPA (`Step theater
+(L76)`, `step-list`, `openStepStream`, `new EventSource(`, `/events`).
+
 ## Тесты
 
 ```bash
@@ -2894,7 +2995,7 @@ pytest
 
 Тесты герметичны: [`tests/conftest.py`](tests/conftest.py) на время сессии отключает чтение `.env`, поэтому значения приходят только из `os.environ`, который выставляют сами тесты. Рабочие ключи 2GIS/Yelp и включённый живой поиск в `.env` владельца на прогон не влияют.
 
-Покрыто (2277 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
+Покрыто (2309 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
 
 Изоляция арендаторов — не только файловая (L29): [`tests/test_tenant_isolation.py`](tests/test_tenant_isolation.py) — у гейта и у потока теперь есть владелец, чужой гейт не читается, не решается и не разблокирует действие, чужой поток не читается и не запускается (`PermissionDenied` + `tenant.access_denied` в аудите), глобальный процесс не читает записи тенанта, а `Settings(tenant_id=…)` уводит в `data/tenants/<slug>/` ещё и журнал отправок, каталог деплоя и снапшоты Notion.
 
@@ -3409,6 +3510,26 @@ SSE (`job_status`, `as_job_dict`, `payload` скрыт в `as_dict`), веб (`/
 и обвязка (`compose.yaml` с сервисом `worker`, `.env.example` с
 `FACTORY_WORKERS`, таблица `factory_runs` в `SCHEMA`). Вместе с L75 полный
 набор — `2277 passed`.
+
+Театр шагов (L76): [`tests/test_run_trace.py`](tests/test_run_trace.py) — 32
+проверки: журнал шагов (round-trip, изоляция забегов по `run_id`, неизвестный
+вид и пустой `run_id`, сломанная запись, недоступная база отдаёт `[]`, фильтр
+по `run_id` делает SQL, а не питон, `JournalUnavailable` наружу), `describe`
+для каждого узла (идеи и гейт, слайды питча, «design approved»/«awaiting
+approval», план задач, «X of Y tasks done», QA, вердикт верификатора, ops,
+контент-кит, публикации, «in the light: URL» и «not in the light: причина»,
+качество и деньги, фидбэк, витки стратегии, незнакомый узел своим именем,
+мусор не роняет), `watch` (`run_started` → шаги → `run_finished`, при падении
+«Run failed» и исключение уходит дальше, служебные `__interrupt__` пропущены),
+кадр SSE `event: step` с JSON, мусор в `Step.from_dict`, `steps_payload`,
+`_streamed` (поток даёт тот же итог, что `invoke`; без `stream` — откат;
+упавший зритель забег не ломает), `run()` без зрителя — ровно один `invoke`,
+веб на настоящем mock-графе (`/api/quickstart` → `/api/jobs/{id}/steps`:
+первый шаг `run_started`, последний `run_finished`, первый узел `ideation`,
+`thread_id` у всех шагов один; SSE-поток несёт `event: step`; 404 на
+неизвестное задание; шаги забега «чужого процесса» видны) и SPA (карточка
+`Step theater (L76)`, `step-list`, `openStepStream`, `new EventSource(`,
+`/events`). Вместе с L76 полный набор — `2309 passed`.
 
 ## Дорожная карта (из спецификации)
 
@@ -4079,11 +4200,33 @@ v0, Base44), но их взлёт сделан не глубиной кода, �
   `compose.yaml` несёт сервис `worker`. Честная граница: живым Postgres очередь
   не проверялась (нет ни драйвера, ни сервера), а чекпоинты LangGraph пока
   остаются на volume.
-- [ ] **L76 (P0) — «театр шагов»: стриминг забега в SPA.** SSE-эндпоинт
-  `/api/jobs/{id}/events` уже есть, но в SPA он не подключён: человек видит
-  «идёт», а не «вот шаг, вот файл, вот проверка». Нужны события шагов из графа
-  (узел, задача, что изменилось), подписка на них в SPA и та самая «вау»-секунда
-  на живом LLM, а не только на mock.
+- [x] **L76 (P0) — «театр шагов»: стриминг забега в SPA.** Сделано:
+  [`run_trace.py`](src/factory/services/run_trace.py:1) — шаг забега
+  ([`Step`](src/factory/services/run_trace.py:136)), перевод ответа узла в одну
+  строку факта ([`describe`](src/factory/services/run_trace.py:198)),
+  [`watch`](src/factory/services/run_trace.py:403) (старт → шаги → финиш),
+  чтение и кадр SSE ([`steps_payload`](src/factory/services/run_trace.py:466),
+  [`sse`](src/factory/services/run_trace.py:476)); шаги лежат в общем журнале
+  `run_events` ([`journal.RUN_EVENTS`](src/factory/services/journal.py:51)) с
+  фильтром по `run_id` внутри SQL
+  ([`read_rows_where`](src/factory/services/journal.py:389)) — лента видна и у
+  забега из очереди L75, который исполняет воркер; путь журнала —
+  [`run_events_path`](src/factory/config.py:332) (`FACTORY_RUN_EVENTS_PATH`);
+  граф идёт потоком [`_streamed`](src/factory/graph/builder.py:842) (итог —
+  последний `values`, поведение без зрителя прежнее — один `invoke`);
+  `GET /api/jobs/{id}/steps` ([`job_steps`](src/factory/web/app.py:1134)) и
+  кадры `event: step` в существующем SSE
+  ([`job_events`](src/factory/web/app.py:1148)); в SPA — карточка «Step theater
+  (L76)» с подпиской на поток
+  ([`openStepStream`](src/factory/web/static/index.html:1765)) и `pollJob` как
+  страховка статуса. Подробности — в разделе
+  [«Театр шагов: узлы графа в потоке SPA (L76)»](#театр-шагов-узлы-графа-в-потоке-spa-l76).
+  Живой замер: забег `quickstart` на mock-LLM отдал 13 кадров `event: step`
+  (`run_started` → 11 узлов → `run_finished`) за 3 с, `/api/jobs/{id}/steps`
+  после забега — те же 13 шагов, задание `done`; при недоступном журнале
+  (путь = каталог) шагов 0, а забег всё равно `done`. Честная граница:
+  «вау»-секунда измерена на mock-LLM, шаг — факт узла (не поток токенов и не
+  вложенные шаги задач), лента читается опросом журнала раз в 0,5 с.
 - [ ] **L77 (P1) — «всё включено» по умолчанию.** Быстрый старт без токенов
   честно уходит на SQLite (L72) — и это видно пользователю. Нужен пул
   инфраструктуры фабрики: готовые Supabase/Render-проекты, которые выдаются
