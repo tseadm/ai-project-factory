@@ -84,6 +84,9 @@ NETWORK_MARKERS = (
     "getaddrinfo", "proxy", "offline",
 )
 
+# Телефонный экран для замера (L85): iPhone 12/13/14 — 390×844.
+NARROW_VIEWPORT = (390, 844)
+
 _PAGE_PROBE = r"""
 import json
 import sys
@@ -93,6 +96,8 @@ from playwright.sync_api import sync_playwright
 url = sys.argv[1]
 console: list[str] = []
 errors: list[str] = []
+narrow_scroll = 0
+narrow_width = 0
 with sync_playwright() as p:
     browser = p.chromium.launch()
     page = browser.new_page()
@@ -104,9 +109,18 @@ with sync_playwright() as p:
         text = (page.inner_text("body") or "").strip()
     except Exception:
         text = ""
+    try:
+        narrow = browser.new_page(viewport={"width": 390, "height": 844})
+        narrow.goto(url, wait_until="load", timeout=30000)
+        narrow.wait_for_timeout(300)
+        narrow_scroll = int(narrow.evaluate("() => document.documentElement.scrollWidth"))
+        narrow_width = int(narrow.evaluate("() => window.innerWidth"))
+    except Exception:
+        pass
     browser.close()
 print("__PROBE__" + json.dumps(
-    {"console": console, "errors": errors, "text_len": len(text)}
+    {"console": console, "errors": errors, "text_len": len(text),
+     "narrow_scroll": narrow_scroll, "narrow_width": narrow_width}
 ))
 """
 
@@ -406,6 +420,14 @@ def check_playwright_page(
         problems.append("ошибки консоли: " + "; ".join(str(c) for c in console[:3]))
     if int(payload.get("text_len") or 0) == 0:
         problems.append("на странице нет видимого текста (белый экран)")
+    # L85: тот же продукт на телефоне — горизонтальная прокрутка видна сразу.
+    narrow_scroll = int(payload.get("narrow_scroll") or 0)
+    narrow_width = int(payload.get("narrow_width") or 0)
+    if narrow_width and narrow_scroll > narrow_width + 1:
+        problems.append(
+            f"на узком экране ({narrow_width} px) горизонтальная прокрутка: "
+            f"страница шире окна на {narrow_scroll - narrow_width} px (L85)"
+        )
     if problems:
         return ExternalCheckResult(
             PLAYWRIGHT_PAGE, ok=False, ran=True, command=command,

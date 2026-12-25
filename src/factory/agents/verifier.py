@@ -138,6 +138,8 @@ class IndependentVerifier(Agent):
         # L84: если продукт продаёт — у него должны быть провайдер, подписанный
         # вебхук и записанные заказы, а не кнопка «Оплатить».
         self._check_payments(report, idea)
+        # L85: продукт открывают с телефона — вёрстка обязана читаться на 390 px.
+        self._check_mobile(report)
         self._check_spec(report, idea, task_graph)
         self._check_contracts(report, task_graph, project_state)
         self._check_external(report)
@@ -336,6 +338,71 @@ class IndependentVerifier(Agent):
                     "app/payment_routes.py и тест оплаты — их достаточно подключить."
                 ),
                 file="",
+            ))
+
+    # ------------------------------------------------------------------ мобильный
+
+    def _check_mobile(self, report: VerificationReport) -> None:
+        """L85: читается ли продукт на телефоне.
+
+        Страница без `meta viewport`, вёрстка без медиа-правил и фиксированная
+        ширина шире телефона — это продукт, который открывают «лупой»: ссылку
+        кинули в мессенджер, человек увидел уменьшенный десктоп и закрыл. Поле
+        ввода со шрифтом меньше 16 px — предупреждение: iOS зумит на нём
+        страницу, но продукт при этом работает.
+        """
+        from factory.services import mobile_layout
+
+        info = mobile_layout.check_mobile(self.workdir)
+        if not info.applicable:
+            return
+        report.checks_run.append("mobile:layout")
+
+        for page in info.no_viewport:
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="Страница открывается на телефоне как десктоп",
+                detail=(
+                    f"{page}: нет `<meta name=\"viewport\" "
+                    "content=\"width=device-width, initial-scale=1\">` — браузер "
+                    "показывает уменьшенный десктоп вместо страницы под палец. "
+                    "Каркас фабрики (L85) вставляет мета-тег и подключает mobile.css."
+                ),
+                file=page,
+            ))
+
+        if not info.has_media:
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="В вёрстке нет мобильных правил",
+                detail=(
+                    "ни одного `@media (max-width: …)` в стилях продукта: на узком "
+                    "экране остаётся десктопная раскладка. Нужны хотя бы правила "
+                    "на 768 и 480 px (один столбец, переносы, цели касания 44 px)."
+                ),
+                file=info.styles[0] if info.styles else "",
+            ))
+
+        for item in info.fixed_widths:
+            report.findings.append(Finding(
+                area="functional", severity="error",
+                title="Фиксированная ширина ломает узкий экран",
+                detail=(
+                    f"{item}: на 390 px это горизонтальная прокрутка. Нужен "
+                    "`max-width: 100%` или переопределение в `@media`."
+                ),
+                file=item.split(":", 1)[0],
+            ))
+
+        for item in info.input_zoom:
+            report.findings.append(Finding(
+                area="functional", severity="warning",
+                title="Поле ввода зумит страницу на iOS",
+                detail=(
+                    f"{item}: шрифт меньше 16 px — iOS Safari зумит страницу при "
+                    "фокусе на поле. Нужен `font-size: 16px` (или больше)."
+                ),
+                file=item.split(":", 1)[0],
             ))
 
     # ------------------------------------------------------------------ functional

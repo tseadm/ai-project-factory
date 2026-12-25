@@ -14,7 +14,12 @@ from factory.domain.design import DesignSpec
 from factory.domain.idea import Idea
 from factory.domain.task import TaskGraph
 from factory.llm import LLMClient
-from factory.services import app_scaffold, infra_provision, product_payments
+from factory.services import (
+    app_scaffold,
+    infra_provision,
+    mobile_layout,
+    product_payments,
+)
 from factory.services.plan_contracts import contract_feedback, repair_dependencies
 from factory.services.plan_coverage import coverage_feedback, uncovered_features
 from factory.services.product_kind import ProductKind, classify, is_app, is_mobile
@@ -181,6 +186,9 @@ class PlanningCouncil:
         # L84: если продукт продаёт — продаёт по-настоящему: Stripe Checkout,
         # подписанный вебхук, таблицы orders/subscriptions.
         base += product_payments.plan_line(idea)
+        # L85: продукт открывают с телефона: meta viewport, медиа-запросы, один
+        # столбец, цели касания 44 px и поля ввода со шрифтом 16 px.
+        base += mobile_layout.plan_line(idea)
         features = list(getattr(idea, "core_features", None) or [])
         if features:
             listed = "\n".join(f"   * {item}" for item in features)

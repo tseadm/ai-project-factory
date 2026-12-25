@@ -41,6 +41,7 @@ from factory.services import (
     app_scaffold,
     content_kit,
     lead_demo,
+    mobile_layout,
     niche_templates,
     product_metrics,
     product_payments,
@@ -1093,6 +1094,10 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
     # (сессия и `user_by_token`), поэтому идёт вторым и тоже ничего не перетирает.
     payments = product_payments.ensure(workdir, idea)
     payments_note = payments.note()
+    # L85: продукт открывают с телефона. Каркас адаптивности дописывает
+    # mobile.css и meta viewport — только если вёрстка ещё не адаптивна.
+    mobile = mobile_layout.ensure(workdir, idea)
+    mobile_note = mobile.note()
 
     attempt = int(state.get("verification_attempts", 0)) + 1
     quorum = (
@@ -1152,9 +1157,11 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
         "swarm": swarm,
         "scaffold": scaffold.as_dict(),
         "payments": payments.as_dict(),
+        "mobile": mobile.as_dict(),
         "audit_log": [f"verification attempt {attempt}: {report.verdict}"]
         + ([f"L83 каркас входа: {scaffold_note}"] if scaffold_note else [])
-        + ([f"L84 каркас оплаты: {payments_note}"] if payments_note else []),
+        + ([f"L84 каркас оплаты: {payments_note}"] if payments_note else [])
+        + ([f"L85 мобильная адаптация: {mobile_note}"] if mobile_note else []),
     }
 
     # Авто-фикс вместо эскалации: блокирующие находки -> задачи-фиксы, поток
