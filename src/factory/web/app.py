@@ -512,7 +512,11 @@ def _apply_cors(request: Request, response: Any) -> Any:
 # Публичные эндпоинты: единственный credential отписки — подписанный токен
 # в ссылке из письма, поэтому API-ключ здесь не требуется (его всё равно
 # неоткуда взять почтовому клиенту).
-_API_KEY_EXEMPT = {"/api/health", "/api/unsubscribe", "/api/auth/login"}
+# Вебхук Stripe (L70) — тоже без ключа фабрики: его единственный credential —
+# подпись `Stripe-Signature`, а платёжный сервер ключей наших тенантов не знает.
+_API_KEY_EXEMPT = {
+    "/api/health", "/api/unsubscribe", "/api/auth/login", "/api/billing/webhook",
+}
 # Витрина (L59–L60) — единственное, что открыто людям по определению: карточка
 # релиза, который уже в свете. Ключ тут взять неоткуда (человек пришёл по ссылке
 # с витрины), а наружу отдаётся ровно то же, что и на публичной странице /p/<id>.
@@ -1981,12 +1985,17 @@ async def account_view(request: Request) -> dict:
         raise HTTPException(
             status_code=401, detail="Нужен ключ аккаунта в заголовке Authorization: Bearer",
         )
+    from factory.services import billing
+
     payload = account.as_public_dict()
     # Ссылка приглашения абсолютная и без FACTORY_PUBLIC_URL (L67): берём адрес
     # из запроса — относительную ссылку человеку не отправить.
     payload["referral"] = _referral_store(settings).stats(account.slug).as_dict(
         _public_base(request)
     )
+    # Состояние чекаута без секретов (L70): кабинет по нему решает, показывать ли
+    # кнопку «Пополнить», и честно говорит, чего не хватает, если она не нужна.
+    payload["billing"] = billing.status(settings)
     return payload
 
 
@@ -2007,6 +2016,179 @@ async def referral_view(request: Request) -> dict:
     referrals = _referral_store(settings)
     referrals.code_for(account.slug)
     return referrals.stats(account.slug).as_dict(_public_base(request))
+
+
+# ------------------------------------------------------- оплата кредитов (L70)
+
+
+def _billing_ledger(settings: Any) -> Any:
+    """Журнал обработанных сессий оплаты: одна сессия — одно начисление."""
+    from factory.services import billing
+
+    return billing.BillingLedger(getattr(settings, "billing_path", "data/billing.json"))
+
+
+@app.post("/api/billing/checkout", status_code=202)
+async def billing_checkout(request: Request) -> dict:
+    """Начать оплату кредитов: Stripe Checkout Session для своего аккаунта (L70).
+
+    Нужен ключ аккаунта (`Authorization: Bearer`): платить за чужой аккаунт
+    нельзя, анонимно — тоже. Без платёжных ключей отвечаем 503 и перечисляем,
+    что задать: чекаута нет, и притворяться не надо. Кредиты здесь не
+    начисляются — только после подтверждения оплаты.
+    """
+    from factory.services import billing
+
+    settings = get_settings()
+    store = _account_store(settings)
+    if store is None:
+        raise HTTPException(
+            status_code=404, detail="Аккаунты выключены (FACTORY_ACCOUNTS_ENABLED)",
+        )
+    account = store.by_key(_bearer_token(request))
+    if account is None:
+        raise HTTPException(
+            status_code=401, detail="Нужен ключ аккаунта в заголовке Authorization: Bearer",
+        )
+    if not billing.configured(settings):
+        raise HTTPException(
+            status_code=503,
+            detail="Оплата не подключена: задайте " + ", ".join(billing.missing(settings)),
+        )
+    base = _public_base(request)
+    res = billing.create_checkout(
+        settings,
+        slug=account.slug,
+        email=account.email,
+        # {CHECKOUT_SESSION_ID} подставит Stripe: без него страница возврата не
+        # узнает, какую сессию подтверждать.
+        success_url=f"{base}/billing/done?session_id={{CHECKOUT_SESSION_ID}}",
+        cancel_url=f"{base}/pricing",
+    )
+    if not res.ok:
+        raise HTTPException(status_code=502, detail=res.detail)
+    return res.as_dict()
+
+
+class WebhookAck(BaseModel):
+    """Ответ платёжному серверу: 200 значит «получили», иначе Stripe повторит."""
+
+    ok: bool = True
+    granted: int = 0
+    already: bool = False
+    ignored: str = ""
+    detail: str = ""
+
+
+@app.post("/api/billing/webhook")
+async def billing_webhook(request: Request) -> dict:
+    """Вебхук Stripe: подпись проверяем, кредиты начисляем один раз (L70).
+
+    Тело читаем сырым (`await request.body()`): подпись считается по точным
+    байтам, а не по пересобранному JSON. Событие чужого типа — 200 «ignored»,
+    иначе Stripe будет повторять его сутками. Неоплаченная сессия (асинхронные
+    способы оплаты) тоже не начисляется: ждём `async_payment_succeeded`.
+    """
+    from factory.services import billing
+
+    settings = get_settings()
+    secret = str(getattr(settings, "stripe_webhook_secret", "") or "")
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Вебхук не настроен: задайте FACTORY_STRIPE_WEBHOOK_SECRET",
+        )
+    payload = await request.body()
+    signature = request.headers.get("stripe-signature", "")
+    if not billing.verify_signature(secret, signature, payload):
+        logger.warning("Вебхук оплаты: подпись не сходится")
+        raise HTTPException(status_code=400, detail="Подпись вебхука не сходится")
+    try:
+        event = json.loads(payload.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Тело вебхука — не JSON") from None
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Тело вебхука — не объект")
+    etype = str(event.get("type") or "")
+    if etype not in billing.GRANT_EVENTS:
+        return WebhookAck(ignored=etype or "unknown").model_dump()
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    session = data.get("object") if isinstance(data.get("object"), dict) else {}
+    if not session:
+        raise HTTPException(status_code=400, detail="В вебхуке нет объекта сессии")
+    result = billing.grant(
+        _account_store(settings),
+        _billing_ledger(settings),
+        settings,
+        session,
+        source="webhook",
+    )
+    if not result.get("ok") and result.get("paid"):
+        # Деньги пришли, а начислить некому: аккаунт удалён или выключены
+        # аккаунты. Отвечаем 200, чтобы Stripe не долбил повторами, но пишем в
+        # лог — владелец увидит и начислит руками (`factory account grant`).
+        logger.warning("Оплата без начисления: %s", result.get("detail"))
+    return WebhookAck(
+        ok=bool(result.get("ok")),
+        granted=int(result.get("granted") or 0),
+        already=bool(result.get("already")),
+        detail=str(result.get("detail") or ""),
+    ).model_dump()
+
+
+@app.get("/billing/done", response_class=HTMLResponse)
+async def billing_done(
+    session_id: str = Query(default="", max_length=200),
+) -> HTMLResponse:
+    """Страница возврата из Stripe: подтверждает оплату и показывает итог (L70).
+
+    Никакого «нажал — получил»: id сессии из адреса сам по себе ничего не
+    доказывает, поэтому сессия перечитывается с сервера Stripe по секретному
+    ключу. Не оплачена (или Stripe недоступен) — так и пишем, кредиты не идут.
+    """
+    from factory.services import billing
+
+    settings = get_settings()
+    if not billing.configured(settings):
+        return _auth_page(
+            "Оплата не подключена",
+            "<p>Чекаут выключен: на фабрике не заданы платёжные ключи "
+            "(<code>FACTORY_STRIPE_SECRET_KEY</code>, "
+            "<code>FACTORY_STRIPE_PRICE_ID</code>).</p>"
+            "<p>Кредиты начисляет владелец: "
+            "<code>factory account grant <e-mail> N</code> · "
+            "<a href=\"/pricing\">тарифы и кредиты</a></p>",
+        )
+    result = billing.confirm_session(
+        settings, _account_store(settings), _billing_ledger(settings), session_id,
+    )
+    slug = html.escape(str(result.get("slug") or ""))
+    balance = int(result.get("balance") or 0)
+    if result.get("ok") and result.get("already"):
+        return _auth_page(
+            "Оплата уже начислена",
+            f"<p>Аккаунт <code>{slug}</code>: кредиты по этой оплате уже начислены, "
+            f"второй раз мы их не выдаём. Остаток: {balance}.</p>"
+            "<p><a href=\"/pricing\">Тарифы и кредиты</a> · "
+            "<a href=\"/\">кабинет</a></p>",
+        )
+    if result.get("ok"):
+        return _auth_page(
+            "Оплата получена",
+            f"<p>Аккаунт <code>{slug}</code>: начислено "
+            f"<b>{int(result.get('granted') or 0)}</b> забегов. "
+            f"Остаток: {balance}.</p>"
+            "<p>Запускать забеги можно из кабинета: <a href=\"/\">раздел «Аккаунт»</a>. "
+            "Чекаут и кредиты — <a href=\"/pricing\">/pricing</a>.</p>",
+        )
+    return _auth_page(
+        "Оплата ещё не подтверждена",
+        f"<p>{html.escape(str(result.get('detail') or 'Оплата не подтверждена'))}.</p>"
+        "<p>Обновите страницу через минуту: Stripe присылает подтверждение "
+        "вебхуком, и кредиты приходят сами.</p>"
+        "<p><a href=\"/pricing\">Тарифы и кредиты</a></p>",
+        status_code=402,
+    )
 
 
 @app.get("/api/unsubscribe", response_class=HTMLResponse)

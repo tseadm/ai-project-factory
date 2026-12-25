@@ -292,6 +292,22 @@ class Settings(BaseSettings):
     # Сколько бесплатных забегов получает пригласивший за приглашённого,
     # который дошёл до релиза (не за регистрацию — иначе выгодны пустые входы).
     referral_reward: int = Field(default=1, ge=0, le=100)
+    # --- Оплата кредитов (L70): Stripe Checkout Session ---
+    # Секретный ключ Stripe (sk_…/rk_… с правом записи на Checkout Sessions).
+    # Пусто -> чекаута нет: /pricing говорит «оплата не подключена», а не рисует
+    # кнопку-пустышку. Read-only ключ для метрик — это stripe_api_key, другой ключ.
+    stripe_secret_key: str = ""
+    # Stripe Price (price_…), который человек оплачивает в Checkout.
+    stripe_price_id: str = ""
+    # Сколько кредитов забегов даёт одна оплата: пишется в metadata сессии,
+    # чтобы начисление не зависело от того, что владелец поменяет потом.
+    stripe_price_credits: int = Field(default=10, ge=1, le=10_000)
+    # Секрет вебхука (whsec_…): проверка подписи Stripe-Signature (HMAC-SHA256).
+    # Пусто -> вебхук отвечает 503, начисление идёт только по странице возврата.
+    stripe_webhook_secret: str = ""
+    # Журнал обработанных сессий оплаты: одна сессия — одно начисление.
+    # Файл общий для всех тенантов (как и accounts_path): он их и связывает.
+    billing_path: Path = Path("data/billing.json")
     # --- Product Hunt (Фаза 4+) ---
     # true -> гейт PUBLIC_COMMUNICATION получает unlock publish:producthunt и
     # publish_node собирает launch-пакет. У Product Hunt API v2 НЕТ mutation
@@ -423,7 +439,7 @@ class Settings(BaseSettings):
         "workdir_root", "gates_dir", "checkpoint_db_path", "optout_path",
         "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
         "notion_snapshot_dir", "backup_dir", "clicks_path", "accounts_path",
-        "referrals_path",
+        "referrals_path", "billing_path",
         mode="before",
     )
     @classmethod

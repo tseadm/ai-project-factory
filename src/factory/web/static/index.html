@@ -576,10 +576,15 @@
           <div class="stack">
             <pre id="acc-grant" style="white-space:pre-wrap;margin:0">—</pre>
             <div class="row">
+              <button class="primary" id="acc-buy" data-action="buy-credits" style="display:none">Top up with a card</button>
+              <a class="small" href="/pricing" target="_blank" rel="noopener">Pricing and credits</a>
+            </div>
+            <div class="muted" style="font-size:12px" id="acc-billing">Card checkout is not connected: credits are granted by the owner.</div>
+            <div class="row">
               <a class="small" href="/login" target="_blank" rel="noopener">Sign in as another account</a>
               <button class="small" data-action="logout">Sign out</button>
             </div>
-            <div class="muted" style="font-size:12px">Sign out wipes the tenant and the key from this browser (localStorage). Credits are granted by the owner — there is no card checkout yet.</div>
+            <div class="muted" style="font-size:12px">Sign out wipes the tenant and the key from this browser (localStorage).</div>
           </div>
         </div>
       </section>
@@ -1167,6 +1172,10 @@ async function loadAccount() {
     document.getElementById("acc-grant").textContent =
       "Get a key at /login: after signing in via the link the cabinet fills in by itself.";
     if (hint) hint.textContent = "No key in this browser: open /login and sign in via the link.";
+    const buy = document.getElementById("acc-buy");
+    if (buy) buy.style.display = "none";
+    const note = document.getElementById("acc-billing");
+    if (note) note.textContent = "Sign in first: top-up options show up together with the key.";
     return;
   }
   try {
@@ -1203,6 +1212,34 @@ function renderAccount(a) {
   if (inv) inv.value = r.url || r.path || "";
   document.getElementById("acc-grant").textContent =
     "Top-up: factory account grant " + (a.email || "<e-mail>") + " 5";
+  renderBilling((a && a.billing) || {});
+}
+
+/* Card checkout (L70). The button appears only when the factory actually has
+   Stripe keys — no keys, no promise. Credits arrive from Stripe's confirmation
+   (signed webhook or /billing/done), never from a click here. */
+function renderBilling(b) {
+  const buy = document.getElementById("acc-buy");
+  const note = document.getElementById("acc-billing");
+  if (buy) buy.style.display = b.configured ? "" : "none";
+  if (!note) return;
+  if (b.configured) {
+    note.textContent = "Card payment via Stripe Checkout: one payment = " +
+      fmt(b.credits, 0) + " runs. Credits arrive when Stripe confirms the payment" +
+      (b.webhook ? "." : " (no webhook secret yet: the return page confirms it).");
+    return;
+  }
+  const miss = (b.missing || []).join(", ");
+  note.textContent = "Card checkout is not connected: credits are granted by the owner" +
+    (miss ? " (missing: " + miss + ")." : ".");
+}
+
+async function buyCredits() {
+  try {
+    const res = await api("/api/billing/checkout", { method: "POST" });
+    if (res && res.url) { location.href = res.url; return; }
+    toast("No checkout link came back", "error");
+  } catch (e) { toast("Checkout is not available: " + e.message, "error"); }
 }
 
 function logout() {
@@ -1729,6 +1766,7 @@ document.addEventListener("click", (ev) => {
   else if (a === "save-access") saveAccess();
   else if (a === "reload-settings") reloadSettings();
   else if (a === "refresh-account") loadAccount();
+  else if (a === "buy-credits") buyCredits();
   else if (a === "toggle-key") toggleKey();
   else if (a === "copy-key") copyText(S.access.key || "", "Key");
   else if (a === "copy-invite") copyText(
