@@ -1717,14 +1717,27 @@ def _public_card(project_id: str) -> Any:
 
 
 @app.get("/p/{project_id}", response_class=HTMLResponse)
-async def showcase_page(project_id: str) -> HTMLResponse:
-    """Публичная витрина релиза (L59): read-only, без API-ключа и без секретов."""
+async def showcase_page(project_id: str, request: Request) -> HTMLResponse:
+    """Публичная витрина релиза (L59): read-only, без API-ключа и без секретов.
+
+    L78: витрина — канал, поэтому у неё есть `canonical` на собственный адрес
+    (база — `FACTORY_PUBLIC_URL` или хост запроса) и честный счётчик показов:
+    открытие страницы человеком увеличивает `views` в `services.clicks`,
+    краулер (`is_bot`) — нет. Счётчик не важнее страницы: `record_view` не
+    бросает, поэтому витрина отдаётся даже при нечитаемом файле статистики.
+    """
+    from factory.services import clicks as clicks_service
     from factory.services import showcase as showcase_service
 
     card = _public_card(project_id)
     if card is None:
         return HTMLResponse(showcase_service.render_missing(), status_code=404)
-    return HTMLResponse(showcase_service.render(card))
+    clicks_service.record_view(
+        project_id,
+        path=get_settings().clicks_path,
+        user_agent=request.headers.get("user-agent", ""),
+    )
+    return HTMLResponse(showcase_service.render(card, base_url=_public_base(request)))
 
 
 @app.get("/r/{project_id}")

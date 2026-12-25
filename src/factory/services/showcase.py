@@ -1,4 +1,4 @@
-"""Витрина релиза — публичная страница продукта (L59).
+"""Витрина релиза — публичная страница продукта (L59, индексация — L78).
 
 Единица виральности у Lovable, Base44 и Bolt.new — не пост о продукте, а сам
 продукт пользователя: публичный адрес, подпись «сделано здесь» и кнопка «сделай
@@ -9,6 +9,13 @@
 Здесь — детерминированная карточка релиза и её HTML: ни LLM, ни сети, ни
 секретов. Через витрину наружу отдаётся ровно то, что уже в свете: проект без
 живого адреса и без публичного канала витриной не показывается.
+
+L78: страница витрины — не только «показать человеку», но и «объяснить
+краулеру». У неё есть собственный `canonical` (`/p/<id>`, а не живой адрес
+продукта), `og:url` с тем же адресом, микроразметка schema.org и `robots`
+(`index,follow` только для релиза в свете). Живой адрес продукта остаётся
+кнопкой «Открыть продукт», но каноническим адресом страницы не является:
+иначе поиск склеил бы витрину фабрики с чужим доменом.
 """
 
 from __future__ import annotations
@@ -95,6 +102,19 @@ def safe_url(url: Any) -> str:
     if not text or len(text) > MAX_LINK_CHARS or not SAFE_URL_RE.match(text):
         return ""
     return text
+
+
+def canonical_url(project_id: str, base_url: str = "") -> str:
+    """Канонический адрес витрины `/p/<id>` (L78): без базы — пусто.
+
+    Протокол `canonical` требует абсолютного адреса, поэтому относительную
+    ссылку не выдумываем: адрес страницы знает только тот, кто её отдаёт
+    (`FACTORY_PUBLIC_URL` или хост запроса).
+    """
+    base = str(base_url or "").rstrip("/")
+    if not base or not valid_project_id(project_id):
+        return ""
+    return f"{base}/p/{project_id}"
 
 
 @dataclass(frozen=True)
@@ -260,9 +280,35 @@ def read_card(project_dir: Path | str) -> Card | None:
 
 # --------------------------------------------------------------------- HTML
 
+def _json_ld(card: Card, canonical: str) -> str:
+    """Микроразметка schema.org витрины (L78): что это за продукт и где он живёт.
+
+    JSON экранируется (`<`, `>`, `&` — в `\\uXXXX`), чтобы текст из LLM с
+    `</script>` внутри названия не закрыл тег и не превратился в скрипт.
+    """
+    data: dict[str, Any] = {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": card.title,
+        "url": canonical,
+        "applicationCategory": "WebApplication",
+    }
+    if card.description:
+        data["description"] = card.description
+    built = str(card.built_at or "")[:10]
+    if built:
+        data["datePublished"] = built
+    if card.live_url:
+        data["installUrl"] = card.live_url
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    payload = payload.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+    return f'  <script type="application/ld+json">{payload}</script>'
+
+
 def _head(card: Card, *, canonical: str) -> str:
     title = _e(card.title)
     description = _e(card.description or f"Продукт, собранный фабрикой AI Factory: {card.title}")
+    public = is_public(card)
     lines = [
         "<!doctype html>",
         '<html lang="ru">',
@@ -271,6 +317,8 @@ def _head(card: Card, *, canonical: str) -> str:
         '  <meta name="viewport" content="width=device-width, initial-scale=1">',
         f"  <title>{title} — {_e(BADGE)}</title>",
         f'  <meta name="description" content="{description}">',
+        # Краулер пускается только на релиз в свете: непубличная витрина — noindex.
+        f'  <meta name="robots" content="{"index,follow" if public else "noindex"}">',
         f'  <meta property="og:site_name" content="{_e(BADGE)}">',
         f'  <meta property="og:title" content="{title}">',
         f'  <meta property="og:description" content="{description}">',
@@ -280,15 +328,22 @@ def _head(card: Card, *, canonical: str) -> str:
     if canonical:
         lines.append(f'  <meta property="og:url" content="{_e(canonical)}">')
         lines.append(f'  <link rel="canonical" href="{_e(canonical)}">')
+        lines.append(_json_ld(card, canonical))
     lines.append(f"  <style>{_CSS}</style>")
     lines.append("</head>")
     return "\n".join(lines)
 
 
-def render(card: Card) -> str:
-    """HTML витрины одного релиза (самодостаточный, без скриптов)."""
+def render(card: Card, *, base_url: str = "") -> str:
+    """HTML витрины одного релиза (самодостаточный, без скриптов).
+
+    `base_url` (L78) — публичный адрес фабрики: из него собирается `canonical`
+    самой витрины (`/p/<id>`). Без него (локальный файл, CLI) ссылка не
+    появляется: относительный `canonical` краулеру бесполезен.
+    """
     public = is_public(card)
     url = card.live_url if public else ""
+    canonical = canonical_url(card.project_id, base_url) if public else ""
     if url:
         action = (
             f'    <a class="cta" href="{_e(url)}" rel="noopener">Открыть продукт</a>'
@@ -326,7 +381,9 @@ def render(card: Card) -> str:
             action,
             facts_block.rstrip("\n") if facts_block else "",
             "    <footer>",
+            # Одна дорога (L78): витрина → галерея → «хочу такой же».
             f'      <a href="{_e(remix)}">Хочу такой же</a>',
+            '      <a href="/gallery">Галерея релизов</a>',
             '      <a href="/">Собрать свой продукт</a>',
             "    </footer>",
             "  </main>",
@@ -334,7 +391,7 @@ def render(card: Card) -> str:
             "</html>",
         ]
     )
-    return _head(card, canonical=url) + "\n" + body + "\n"
+    return _head(card, canonical=canonical) + "\n" + body + "\n"
 
 
 def render_missing() -> str:

@@ -1113,7 +1113,11 @@ def showcase(
         target = pdir / "showcase.html"
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(showcase_service.render(card), encoding="utf-8")
+        # `base_url` — публичный адрес фабрики: из него витрина берёт `canonical`
+        # на собственный `/p/<id>` (L78). Не задан — ссылки не будет.
+        target.write_text(
+            showcase_service.render(card, base_url=s.factory_url), encoding="utf-8",
+        )
     except OSError as exc:
         console.print(f"[red]Не записалось: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -1197,27 +1201,36 @@ def kit(
 def gallery(
     json_out: bool = typer.Option(False, "--json", help="Печатать галерею как JSON"),
     limit: int = typer.Option(20, "--limit", "-n", help="Сколько карточек показать"),
+    stats: bool = typer.Option(
+        False, "--stats", help="Показать честный счётчик: показы витрин и переходы (L78)",
+    ),
 ) -> None:
-    """Публичная галерея релизов: что уже в свете и что видно людям (L64)."""
+    """Публичная галерея релизов: что уже в свете и что видно людям (L64, L78)."""
     _log()
+    from factory.services import clicks as clicks_service
     from factory.services import gallery as gallery_service
 
     s = get_settings()
     root = Path(s.workdir_root)
     cards_items = gallery_service.items(root, limit=max(1, limit))
     templates = gallery_service.niche_catalog(root)
+    counters = (
+        {item.project_id: clicks_service.read(item.project_id, s.clicks_path)
+         for item in cards_items}
+        if stats
+        else {}
+    )
     if json_out:
-        console.print_json(
-            json.dumps(
-                {
-                    "count": len(cards_items),
-                    "items": [item.as_dict() for item in cards_items],
-                    "templates": [t.slug for t in templates],
-                    "base_url": s.factory_url,
-                },
-                ensure_ascii=False,
-            )
-        )
+        payload: dict[str, Any] = {
+            "count": len(cards_items),
+            "items": [item.as_dict() for item in cards_items],
+            "templates": [t.slug for t in templates],
+            "base_url": s.factory_url,
+        }
+        if stats:
+            payload["stats"] = {pid: row.as_dict() for pid, row in counters.items()}
+            payload["summary"] = clicks_service.summary(s.clicks_path)
+        console.print_json(json.dumps(payload, ensure_ascii=False))
         return
     if not cards_items:
         console.print(
@@ -1226,11 +1239,21 @@ def gallery(
         )
         return
     for item in cards_items:
-        console.print(item.as_line())
+        line = item.as_line()
+        if stats:
+            line = f"{line} | {counters[item.project_id].as_line()}"
+        console.print(line)
     console.print(
         f"[dim]всего в галерее: {len(cards_items)}, шаблонов ниш: {len(templates)}; "
         "страницы: /gallery, /templates, /sitemap.xml (при `factory web`)[/dim]"
     )
+    if stats:
+        summary = clicks_service.summary(s.clicks_path)
+        console.print(
+            f"[dim]честный счётчик: показов витрин {summary['views']}, "
+            f"переходов по /r/ {summary['clicks']} "
+            "(краулеры в показы не считаются)[/dim]"
+        )
 
 
 @app.command()
