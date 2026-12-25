@@ -67,6 +67,29 @@ SCHEMA: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS factory_events_name_id ON factory_events (name, id DESC)",
+    # L75: общая очередь забегов. Не журнал, а рабочий стол воркеров: строку
+    # забега забирает ровно один воркер (`FOR UPDATE SKIP LOCKED`), статус
+    # `waiting_gate` освобождает слот, пока человек думает над гейтом.
+    """
+    CREATE TABLE IF NOT EXISTS factory_runs (
+        id BIGSERIAL PRIMARY KEY,
+        run_id TEXT NOT NULL UNIQUE,
+        thread_id TEXT NOT NULL,
+        tenant TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued',
+        priority INTEGER NOT NULL DEFAULT 0,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        worker TEXT NOT NULL DEFAULT '',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        gate_id TEXT NOT NULL DEFAULT '',
+        error TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        started_at TIMESTAMPTZ,
+        finished_at TIMESTAMPTZ,
+        heartbeat_at TIMESTAMPTZ
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS factory_runs_queue ON factory_runs (status, priority DESC, id)",
 )
 
 # Недоступная база не должна вешать запрос на минуту: пять секунд — и честный
@@ -218,6 +241,24 @@ def ensure_schema() -> bool:
     if not configured():
         return False
     return _query("SELECT 1") is not None
+
+
+def execute(sql: str, params: tuple = ()) -> list[tuple] | None:
+    """Выполнить SQL в базе фабрики — для таблиц, которые не журналы (L75).
+
+    Нужна очереди забегов (`factory_runs`): у неё свои запросы (`INSERT`,
+    `UPDATE … RETURNING`, `SELECT … FOR UPDATE SKIP LOCKED`), но соединение,
+    таймаут и пауза после отказа должны быть те же, что у журналов, — второй
+    пул соединений фабрика не держит. `None` — база не настроена или недоступна.
+    """
+    if not configured():
+        return None
+    return _query(sql, params)
+
+
+def last_error() -> str:
+    """Причина последнего отказа базы — для честных сообщений (без URL и пароля)."""
+    return _degraded_detail
 
 
 # ------------------------------------------------------------ файл на диске

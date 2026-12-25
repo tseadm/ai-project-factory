@@ -17,12 +17,14 @@
   factory complexity  — сложность продукта: модули, связи между ними, e2e (L54)
   factory promo       — промо-ролик продукта через aicon: канал, рендер, очередь (L55)
   factory product-metrics — продуктовые метрики: TTFV, retention, win rate, оплата (L73)
+  factory worker      — воркер очереди забегов: сколько воркеров — столько забегов (L75)
   factory mail-test   — живая проверка почтового ящика (порт + тестовое письмо)
 """
 
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -828,6 +830,83 @@ def web(
         port=port,
         reload=reload,
     )
+
+
+# ------------------------------------------------------------------ worker (L75)
+
+@app.command()
+def worker(
+    workers: int = typer.Option(
+        1, "--workers", "-w", help="Сколько забегов одновременно (сколько воркеров)"
+    ),
+    name: str = typer.Option("", "--name", help="Имя воркера (видно в /api/queue)"),
+    poll: float = typer.Option(2.0, "--poll", help="Пауза между опросами очереди, сек"),
+    once: bool = typer.Option(False, "--once", help="Взять не больше одного забега и выйти"),
+    drain: bool = typer.Option(False, "--drain", help="Работать, пока очередь не опустеет"),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Воркер очереди забегов (L75): сколько воркеров — столько забегов.
+
+    Забеги ставит в очередь веб (`POST /api/threads/run-async`), но только когда
+    задан `FACTORY_DATABASE_URL`. Без базы очередь выключена, и команда честно
+    отказывает: забеги идут потоками веб-процесса, как до L75.
+    """
+    _log()
+    from factory.services import run_queue
+    from factory.services import worker as worker_service
+
+    if not run_queue.enabled():
+        console.print(
+            "[yellow]Очередь выключена: FACTORY_DATABASE_URL не задан.[/yellow]\n"
+            "[dim]Без базы забеги идут потоками веб-процесса (как до L75).[/dim]"
+        )
+        raise typer.Exit(code=1)
+    snapshot = run_queue.status()
+    if not snapshot.get("connected"):
+        console.print(
+            f"[red]Очередь недоступна:[/red] {snapshot.get('detail') or 'Postgres не отвечает'}"
+        )
+        raise typer.Exit(code=1)
+    if workers < 1:
+        console.print("[red]Нужен хотя бы один воркер: --workers 1[/red]")
+        raise typer.Exit(code=2)
+
+    if not as_json:
+        console.print(
+            f"[bold]Воркеров: {workers}[/bold] • в очереди: {snapshot.get('queued', 0)}"
+            f" • ждут гейта: {snapshot.get('waiting_gate', 0)}"
+            f" • работают: {snapshot.get('running', 0)}"
+        )
+        console.print("[dim]Остановка: Ctrl+C.[/dim]")
+
+    stop = threading.Event()
+    try:
+        results = worker_service.serve(
+            workers=workers, name=name, poll=poll, once=once, drain=drain, stop=stop,
+        )
+    except KeyboardInterrupt:  # pragma: no cover — живой Ctrl+C
+        stop.set()
+        results = []
+
+    if as_json:
+        console.print_json(data={"workers": workers, "runs": results})
+        return
+    if not results:
+        console.print("[dim]Забегов не было: очередь пуста.[/dim]")
+        return
+    table = Table(title="Забеги очереди")
+    table.add_column("Забег")
+    table.add_column("Поток")
+    table.add_column("Статус")
+    table.add_column("Гейт / ошибка")
+    for item in results:
+        table.add_row(
+            str(item.get("run_id") or ""),
+            str(item.get("thread_id") or ""),
+            str(item.get("status") or ""),
+            str(item.get("gate_id") or item.get("error") or ""),
+        )
+    console.print(table)
 
 
 # ------------------------------------------------------------------ deploy

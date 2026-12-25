@@ -11,11 +11,12 @@ PYTHON ?= python
 PIP := $(PYTHON) -m pip
 RUFF := $(PYTHON) -m ruff
 PORT ?= 8000
+WORKERS ?= 1
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-dev install-check lint lint-fix test smoke demo web docker-build \
-	docker-run compose-up compose-down clean
+.PHONY: help install install-dev install-check lint lint-fix test smoke demo web worker \
+	docker-build docker-run compose-up compose-down clean
 
 help: ## Список целей
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
@@ -54,6 +55,9 @@ demo: install-check ## Демо-прогон на ваших данных и в�
 
 web: install-check ## Веб-дашборд на http://127.0.0.1:$(PORT)
 	$(PYTHON) -m factory.cli web --host 127.0.0.1 --port $(PORT)
+
+worker: install-check ## Воркер очереди забегов: $(WORKERS) забегов сразу (нужен FACTORY_DATABASE_URL, L75)
+	$(PYTHON) -m factory.cli worker --workers $(WORKERS)
 
 docker-build: ## Собрать образ фабрики
 	docker build -t ai-project-factory:local .

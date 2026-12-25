@@ -125,27 +125,41 @@ def webhook_allowed(url: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _post_webhook(url: str, job: Job | None) -> str:
+def deliver_webhook(url: str, payload: dict) -> str:
+    """Доставить вебхук по адресу. Никогда не бросает, возвращает итог строкой.
+
+    Тот же SSRF-фильтр, что у заданий, — уходит только на внешний http(s).
+    Нужна очереди забегов (L75): забег выполняет воркер, а вебхук заказал
+    веб-процесс, поэтому доставка живёт отдельно от `JobStore`.
+    """
     ok, reason = webhook_allowed(url)
     if not ok:
         return f"rejected: {reason}"
-    if job is None:
-        return "skipped: job not found"
     try:
         import httpx
 
-        resp = httpx.post(
-            url,
-            json={k: v for k, v in job.as_dict().items() if k != "result"},
-            timeout=5.0,
-        )
+        resp = httpx.post(url, json=payload, timeout=5.0)
         return f"http {resp.status_code}"
     except Exception as exc:  # noqa: BLE001
         logger.warning("Webhook %s не доставлен: %s", url, exc)
         return f"error: {str(exc)[:200]}"
 
 
+def _post_webhook(url: str, job: Job | None) -> str:
+    ok, reason = webhook_allowed(url)
+    if not ok:
+        return f"rejected: {reason}"
+    if job is None:
+        return "skipped: job not found"
+    return deliver_webhook(url, {k: v for k, v in job.as_dict().items() if k != "result"})
+
+
+def sse_payload(payload: dict) -> str:
+    """SSE-кадр из готового словаря (задание из памяти или забег из очереди L75)."""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 def sse_event(job: Job | None) -> str:
     payload: dict = job.as_dict() if job else {"status": "not_found"}
     payload.pop("result", None)
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    return sse_payload(payload)

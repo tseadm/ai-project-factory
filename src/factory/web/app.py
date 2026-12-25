@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field
 from factory.config import clear_settings_cache, get_settings, get_tenant_settings
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
-from factory.services import infra_provision, journal, product_metrics
+from factory.services import infra_provision, journal, product_metrics, run_queue
 from factory.services.api_access import (
     ApiKey,
     RateLimiter,
@@ -51,7 +51,7 @@ from factory.services.api_access import (
     required_scope,
 )
 from factory.services.api_metrics import ApiMetrics
-from factory.services.jobs import JobStore, sse_event, webhook_allowed
+from factory.services.jobs import JobStore, sse_payload, webhook_allowed
 from factory.services.unsubscribe import (
     UNSUBSCRIBE_PARAM,
     UNSUBSCRIBE_PATH,
@@ -662,9 +662,16 @@ def _enforce_global_parallelism(settings: Any, thread_id: str) -> None:
     а не квота владельца. Считается по всем чекпоинт-БД: глобальной и
     каждой `data/tenants/*/checkpoints.sqlite3`, иначе тенант обходил бы
     потолок, работая в своём изолированном хранилище.
+
+    L75: при включённой очереди (`FACTORY_DATABASE_URL`) этот потолок не
+    применяется. Параллельность задаёт число воркеров (`factory worker
+    --workers N`), забег в очереди ждёт своей очереди, а забег на гейте
+    слот не занимает — 429 здесь только мешал бы.
     """
     limit = getattr(settings, "max_parallel_projects", 0)
     if not limit:
+        return
+    if run_queue.enabled():
         return
     if thread_id in _list_threads(settings):
         return  # resume существующего потока слот не занимает
@@ -794,7 +801,28 @@ def config_view(request: Request) -> dict:
         # Публичный инстанс (L74): куда пишутся журналы — файлы или Postgres.
         # URL базы (в нём пароль) наружу не отдаётся никогда: только «задан/нет».
         "journal": journal.status(),
+        # Очередь забегов (L75): включена ли, глубина, кто держит слоты.
+        "queue": run_queue.status(),
     }
+
+
+@app.get("/api/queue")
+def queue_view() -> dict:
+    """Очередь забегов (L75): глубина, занятые слоты, последние забеги.
+
+    Секретов здесь нет: URL базы (в нём пароль) не показывается никогда —
+    только «включена/выключена» и причина отказа.
+    """
+    return run_queue.status()
+
+
+@app.get("/api/runs/{run_id}")
+def run_view(run_id: str) -> dict:
+    """Один забег очереди по id (L75). 404 — если очереди нет или забега нет."""
+    run = run_queue.get(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Забег {run_id} не найден")
+    return run.as_dict()
 
 
 @app.post("/api/admin/reload-settings")
@@ -941,9 +969,54 @@ def run_thread(req: RunRequest, request: Request) -> dict:
         g.close()
 
 
+def _resume_via_queue(req: ResumeRequest, request: Request) -> dict:
+    """L75: продолжение потока через общую очередь забегов.
+
+    Забег, остановленный на гейте, лежит в `waiting_gate` — его возвращаем в
+    `queued` (слот при этом был свободен, ожидание человека его не занимало).
+    Если ждущего забега нет (поток начинали до включения очереди) — ставим
+    новый: воркер вызовет `g.run(thread_id)` без начального состояния, то есть
+    продолжит поток.
+    """
+    tenant = resolve_tenant(request)
+    try:
+        if run_queue.requeue_thread(req.thread_id):
+            return {
+                "thread_id": req.thread_id,
+                "queued": True,
+                "requeued": True,
+                "message": "Забег возвращён в очередь: его возьмёт свободный воркер",
+            }
+        run = run_queue.put(
+            req.thread_id, tenant=tenant, payload={"mode": "run", "initial": {}},
+        )
+    except run_queue.QueueUnavailable as exc:
+        raise HTTPException(
+            status_code=503, detail=f"Очередь забегов недоступна: {exc}",
+        ) from exc
+    return {
+        "thread_id": req.thread_id,
+        "queued": True,
+        "requeued": False,
+        "run_id": run.run_id,
+        "job_id": run.run_id,
+        "status_url": f"/api/jobs/{run.run_id}",
+        "events_url": f"/api/jobs/{run.run_id}/events",
+        "message": "Забег поставлен в очередь: его возьмёт свободный воркер",
+    }
+
+
 @app.post("/api/threads/resume")
 def resume_thread(req: ResumeRequest, request: Request) -> dict:
-    """Продолжить поток (после решения гейта)."""
+    """Продолжить поток (после решения гейта).
+
+    L75: при включённой очереди продолжение — это забег в очереди, а не поток
+    веб-процесса. Забег, ждавший гейта (`waiting_gate`), возвращается в очередь
+    (`requeue`) и его берёт свободный воркер; если ждущего забега нет — ставим
+    новый.
+    """
+    if run_queue.enabled():
+        return _resume_via_queue(req, request)
     g = graph_for(request)
     try:
         st = g.get_state(req.thread_id)
@@ -975,6 +1048,35 @@ def run_thread_async(req: AsyncRunRequest, request: Request) -> dict:
         if not ok:
             raise HTTPException(status_code=400, detail=f"webhook_url отклонён: {reason}")
 
+    # L75: очередь включена (есть общая база) — забег ставим в неё, а не
+    # поднимаем поток веб-процесса. Выполнит его воркер (`factory worker`),
+    # и тогда же освободит слот, если забег остановится на гейте.
+    if run_queue.enabled():
+        try:
+            run = run_queue.put(
+                req.thread_id,
+                tenant=tenant,
+                payload={
+                    "mode": "run",
+                    "initial": _run_initial(req),
+                    "webhook_url": req.webhook_url,
+                    "enqueued_at": datetime.now(UTC).isoformat(),
+                },
+            )
+        except run_queue.QueueUnavailable as exc:
+            raise HTTPException(
+                status_code=503, detail=f"Очередь забегов недоступна: {exc}",
+            ) from exc
+        return {
+            "job_id": run.run_id,
+            "run_id": run.run_id,
+            "thread_id": req.thread_id,
+            "status": "queued",
+            "queue": "postgres",
+            "status_url": f"/api/jobs/{run.run_id}",
+            "events_url": f"/api/jobs/{run.run_id}/events",
+        }
+
     job = _jobs.create(req.thread_id)
 
     def _work() -> dict:
@@ -1000,25 +1102,40 @@ def run_thread_async(req: AsyncRunRequest, request: Request) -> dict:
     }
 
 
+def _job_payload(job_id: str) -> dict | None:
+    """Задание из памяти веб-процесса или забег из общей очереди (L75).
+
+    Один формат на оба источника: SPA и SSE не должны знать, поднят забег
+    потоком процесса или его выполняет воркер. `None` — нет ни там, ни там.
+    """
+    job = _jobs.get(job_id)
+    if job is not None:
+        return job.as_dict()
+    run = run_queue.get(job_id)
+    if run is not None:
+        return run.as_job_dict()
+    return None
+
+
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict:
-    job = _jobs.get(job_id)
-    if job is None:
+    payload = _job_payload(job_id)
+    if payload is None:
         raise HTTPException(status_code=404, detail=f"Задание {job_id} не найдено")
-    return job.as_dict()
+    return payload
 
 
 @app.get("/api/jobs/{job_id}/events")
 def job_events(job_id: str) -> StreamingResponse:
     """SSE-поток статуса задания до завершения (максимум ~5 минут)."""
-    if _jobs.get(job_id) is None:
+    if _job_payload(job_id) is None:
         raise HTTPException(status_code=404, detail=f"Задание {job_id} не найдено")
 
     async def _stream():
         for _ in range(600):
-            job = _jobs.get(job_id)
-            yield sse_event(job)
-            if job and job.status in ("done", "error"):
+            payload = _job_payload(job_id)
+            yield sse_payload(payload if payload is not None else {"status": "not_found"})
+            if payload is not None and payload.get("status") in ("done", "error"):
                 return
             await asyncio.sleep(0.5)
 
@@ -1074,6 +1191,37 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
     # L73: секундомер TTFV — от нажатия «собрать» до живого превью.
     t0 = time.monotonic()
     product_metrics.record_run_started(trusted, thread_id, account=tenant)
+
+    # L75: очередь включена — забег быстрого старта тоже уходит в общую очередь.
+    # Воркер повторит весь путь: граф, авто-деплой, превью и секундомер TTFV.
+    if run_queue.enabled():
+        try:
+            run = run_queue.put(
+                thread_id,
+                tenant=tenant,
+                payload={
+                    "mode": "quickstart",
+                    "initial": _run_initial(RunRequest(
+                        thread_id=thread_id, idea=idea, remix_of=req.remix_of,
+                    )),
+                    "enqueued_at": datetime.now(UTC).isoformat(),
+                },
+            )
+        except run_queue.QueueUnavailable as exc:
+            raise HTTPException(
+                status_code=503, detail=f"Очередь забегов недоступна: {exc}",
+            ) from exc
+        return {
+            "job_id": run.run_id,
+            "run_id": run.run_id,
+            "thread_id": thread_id,
+            "status": "queued",
+            "queue": "postgres",
+            "preview_url": qs.preview_url(thread_id),
+            "gates": qs.trusted_profile(trusted),
+            "status_url": f"/api/jobs/{run.run_id}",
+            "events_url": f"/api/jobs/{run.run_id}/events",
+        }
 
     job = _jobs.create(thread_id)
 

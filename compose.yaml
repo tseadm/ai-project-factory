@@ -14,6 +14,8 @@
 #   * чекпоинты LangGraph и файлы сгенерированных продуктов пока остаются на
 #     volume `factory-data` (SQLite + каталоги проектов) — их переезд в общую
 #     очередь это L75, а не этот шаг;
+#   * очередь забегов (L75) уже общая: веб только ставит забег в `factory_runs`,
+#     а выполняет его сервис `worker` — сколько воркеров, столько забегов.
 #   * пароль базы берётся из FACTORY_DB_PASSWORD; значение по умолчанию
 #     «factory» годится только для локального запуска на своей машине;
 #   * ключи LLM и прочие секреты кладите в `.env` рядом с этим файлом — compose
@@ -59,6 +61,28 @@ services:
       FACTORY_LLM_BACKEND: ${FACTORY_LLM_BACKEND:-stub}
     ports:
       - "${FACTORY_PORT:-8000}:8000"
+    volumes:
+      - factory-data:/data
+    restart: unless-stopped
+
+  # L75: воркер очереди забегов. Веб кладёт забег в таблицу `factory_runs`,
+  # воркер забирает его (`FOR UPDATE SKIP LOCKED`) и выполняет. Забег, который
+  # остановился на гейте, паркуется — слот свободен, воркер берёт следующий.
+  # Сколько воркеров внутри процесса — столько забегов одновременно:
+  # FACTORY_WORKERS=2 в `.env` или при запуске.
+  worker:
+    build: .
+    command: ["factory", "worker", "--workers", "${FACTORY_WORKERS:-2}", "--poll", "2"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      FACTORY_DATABASE_URL: postgresql://factory:${FACTORY_DB_PASSWORD:-factory}@db:5432/factory
+      FACTORY_ENV: prod
+      FACTORY_CHECKPOINT_DB_PATH: /data/checkpoints.sqlite3
+      FACTORY_WORKDIR_ROOT: /data/projects
+      FACTORY_GATES_DIR: /data/gates
+      FACTORY_LLM_BACKEND: ${FACTORY_LLM_BACKEND:-stub}
     volumes:
       - factory-data:/data
     restart: unless-stopped
