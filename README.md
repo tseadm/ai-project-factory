@@ -2760,6 +2760,132 @@ compose:  docker в системе не установлен — проверк�
 `service_healthy` и volume, `.env.example` с extra, `Dockerfile` с
 `.[postgres]`).
 
+### Очередь забегов: `factory worker` и слот, который освобождается на гейте (L75)
+
+Потолок параллельности до L75 считался по локальным чекпоинтам одного процесса:
+забег, остановленный на гейте, «не завершён» — и потому занимал слот, пока
+человек думает; второй инстанс фабрики о первом не знал и запускал столько же
+забегов сверх потолка. L75 переносит счёт забегов из памяти процесса в общую
+таблицу: забег — строка `factory_runs`, взять её может любой воркер, и ровно
+один.
+
+```bash
+# один раз: база журналов (L74) включает и очередь
+export FACTORY_DATABASE_URL=postgresql://factory:пароль@127.0.0.1:5432/factory
+factory worker --workers 4            # 4 воркера = 4 одновременных забега
+factory worker --workers 2 --once     # взять по одному забегу и выйти
+factory worker --workers 2 --drain    # взять всё, что есть в очереди, и выйти
+factory worker --once --json | python -m json.tool   # итог машинному глазу
+# docker compose up: сервис worker поднимается рядом с web, FACTORY_WORKERS
+```
+
+Что сделано:
+
+* [`run_queue.py`](src/factory/services/run_queue.py:1) — очередь забегов:
+  статусы `queued` / `running` / `waiting_gate` / `done` / `error` / `cancelled`
+  ([`STATUSES`](src/factory/services/run_queue.py:47)), операции
+  [`put`](src/factory/services/run_queue.py:268), [`claim`](src/factory/services/run_queue.py:307),
+  [`park`](src/factory/services/run_queue.py:334), [`finish`](src/factory/services/run_queue.py:345),
+  [`requeue`](src/factory/services/run_queue.py:356), [`requeue_thread`](src/factory/services/run_queue.py:364),
+  [`heartbeat`](src/factory/services/run_queue.py:381) и владельческий
+  [`status`](src/factory/services/run_queue.py:451).
+* **Выдача одним запросом.** [`CLAIM_SQL`](src/factory/services/run_queue.py:83):
+  `UPDATE … WHERE id = (SELECT id … WHERE status = 'queued' ORDER BY priority DESC, id
+  LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING …`. Соединение журналов открыто с
+  `autocommit=True`, поэтому «взять строку» обязано быть одним оператором: два
+  воркера не возьмут один забег, а второй не встанет ждать первого.
+* **Слот освобождается на гейте.** Слот занимает только `running`
+  ([`SLOT_STATUSES`](src/factory/services/run_queue.py:50)): [`park`](src/factory/services/run_queue.py:334)
+  переводит остановившийся на гейте забег в `waiting_gate`, `slots_busy` сразу
+  падает, воркер берёт следующий забег, а ожидание человека перестаёт быть
+  «занятым процессором». Решение гейта (`resume`) возвращает забег в `queued`
+  ([`requeue_thread`](src/factory/services/run_queue.py:364)).
+* [`worker.py`](src/factory/services/worker.py:1) — воркер:
+  [`work_once`](src/factory/services/worker.py:155) (взять → выполнить → `park` или
+  `finish` → вебхук), [`serve`](src/factory/services/worker.py:230) (`--workers`,
+  `--poll`, `--once`, `--drain`, общий `threading.Event` остановки),
+  [`execute`](src/factory/services/worker.py:78) повторяет оба пути забега —
+  обычный граф и быстрый старт (`mode="quickstart"`: авто-деплой, живой превью,
+  секундомер TTFV от `enqueued_at`). Вебхук уходит через новый
+  [`deliver_webhook`](src/factory/services/jobs.py:128) — та же SSRF-проверка и
+  те же статусы `delivered`/`rejected`/`skipped`, но уже без объекта `Job`.
+* `factory worker` ([`cli.py`](src/factory/cli.py:838)) — команда с честным
+  отказом: без `FACTORY_DATABASE_URL` (код 1), при недоступной базе (код 1, с
+  причиной без пароля), при `--workers 0` (код 2). Таблица «Забеги очереди» или
+  `--json` для машинного глаза.
+* Веб-слой ([`app.py`](src/factory/web/app.py:809)): `/api/queue` отдаёт
+  `run_queue.status()`, `/api/runs/{run_id}` — один забег, `/api/config` несёт
+  блок `queue` рядом с `journal`. При включённой очереди `POST /api/threads/run-async`
+  и `POST /api/quickstart` **ставят забег в очередь** и отвечают 202
+  (`"status": "queued", "queue": "postgres"`), `POST /api/threads/resume` — возвращает
+  забег в очередь, а `/api/jobs/{id}` и SSE `/api/jobs/{id}/events` читают его из
+  очереди в том же формате ([`_job_payload`](src/factory/web/app.py:1105),
+  [`Run.as_job_dict`](src/factory/services/run_queue.py:205)): SPA и SSE не знают,
+  поднят забег потоком процесса или его выполняет воркер.
+* Потолок процесса при включённой очереди не применяется
+  ([`_enforce_global_parallelism`](src/factory/web/app.py:658)): параллельность
+  задаёт число воркеров, а очередь сама держит забеги. Без `FACTORY_DATABASE_URL`
+  ветка не меняется — 429 за прежний потолок остаётся.
+* Таблица `factory_runs` и индекс `(status, priority DESC, id)` добавлены в
+  [`SCHEMA`](src/factory/services/journal.py:74); для запросов очереди у слоя
+  журналов появилась вторая точка входа — [`execute`](src/factory/services/journal.py:246)
+  (то же соединение, тот же таймаут и та же пауза между попытками) и
+  [`last_error`](src/factory/services/journal.py:259) для честной причины отказа.
+* [`compose.yaml`](compose.yaml:73) — сервис `worker` (`factory worker --workers
+  ${FACTORY_WORKERS:-2} --poll 2`) рядом с `web` и `db`, `depends_on` с
+  `condition: service_healthy`, тот же volume `factory-data`; в [`Makefile`](Makefile)
+  — `make worker WORKERS=4`; `FACTORY_WORKERS` описан в [`.env.example`](.env.example).
+
+Живой прогон ([`scripts/_l75_live_probe.py`](scripts/_l75_live_probe.py), без
+настоящего Postgres — проверяется, что фабрика не врёт ни в одну из сторон):
+
+```
+off:   enabled=false, backend=file, put — «очередь выключена: FACTORY_DATABASE_URL не задан»,
+       claim=null, counts={}, потолок процесса жив: 99/1 → HTTP 429
+dead:  enabled=true, backend=postgres, connected=false,
+       detail="нет пакета psycopg: pip install 'ai-project-factory[postgres]'",
+       put — QueueUnavailable, park/finish/requeue=false, password_leaked=false,
+       потолок процесса при включённой очереди не применён (99 активных — не 429)
+cli:   factory worker --once --json → код 1, «Очередь недоступна: …», пароля в выводе нет
+http:  /api/queue без базы → 200 {"enabled": false, "backend": "file"},
+       с URL → 200 {"enabled": true, "connected": false, …}, 0.003 c;
+       /api/config несёт тот же блок queue; POST /api/threads/run-async с URL → 503
+       «Очередь забегов недоступна: …», без URL — 202 как раньше (поток процесса)
+compose: сервис worker, команда factory worker, FACTORY_WORKERS на месте;
+       docker в системе не установлен — проверка `docker compose config` пропущена
+```
+
+Честные границы:
+
+* живым Postgres очередь не проверялась: в этой среде нет ни драйвера `psycopg`,
+  ни сервера, поэтому `FOR UPDATE SKIP LOCKED`, переходы статусов и «два воркера
+  не берут один забег» проверены тестами с фейковой очередью, а живьём измерено
+  то, что видит владелец при выключенной и недоступной базе;
+* `waiting_gate` не хранит, **какой** гейт ждёт решения: в строке лежит только
+  `gate_id`, а сам гейт — по-прежнему файл в `gates/`; решение принимает
+  `resume`, и он возвращает забег в очередь по `thread_id`;
+* очередь не делает чекпоинты LangGraph общими: `checkpoints.sqlite3` остаётся
+  на volume, поэтому два инстанса по-прежнему не поделят один **поток** — они
+  делят только очередь забегов;
+* приоритет есть в схеме и в `put(priority=…)`, но HTTP-путь всегда ставит 0:
+  повышать приоритет пока некому;
+* `attempts` растёт на каждой выдаче, но автоматического повтора упавшего забега
+  нет: забег остаётся в `error` с причиной, повтор — рукой владельца (`resume`).
+
+Тесты: [`tests/test_run_queue.py`](tests/test_run_queue.py) — 56 проверок:
+выключенная очередь (отказ `put`, `claim=None`, пустые `counts`), постановка и
+приоритет, выдача одного забега и рост `attempts`, парк на гейте (`slots_busy=0`
+при `waiting_gate`), возврат в очередь по забегу и по потоку, `finish`/`error`,
+heartbeat, `status` без утечки пароля и с недоступной базой, формат задания
+(`job_status`, `as_job_dict`, скрытый `payload` в `as_dict`), веб
+(`/api/queue`, `/api/runs/{id}` 404/200, `queue` в `/api/config`,
+`run-async` → очередь и 503, `quickstart` → очередь, `resume` → `requeue_thread`
+и новый забег, 429 при выключенной очереди), воркер (`work_once` — парк,
+завершение, ошибка, пустая очередь, отказ вебхука; `serve --once`/`--drain`;
+два воркера без дублей; `default_worker_name`), CLI (`worker` без базы — код 1,
+`--once --json` — итог, `--workers 0` — код 2) и обвязка (`compose.yaml`,
+`.env.example`, `factory_runs` в `SCHEMA`).
+
 ## Тесты
 
 ```bash
@@ -2768,7 +2894,7 @@ pytest
 
 Тесты герметичны: [`tests/conftest.py`](tests/conftest.py) на время сессии отключает чтение `.env`, поэтому значения приходят только из `os.environ`, который выставляют сами тесты. Рабочие ключи 2GIS/Yelp и включённый живой поиск в `.env` владельца на прогон не влияют.
 
-Покрыто (2221 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
+Покрыто (2277 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
 
 Изоляция арендаторов — не только файловая (L29): [`tests/test_tenant_isolation.py`](tests/test_tenant_isolation.py) — у гейта и у потока теперь есть владелец, чужой гейт не читается, не решается и не разблокирует действие, чужой поток не читается и не запускается (`PermissionDenied` + `tenant.access_denied` в аудите), глобальный процесс не читает записи тенанта, а `Settings(tenant_id=…)` уводит в `data/tenants/<slug>/` ещё и журнал отправок, каталог деплоя и снапшоты Notion.
 
@@ -3265,6 +3391,24 @@ SQL), события идут в `factory_events` с хронологией и `
 (`compose.yaml` с `service_healthy` и volume, `.env.example` с extra
 `postgres`, `Dockerfile` с `.[postgres]`). Вместе с L74 полный набор —
 `2221 passed`.
+
+Очередь забегов (L75): [`tests/test_run_queue.py`](tests/test_run_queue.py) — 56
+проверок на фейковой очереди (`_sql` подменён, SQL при этом сверяется по
+тексту): выключенная очередь (отказ `put` с причиной, `claim=None`, пустые
+`counts`), постановка забега и приоритет, выдача одного забега и рост `attempts`,
+`FOR UPDATE SKIP LOCKED` в `CLAIM_SQL`, парк на гейте (`waiting_gate` →
+`slots_busy == 0`), возврат в очередь по забегу и по потоку, `finish`/`error`,
+heartbeat, `status` без пароля и с недоступной базой, формат задания для SPA и
+SSE (`job_status`, `as_job_dict`, `payload` скрыт в `as_dict`), веб (`/api/queue`,
+`/api/runs/{id}` — 404/200, блок `queue` в `/api/config`, `run-async` → очередь и
+503 при недоступной базе, `quickstart` → очередь, `resume` → `requeue_thread` и
+новый забег, 429 за потолок процесса при выключенной очереди), воркер (`work_once`
+— парк, завершение, ошибка, пустая очередь, отказ вебхука; `serve --once` и
+`--drain`; два потока-воркера не берут один забег; `default_worker_name`), CLI
+(`factory worker` без базы — код 1, `--once --json` — итог, `--workers 0` — код 2)
+и обвязка (`compose.yaml` с сервисом `worker`, `.env.example` с
+`FACTORY_WORKERS`, таблица `factory_runs` в `SCHEMA`). Вместе с L75 полный
+набор — `2277 passed`.
 
 ## Дорожная карта (из спецификации)
 
@@ -3911,13 +4055,30 @@ v0, Base44), но их взлёт сделан не глубиной кода, �
   `POST /api/auth/login` → 500, пароля в теле `/api/config` нет, второй запрос
   за 0.003 c. Честная граница: чекпоинты и каталоги проектов пока на volume —
   это L75; живым Postgres сценарий не проверялся (нет ни драйвера, ни сервера).
-- [ ] **L75 (P0) — очередь забегов вместо `max_parallel_projects`.** Потолок
-  параллельности считается по локальным потокам одного процесса, поэтому
-  остановленный на гейте забег занимает слот, а второй инстанс фабрики ничего
-  не знает о первом. Нужна общая таблица забегов с `SELECT … FOR UPDATE SKIP
-  LOCKED`, команда `factory worker` (сколько воркеров — столько и забегов) и
-  слот, который освобождается на гейте: ожидание человека перестаёт быть
-  «занятым процессором».
+- [x] **L75 (P0) — очередь забегов вместо `max_parallel_projects`.** Сделано:
+  общая таблица [`factory_runs`](src/factory/services/journal.py:74) и очередь
+  [`run_queue.py`](src/factory/services/run_queue.py:1) — выдача одним запросом
+  `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED) RETURNING …`
+  ([`CLAIM_SQL`](src/factory/services/run_queue.py:83)), статусы `queued` /
+  `running` / `waiting_gate` / `done` / `error` / `cancelled`, слот занимает
+  только `running`, поэтому [`park`](src/factory/services/run_queue.py:334) на
+  гейте освобождает воркер (`slots_busy` падает), а `resume` возвращает забег в
+  очередь ([`requeue_thread`](src/factory/services/run_queue.py:364));
+  [`worker.py`](src/factory/services/worker.py:155) и команда
+  [`factory worker`](src/factory/cli.py:838) (`--workers N` — N одновременных
+  забегов, `--once`, `--drain`, `--json`); `/api/queue`, `/api/runs/{id}` и блок
+  `queue` в `/api/config`, `run-async`/`quickstart` ставят забег в очередь,
+  `/api/jobs/{id}` и SSE читают его в прежнем формате; потолок процесса при
+  включённой очереди не применяется; в [`compose.yaml`](compose.yaml:73) —
+  сервис `worker`, в Makefile — `make worker WORKERS=4`. Подробности — в разделе
+  [«Очередь забегов: `factory worker` и слот, который освобождается на гейте (L75)»](#очередь-забегов-factory-worker-и-слот-который-освобождается-на-гейте-l75).
+  Живой замер: без базы `enabled=false`, `put` отказывает, потолок процесса
+  по-прежнему даёт 429 (99/1); с `FACTORY_DATABASE_URL` на мёртвый адрес —
+  `connected=false` без пароля, `put` — `QueueUnavailable`, `factory worker`
+  выходит с кодом 1, `run-async` → 503, а потолок процесса не применяется;
+  `compose.yaml` несёт сервис `worker`. Честная граница: живым Postgres очередь
+  не проверялась (нет ни драйвера, ни сервера), а чекпоинты LangGraph пока
+  остаются на volume.
 - [ ] **L76 (P0) — «театр шагов»: стриминг забега в SPA.** SSE-эндпоинт
   `/api/jobs/{id}/events` уже есть, но в SPA он не подключён: человек видит
   «идёт», а не «вот шаг, вот файл, вот проверка». Нужны события шагов из графа
