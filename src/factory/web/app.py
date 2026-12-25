@@ -1009,6 +1009,147 @@ def job_events(job_id: str) -> StreamingResponse:
     return StreamingResponse(_stream(), media_type="text/event-stream")
 
 
+# ---------------------------------------------------------------------------
+# L69: быстрый старт — один ввод, живой превью, авто-деплой
+# ---------------------------------------------------------------------------
+
+class QuickStartRequest(BaseModel):
+    """Быстрый старт: одна идея своими словами (L69)."""
+
+    idea: str = Field(min_length=1, max_length=2000)
+    thread_id: str = Field(default="", max_length=120)
+    remix_of: str = Field(default="", max_length=120)
+
+
+def _with_trusted_gates(settings: Any) -> Any:
+    """Копия настроек с доверенным профилем гейтов (L69).
+
+    Копия, а не мутация: доверенный профиль принадлежит одному забегу и не
+    должен протекать в следующие через кэш `get_settings()`. Если объект не
+    pydantic-настройки, возвращаем как есть — тогда политика просто выключена
+    (fail-closed: без доверия гейты остаются человеку).
+    """
+    try:
+        return settings.model_copy(update={"trusted_gates": True})
+    except Exception:  # noqa: BLE001 — шим/тестовый дабл без model_copy
+        return settings
+
+
+@app.post("/api/quickstart", status_code=202)
+def quickstart(req: QuickStartRequest, request: Request) -> dict:
+    """Быстрый старт: идея -> забег -> живой превью -> авто-деплой (L69).
+
+    Гейты остаются, но включается доверенный профиль: идея и траты забега
+    решаются политикой владельца (он нажал старт) с записью в аудит, а
+    публикация, макет и изменения продукта — всегда человек (раздел 0в).
+    """
+    from factory.services import quickstart as qs
+
+    idea = " ".join((req.idea or "").split())
+    if not idea:
+        raise HTTPException(status_code=400, detail="Нужна идея: что строим?")
+    s = settings_for(request)
+    tenant = resolve_tenant(request)
+    thread_id = req.thread_id or qs.new_thread_id()
+    _enforce_project_quota(s, thread_id)
+    _enforce_global_parallelism(s, thread_id)
+    _spend_credit(request, thread_id)
+    trusted = _with_trusted_gates(s)
+
+    job = _jobs.create(thread_id)
+
+    def _work() -> dict:
+        g = create_factory_graph(tenant, trusted)
+        try:
+            out = g.run(
+                thread_id,
+                initial=_run_initial(RunRequest(
+                    thread_id=thread_id, idea=idea, remix_of=req.remix_of,
+                )),
+            )
+            deploy = qs.auto_deploy(trusted, thread_id, out or {})
+            return {
+                "thread_id": thread_id,
+                "phase": _safe_str(out.get("phase")),
+                "idea_gate_id": _safe_str(out.get("idea_gate_id")),
+                "preview_url": qs.preview_url(thread_id),
+                "preview_entry": qs.preview_entry(trusted.workdir_root, thread_id),
+                "deploy": deploy,
+            }
+        finally:
+            g.close()
+
+    _jobs.start(job, _work)
+    return {
+        "job_id": job.job_id,
+        "thread_id": thread_id,
+        "status": "queued",
+        "preview_url": qs.preview_url(thread_id),
+        "gates": qs.trusted_profile(trusted),
+        "status_url": f"/api/jobs/{job.job_id}",
+        "events_url": f"/api/jobs/{job.job_id}/events",
+    }
+
+
+@app.get("/api/quickstart/{project_id}")
+def quickstart_status(project_id: str, request: Request) -> dict:
+    """Готов ли живой превью быстрого старта: какой файл показываем (L69)."""
+    from factory.services import quickstart as qs
+
+    s = settings_for(request)
+    entry = qs.preview_entry(s.workdir_root, project_id)
+    return {
+        "project_id": project_id,
+        "ready": bool(entry),
+        "entry": entry,
+        "preview_url": qs.preview_url(project_id) if entry else "",
+        "gates": qs.trusted_profile(_with_trusted_gates(s)),
+    }
+
+
+def _preview_missing(project_id: str) -> str:
+    """Честная страница «превью пока нет» (продукт ещё не собрался)."""
+    return (
+        "<!DOCTYPE html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        f"<title>Превью {html.escape(project_id)}</title></head>"
+        "<body style=\"font-family:system-ui,sans-serif;max-width:640px;margin:15vh auto;"
+        "padding:0 20px;line-height:1.5\">"
+        f"<h1>Превью {html.escape(project_id)} ещё не собрано</h1>"
+        "<p>Продукт появляется после этапа макета и разработки. Загляните в поток "
+        "на дашборде: если он ждёт решения на гейте, примите его — и превью "
+        "откроется.</p></body></html>"
+    )
+
+
+@app.get("/preview/{project_id}")
+def preview_root(project_id: str, request: Request) -> Response:
+    """Живой превью продукта в браузере (L69): вход — redirect на файл."""
+    from factory.services import quickstart as qs
+
+    s = settings_for(request)
+    entry = qs.preview_entry(s.workdir_root, project_id)
+    if not entry:
+        return HTMLResponse(_preview_missing(project_id), status_code=404)
+    return RedirectResponse(url=f"/preview/{project_id}/{entry}", status_code=307)
+
+
+@app.get("/preview/{project_id}/{path:path}")
+def preview_file(project_id: str, path: str, request: Request) -> Response:
+    """Файл превью: только статика продукта по allowlist (L69).
+
+    Fail-closed: `.git`, `state.json`, `*.py`, `*.json`, `.env`, выход за каталог
+    проекта и скрытые части пути не отдаются никогда.
+    """
+    from factory.services import quickstart as qs
+
+    s = settings_for(request)
+    target = qs.preview_asset(s.workdir_root, project_id, path)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Файл превью не найден")
+    return FileResponse(target)
+
+
 @app.get("/api/metrics")
 def api_metrics_view() -> dict:
     """Латентность и коды ответов по эндпоинтам (in-memory, для диагностики)."""

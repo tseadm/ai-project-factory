@@ -430,6 +430,20 @@
         </div>
 
         <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Quick start — one idea, one field</h3>
+          <label class="field">What are we building?
+            <textarea id="qs-idea" rows="2" placeholder="A booking page for a barbershop with WhatsApp reminders"></textarea>
+          </label>
+          <div class="row" style="margin-top:12px;gap:12px;flex-wrap:wrap;align-items:center">
+            <button class="primary" data-action="quickstart">Build it</button>
+            <span class="muted" id="qs-profile">Idea and spend gates follow the owner policy; publishing, design and product changes still wait for you.</span>
+          </div>
+          <div class="banner" id="qs-preview" style="display:none;margin-top:12px">
+            <span>▶</span><span id="qs-preview-text"></span>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
           <h3><span class="dot"></span>Start a thread</h3>
           <div class="form-grid">
             <label class="field">Thread ID
@@ -1532,6 +1546,45 @@ async function runThread() {
   }
 }
 
+async function runQuickStart() {
+  const idea = (document.getElementById("qs-idea").value || "").trim();
+  if (!idea) { toast("Describe the idea in a few words", "error"); return; }
+  const btn = document.querySelector('[data-action="quickstart"]');
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Building';
+  const box = document.getElementById("qs-preview");
+  const text = document.getElementById("qs-preview-text");
+  try {
+    const res = await api("/api/quickstart", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idea }),
+    });
+    toast("Quick start: " + res.thread_id, "ok");
+    box.style.display = "";
+    const show = (note) => {
+      text.innerHTML = 'Thread <b>' + esc(res.thread_id) + '</b>' + esc(note || "") +
+        ' · live preview <a href="' + esc(res.preview_url) + '" target="_blank">' +
+        esc(res.preview_url) + '</a>';
+    };
+    show(" is being built");
+    const job = await pollJob(res.job_id);
+    const r = (job && job.result) || {};
+    if (job && job.status === "error") show(" failed: " + (job.error || "unknown error"));
+    else {
+      const url = r.deploy && r.deploy.url ? " · deployed: " + r.deploy.url : "";
+      show(" — phase " + (r.phase || "unknown") + url);
+    }
+    await Promise.all([loadThreads(), loadGates()]);
+  } catch (e) {
+    toast("Quick start: " + e.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
 async function pollJob(jobId) {
   for (let i = 0; i < 240; i++) {
     await new Promise(r => setTimeout(r, 1500));
@@ -1660,7 +1713,8 @@ document.addEventListener("click", (ev) => {
   const act = ev.target.closest("[data-action]");
   if (!act) return;
   const a = act.dataset.action;
-  if (a === "run-thread") runThread();
+  if (a === "quickstart") runQuickStart();
+  else if (a === "run-thread") runThread();
   else if (a === "open-thread") openThread(act.dataset.id);
   else if (a === "resume-thread") resumeThread(act.dataset.id);
   else if (a === "deploy-thread") deployProject(act.dataset.id);

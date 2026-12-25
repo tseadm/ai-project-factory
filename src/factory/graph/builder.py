@@ -816,8 +816,16 @@ class FactoryGraph:
         self._ckpt_conn.close()
 
 
-def create_factory_graph(tenant_id: str = "") -> FactoryGraph:
-    """Граф для тенанта. Пустой tenant_id -> глобальные настройки."""
+def create_factory_graph(
+    tenant_id: str = "", settings: Settings | None = None,
+) -> FactoryGraph:
+    """Граф для тенанта. Пустой tenant_id -> глобальные настройки.
+
+    `settings` (L69) — готовая копия настроек: быстрый старт включает на ней
+    доверенный профиль гейтов, не трогая кэш `get_settings()`.
+    """
+    if settings is not None:
+        return FactoryGraph(settings)
     if tenant_id:
         return FactoryGraph(get_tenant_settings(tenant_id))
     return FactoryGraph(get_settings())

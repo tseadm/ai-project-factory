@@ -68,6 +68,26 @@ HUMAN_ONLY_GATES = frozenset({
     GateType.PRODUCT_CHANGE,
 })
 
+# ---------------------------------------------------------------------------
+# L69: «доверенный профиль» быстрого старта.
+# Идея и траты забега решаются заранее политикой владельца (он нажал «старт»),
+# чтобы человек не сидел над каждым шагом. Публикация (раздел 0в) и всё, что
+# меняет продукт или платит за хостинг, остаётся человеку — политика их не
+# пробивает ни при каких настройках.
+TRUSTED_AUTO_GATES = frozenset({
+    GateType.IDEA_APPROVAL,
+    GateType.SPEND_APPROVAL,
+})
+TRUSTED_ALWAYS_HUMAN = frozenset({
+    GateType.PUBLIC_COMMUNICATION,
+    GateType.HOSTING_UPGRADE,
+    GateType.DESIGN_APPROVAL,
+    GateType.PRODUCT_CHANGE,
+    GateType.KILL_CONTINUE,
+    GateType.HUMAN_ESCALATION,
+})
+TRUSTED_DECIDED_BY = "trusted_policy (quick start)"
+
 # Политика «устаревший pending-гейт прошлого потока -> archive/» (L25).
 # В data/real/gates копились pending-гейты давно закрытых проб: 5
 # human_escalation неизвестных потоков и истёкший public_comm real3 — список
@@ -110,6 +130,9 @@ class GateRegistry:
         self._dir.mkdir(parents=True, exist_ok=True)
         self._workdir_root = Path(settings.workdir_root)
         self.auto_approve = settings.auto_approve_gates
+        # L69: доверенный профиль быстрого старта (idea/spend — политикой,
+        # публикация и изменения продукта — всегда человеком).
+        self.trusted = bool(getattr(settings, "trusted_gates", False))
         self.default_timeout_hours = settings.default_gate_timeout_hours
         self._spend_extra = set(settings.extra_spend_actions())
         # Владелец записей этого реестра (L29). Изоляция арендаторов была
@@ -243,6 +266,25 @@ class GateRegistry:
 
     def _auto_approve(self, gate: Gate) -> None:
         """Авто-одобрение (ТОЛЬКО dev/demo) — обязательные гейты раздела 0 не пробивает."""
+        # L69: доверенный профиль быстрого старта. Решение принимает политика
+        # владельца, поэтому оно попадает в аудит: кто и почему одобрил гейт.
+        if (
+            self.trusted
+            and gate.gate_type in TRUSTED_AUTO_GATES
+            and gate.gate_type not in TRUSTED_ALWAYS_HUMAN
+        ):
+            gate.approve(decided_by=TRUSTED_DECIDED_BY)
+            logger.info(
+                "AUDIT %s",
+                audit_json(
+                    "gate.trusted_auto_approved",
+                    gate_id=gate.gate_id,
+                    type=gate.gate_type.value,
+                    project_id=gate.project_id,
+                    decided_by=TRUSTED_DECIDED_BY,
+                ),
+            )
+            return
         if not self.auto_approve:
             return
         if gate.gate_type not in HUMAN_ONLY_GATES:

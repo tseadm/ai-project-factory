@@ -483,6 +483,34 @@ class Deployer:
         self.deploy_dir = Path(deploy_dir) if deploy_dir else Path("data/deploy")
         self.deploy_dir.mkdir(parents=True, exist_ok=True)
 
+    @classmethod
+    def from_settings(cls, settings: object) -> Deployer:
+        """Деплойер по настройкам фабрики (L69: один конструктор для всех входов).
+
+        До этого `Deployer(...)` собирали в трёх местах (веб, граф, CLI) и
+        забывали поля по очереди — авто-деплой быстрого старта должен видеть
+        ровно те же токены и площадки, что и ручной `factory deploy`.
+        """
+        return cls(
+            workdir_root=str(getattr(settings, "workdir_root", "data/projects")),
+            netlify_token=str(getattr(settings, "netlify_token", "") or ""),
+            vercel_token=str(getattr(settings, "vercel_token", "") or ""),
+            deploy_dir=getattr(settings, "deploy_dir", None),
+            platform=str(getattr(settings, "deploy_platform", "auto") or "auto"),
+            render_api_key=str(getattr(settings, "render_api_key", "") or ""),
+            render_owner_id=str(getattr(settings, "render_owner_id", "") or ""),
+            render_region=str(getattr(settings, "render_region", "oregon") or "oregon"),
+            render_public_repo=str(getattr(settings, "render_public_repo", "") or ""),
+            render_public_repo_token=str(
+                getattr(settings, "render_public_repo_token", "") or ""
+            ),
+            hf_token=str(getattr(settings, "hf_token", "") or ""),
+            hf_namespace=str(getattr(settings, "hf_namespace", "") or ""),
+            hf_private=bool(getattr(settings, "hf_private", False)),
+            product_badge=bool(getattr(settings, "product_badge", True)),
+            public_url=str(getattr(settings, "factory_url", "") or ""),
+        )
+
     # ------------------------------------------------------------------
 
     # Зависимости, по которым проект — мобильное приложение, а не сайт (L49).
