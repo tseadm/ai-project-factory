@@ -486,6 +486,25 @@
         </div>
 
         <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>GitHub and your own domain (L90)</h3>
+          <div class="form-grid">
+            <label class="field">Project
+              <input id="gh-project" placeholder="qs-5e19fb9f">
+            </label>
+            <label class="field">Your domain
+              <input id="gh-domain" placeholder="example.com">
+            </label>
+            <div class="row" style="gap:12px;flex-wrap:wrap;align-items:center">
+              <button data-action="github-sync">Connect GitHub</button>
+              <button data-action="domain-attach">Attach domain</button>
+            </div>
+          </div>
+          <div class="banner" id="gh-note" style="display:none;margin-top:12px">
+            <span>ⓘ</span><span id="gh-note-text"></span>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
           <h3><span class="dot"></span>Start a thread</h3>
           <div class="form-grid">
             <label class="field">Thread ID
@@ -1773,6 +1792,59 @@ async function runQuickStart() {
   }
 }
 
+/* GitHub sync and a custom domain (L90): one click creates the product
+   repository on GitHub and pushes the code; the domain gets attached to the
+   hosting platform and the DNS records come back for the owner. */
+function ghNote(msg) {
+  const box = document.getElementById("gh-note");
+  const text = document.getElementById("gh-note-text");
+  box.style.display = "";
+  text.textContent = msg || "";
+}
+
+async function runGithubSync() {
+  const project = (document.getElementById("gh-project").value || "").trim();
+  if (!project) { toast("Project id is required", "error"); return; }
+  try {
+    const res = await api("/api/github/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project_id: project }),
+    });
+    if (res.ok) {
+      ghNote("GitHub: " + (res.repo || project) +
+        (res.created ? " created" : " updated") + " @ " + (res.branch || "main") +
+        " — " + (res.html_url || ""));
+      toast("GitHub sync: " + (res.repo || project), "ok");
+    } else {
+      ghNote("GitHub: " + (res.detail || "skipped"));
+      toast("GitHub sync: " + (res.detail || "skipped"), res.skipped ? "" : "error");
+    }
+  } catch (e) {
+    toast("GitHub sync: " + e.message, "error");
+  }
+}
+
+async function runDomainAttach() {
+  const project = (document.getElementById("gh-project").value || "").trim();
+  const domain = (document.getElementById("gh-domain").value || "").trim();
+  if (!project || !domain) { toast("Project id and domain are required", "error"); return; }
+  try {
+    const res = await api("/api/domains", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project_id: project, domain: domain }),
+    });
+    const dns = (res.dns || []).map(r => r.type + " " + r.name + " -> " + r.value).join("; ");
+    ghNote("Domain " + (res.domain || domain) + ": " + (res.detail || "") +
+      (dns ? " · DNS: " + dns : ""));
+    toast(res.ok ? "Domain attached: " + res.domain : "Domain: " + (res.detail || ""),
+      res.ok ? "ok" : "");
+  } catch (e) {
+    toast("Domain: " + e.message, "error");
+  }
+}
+
 /* Chat edits (L82): a sentence goes to /api/chat, the product files come back
    rewritten, the diff is shown right here and the live preview stays the same
    URL — no rebuild of the pipeline is needed. */
@@ -2020,6 +2092,8 @@ document.addEventListener("click", (ev) => {
   if (a === "quickstart") runQuickStart();
   else if (a === "chat-edit") runChatEdit();
   else if (a === "chat-revert") revertChatEdit();
+  else if (a === "github-sync") runGithubSync();
+  else if (a === "domain-attach") runDomainAttach();
   else if (a === "run-thread") runThread();
   else if (a === "open-thread") openThread(act.dataset.id);
   else if (a === "resume-thread") resumeThread(act.dataset.id);

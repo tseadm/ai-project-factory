@@ -44,7 +44,9 @@ from factory.config import clear_settings_cache, get_settings, get_tenant_settin
 from factory.graph.builder import FactoryGraph, create_factory_graph
 from factory.logging_setup import setup_logging
 from factory.services import (
+    custom_domain,
     first_paint,
+    github_sync,
     infra_pool,
     infra_provision,
     journal,
@@ -1351,14 +1353,21 @@ def quickstart_status(project_id: str, request: Request) -> dict:
     s = settings_for(request)
     view = qs.preview_view(s.workdir_root, project_id)
     base = _share_base(request)
+    # L90: привязанный свой домен главнее площадки — он и есть публичный адрес.
+    own = custom_domain.url(s, project_id)
     return {
         "project_id": project_id,
         "ready": view["kind"] == "product",
         "entry": view["entry"],
         "draft": view["kind"] == "draft",
         "preview_url": view["url"],
-        "public_url": share.address(s.workdir_root, project_id, base_url=base)["url"],
-        "share": share.share_data(s.workdir_root, project_id, base_url=base),
+        "public_url": share.address(
+            s.workdir_root, project_id, base_url=base, custom_url=own,
+        )["url"],
+        "share": share.share_data(
+            s.workdir_root, project_id, base_url=base, custom_url=own,
+        ),
+        "custom_domain": own,
         "gates": qs.trusted_profile(_with_trusted_gates(s)),
     }
 
@@ -1619,6 +1628,69 @@ def deploy_project(req: DeployRequest, request: Request) -> dict:
     return res.as_dict()
 
 
+# ------------------------------------------- GitHub sync и свой домен (L90)
+
+
+class GithubSyncRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(default="", max_length=80)
+    private: bool | None = None
+    branch: str = Field(default="", max_length=80)
+
+
+class DomainAttachRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=64)
+    domain: str = Field(min_length=3, max_length=253)
+    platform: str = Field(default="", max_length=32)
+    target: str = Field(default="", max_length=253)
+
+
+@app.get("/api/github/status")
+def github_status_view(request: Request) -> dict:
+    """Настроен ли GitHub sync (L90): без сети и без секретов."""
+    return github_sync.status(settings_for(request))
+
+
+@app.post("/api/github/sync")
+def github_sync_endpoint(req: GithubSyncRequest, request: Request) -> dict:
+    """«Подключить GitHub»: репозиторий продукта и push его кода (L90).
+
+    Идемпотентно: репозиторий ищется по имени продукта и создаётся только при
+    отсутствии. Без `FACTORY_GITHUB_TOKEN` — честный пропуск (`skipped`), а не
+    «ok» в пустоту: код продукта остаётся локальным.
+    """
+    from factory.services.showcase import valid_project_id
+
+    s = settings_for(request)
+    pid = req.project_id
+    if not valid_project_id(pid):
+        raise HTTPException(status_code=400, detail="Некорректный идентификатор проекта")
+    res = github_sync.sync(
+        s, Path(s.workdir_root) / pid, pid,
+        name=req.name, private=req.private, branch=req.branch,
+    )
+    return res.as_dict()
+
+
+@app.get("/api/domains/{project_id}")
+def domain_view(project_id: str, request: Request) -> dict:
+    """Свой домен продукта (L90): что привязано и какие DNS-записи нужны."""
+    return custom_domain.status(settings_for(request), project_id)
+
+
+@app.post("/api/domains")
+def domain_attach(req: DomainAttachRequest, request: Request) -> dict:
+    """Привязать свой домен продукта (L90) и отдать DNS-записи владельцу.
+
+    Без токена площадки — dry-run: план записей есть, вызова в сеть нет.
+    """
+    s = settings_for(request)
+    res = custom_domain.attach(
+        s, req.project_id, req.domain, platform=req.platform, target=req.target,
+    )
+    return res.as_dict()
+
+
 @app.post("/api/feedback")
 def add_feedback(body: FeedbackRequest, request: Request) -> dict:
     """Принять реальный отзыв пользователя (append-only feedback.jsonl)."""
@@ -1842,6 +1914,7 @@ async def showcase_page(project_id: str, request: Request) -> HTMLResponse:
     бросает, поэтому витрина отдаётся даже при нечитаемом файле статистики.
     """
     from factory.services import clicks as clicks_service
+    from factory.services import custom_domain
     from factory.services import showcase as showcase_service
 
     card = _public_card(project_id)
@@ -1855,10 +1928,12 @@ async def showcase_page(project_id: str, request: Request) -> HTMLResponse:
     # L88: у витрины появляется «Поделиться» — готовые ссылки площадок и сам
     # публичный адрес продукта (домен + HTTPS), а canonical строится по той же
     # нормализованной базе, что и ссылки: один адрес вместо двух разных.
+    # L90: если владелец привязал свой домен, делиться им, а не адресом площадки.
     base = _share_base(request)
     block = share.block_html(
         share.share_data(
             get_settings().workdir_root, project_id, base_url=base, card=card,
+            custom_url=custom_domain.url(get_settings(), project_id),
         )
     )
     return HTMLResponse(
@@ -1901,7 +1976,10 @@ async def share_view(project_id: str, request: Request) -> dict:
     L86, он же обещание) — честный 404, а не адрес в пустоту.
     """
     s = settings_for(request)
-    data = share.share_data(s.workdir_root, project_id, base_url=_share_base(request))
+    data = share.share_data(
+        s.workdir_root, project_id, base_url=_share_base(request),
+        custom_url=custom_domain.url(s, project_id),
+    )
     if data is None:
         raise HTTPException(status_code=404, detail="Поделиться пока нечем")
     return data
@@ -1956,10 +2034,12 @@ def _public_address(
 
     Пока продукт не задеплоен, адрес по умолчанию — превью фабрики
     (`/preview/<id>/`), а не пустота: поделиться можно уже собранным продуктом,
-    не дожидаясь хостинга. Живой деплой главнее, витрина — последний вариант.
+    не дожидаясь хостинга. Свой домен (L90) главнее живого деплоя, витрина —
+    последний вариант.
     """
     return share.address(
         workdir_root, project_id, base_url=_share_base(request), live_url=live_url,
+        custom_url=custom_domain.url(settings_for(request), project_id),
     )["url"]
 
 

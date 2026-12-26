@@ -67,6 +67,10 @@ infra_pool_app = typer.Typer(
     help="Пул готовых доступов, которые фабрика выдаёт продукту с первой минуты (L77)."
 )
 infra_app.add_typer(infra_pool_app, name="pool")
+github_app = typer.Typer(help="GitHub sync продукта: репозиторий и push (L90).")
+app.add_typer(github_app, name="github")
+domain_app = typer.Typer(help="Свой домен продукта: привязка и DNS-записи (L90).")
+app.add_typer(domain_app, name="domain")
 
 console = Console()
 
@@ -2219,6 +2223,110 @@ def _print_gates(g: FactoryGraph) -> None:
                 console.print(
                     f"  • {gate.gate_id} ({gate.gate_type.value}): {gate.description[:70]}"
                 )
+
+
+# ------------------------------------------------- GitHub sync и свой домен (L90)
+
+
+@github_app.command("status")
+def github_status_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Настроен ли GitHub sync (без сети и без секретов)."""
+    from factory.services import github_sync
+
+    view = github_sync.status(get_settings())
+    if as_json:
+        console.print_json(json.dumps(view, ensure_ascii=False))
+        return
+    if not view["configured"]:
+        console.print(
+            "[yellow]GitHub sync выключен[/yellow]: задайте FACTORY_GITHUB_TOKEN "
+            "(scope repo) — фабрика сама заведёт репозиторий продукта и запушит ветку."
+        )
+        return
+    owner = view["owner"] or "владелец токена"
+    kind = "приватный" if view["private"] else "публичный"
+    console.print(
+        f"[bold]GitHub[/bold]: токен SET, владелец {owner}, "
+        f"репозиторий {kind}, ветка {view['branch']}"
+    )
+
+
+@github_app.command("sync")
+def github_sync_cmd(
+    project_id: str = typer.Argument(..., help="Идентификатор проекта"),
+    name: str = typer.Option(
+        "", "--name", help="Имя репозитория (по умолчанию — слаг проекта)",
+    ),
+    private: bool = typer.Option(True, "--private/--public", help="Приватный репозиторий"),
+    branch: str = typer.Option("", "--branch", help="Ветка (по умолчанию main)"),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Завести репозиторий продукта у GitHub и запушить его код (L90)."""
+    from factory.services import github_sync
+
+    settings = get_settings()
+    result = github_sync.sync(
+        settings, Path(settings.workdir_root) / project_id, project_id,
+        name=name, private=private, branch=branch,
+    )
+    if as_json:
+        console.print_json(json.dumps(result.as_dict(), ensure_ascii=False))
+        return
+    color = "green" if result.ok else "yellow"
+    console.print(f"[{color}]{result.as_line()}[/{color}]")
+    if result.ok and result.html_url:
+        console.print(f"[dim]{result.html_url}[/dim]")
+
+
+@domain_app.command("status")
+def domain_status_cmd(
+    project_id: str = typer.Argument("", help="Проект (пусто — все привязанные домены)"),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Какой домен привязан и что умеет площадка (L90)."""
+    from factory.services import custom_domain
+
+    view = custom_domain.status(get_settings(), project_id)
+    if as_json:
+        console.print_json(json.dumps(view, ensure_ascii=False))
+        return
+    plat = view["platform"] or "площадка не задана"
+    tok = "токен SET" if view["configured"] else "токена нет (dry-run)"
+    console.print(f"[bold]Домены[/bold]: площадка {plat}, {tok} — {view['path']}")
+    for pid, record in view["domains"].items():
+        console.print(f"  {pid}: {record['url']} ({record['platform'] or '?'})")
+    if not view["domains"]:
+        console.print(
+            "[dim]Привязанных доменов пока нет: "
+            "`factory domain attach <проект> example.com`[/dim]"
+        )
+
+
+@domain_app.command("attach")
+def domain_attach_cmd(
+    project_id: str = typer.Argument(..., help="Идентификатор проекта"),
+    domain: str = typer.Argument(..., help="Домен: example.com"),
+    platform: str = typer.Option(
+        "", "--platform", help="vercel|netlify (пусто — по токенам)",
+    ),
+    target: str = typer.Option("", "--target", help="Куда направить www (CNAME)"),
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Привязать свой домен к продукту и показать DNS-записи (L90)."""
+    from factory.services import custom_domain
+
+    result = custom_domain.attach(
+        get_settings(), project_id, domain, platform=platform, target=target,
+    )
+    if as_json:
+        console.print_json(json.dumps(result.as_dict(), ensure_ascii=False))
+        return
+    color = "green" if result.ok else "yellow"
+    console.print(f"[{color}]{result.as_line()}[/{color}]")
+    for record in result.dns:
+        console.print(f"  {record['type']} {record['name']} -> {record['value']}")
 
 
 if __name__ == "__main__":

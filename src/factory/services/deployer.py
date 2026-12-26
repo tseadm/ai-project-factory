@@ -1662,6 +1662,10 @@ class Deployer:
         """Совместимость: имена сайтов Netlify считаются так же, как сервисы Render."""
         return cls._name_candidates(project_id)
 
+    def netlify_site_id(self, project_id: str) -> str:
+        """id сайта Netlify проекта (найти или создать) — нужен для домена (L90)."""
+        return self._ensure_netlify_site(project_id)
+
     def _ensure_netlify_site(self, project_id: str) -> str:
         """Найти сайт Netlify по имени проекта или создать его. Возвращает site_id.
 

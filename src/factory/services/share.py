@@ -61,6 +61,7 @@ _TEMPLATES: dict[str, str] = {
 TEXT_LIMIT = 200
 TITLE_LIMIT = showcase.TITLE_LIMIT
 #: Виды адреса продукта: живой деплой → превью фабрики → витрина → черновик.
+KIND_DOMAIN = "domain"
 KIND_LIVE = "live"
 KIND_PREVIEW = "preview"
 KIND_SHOWCASE = "showcase"
@@ -185,19 +186,25 @@ def address(
     base_url: str = "",
     live_url: str = "",
     card: Any = None,
+    custom_url: str = "",
 ) -> dict[str, str]:
     """Единственный публичный адрес продукта по умолчанию (L88).
 
-    Порядок честный и без выдумок: живой деплой (`live`) → превью фабрики
-    (`preview`) → витрина релиза (`showcase`) → черновик (`draft`) → ничего.
-    Живой адрес берётся только http(s) (`showcase.safe_url`): `javascript:` и
-    мусор адресом не становятся. Без базы адреса нет — относительную ссылку
-    наружу отдать нельзя.
+    Порядок честный и без выдумок: свой домен (`domain`, L90) → живой деплой
+    (`live`) → превью фабрики (`preview`) → витрина релиза (`showcase`) →
+    черновик (`draft`) → ничего. Свой домен главнее площадки: владелец привязал
+    его именно для того, чтобы люди видели его, а не `*.netlify.app`. Адрес
+    берётся только http(s) (`showcase.safe_url`): `javascript:` и мусор адресом
+    не становятся. Без базы адреса нет — относительную ссылку наружу отдать
+    нельзя.
     """
     base = normalize_base(base_url)
     pid = str(project_id or "").strip()
     if not base or not valid_project_id(pid):
         return {"url": "", "kind": "", "base": base}
+    own = showcase.safe_url(custom_url)
+    if own.startswith("https://") and len(own) <= MAX_LINK_CHARS:
+        return {"url": own, "kind": KIND_DOMAIN, "base": base}
     live = showcase.safe_url(live_url)
     if live and len(live) <= MAX_LINK_CHARS:
         return {"url": live, "kind": KIND_LIVE, "base": base}
@@ -261,14 +268,15 @@ def share_data(
     title: str = "",
     description: str = "",
     card: Any = None,
+    custom_url: str = "",
 ) -> dict[str, Any] | None:
     """Всё для «Поделиться» одним словарём (или None — делиться нечем).
 
     `public_url` — адрес продукта по умолчанию (`address`), `short_url` —
     короткая `/r/<id>` (только для релиза в свете), `links` — площадки,
-    `text` — подпись, `https` — идёт ли адрес по защищённой схеме. Черновиком
-    делиться нельзя: это обещание, а не продукт, поэтому `kind == "draft"`
-    возвращает None.
+    `text` — подпись, `https` — идёт ли адрес по защищённой схеме. Свой домен
+    (L90, `custom_url`) главнее площадки. Черновиком делиться нельзя: это
+    обещание, а не продукт, поэтому `kind == "draft"` возвращает None.
     """
     pid = str(project_id or "").strip()
     if not valid_project_id(pid):
@@ -278,6 +286,7 @@ def share_data(
     live = showcase.safe_url(live_url) or (board.live_url if board is not None else "")
     where = address(
         workdir_root, pid, base_url=base, live_url=live, card=board,
+        custom_url=custom_url,
     )
     if not where["url"] or where["kind"] == KIND_DRAFT:
         return None
