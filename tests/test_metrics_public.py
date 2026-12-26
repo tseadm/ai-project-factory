@@ -53,12 +53,28 @@ def _snap(**over: object) -> dict:
             "p90_s": 8.0,
             "max_s": 9.5,
         },
+        "first_paint": {
+            "available": True,
+            "runs": 2,
+            "median_s": 1.5,
+            "p90_s": 2.0,
+            "max_s": 2.5,
+        },
         "win_rate": {
             "available": True,
             "runs": 4,
             "released": 1,
             "orphan_releases": 1,
             "rate": 0.25,
+        },
+        "funnel": {
+            "available": True,
+            "started": 4,
+            "previewed": 2,
+            "released": 1,
+            "preview_rate": 0.5,
+            "publish_rate": 0.25,
+            "publish_of_preview": 0.5,
         },
         "retention": {
             "d7": {"days": 7, "eligible": 5, "retained": 2, "rate": 0.4, "available": True},
@@ -102,7 +118,19 @@ def _empty_snap() -> dict:
     return {
         "generated_at": "2026-01-02T03:04:05+00:00",
         "ttfv": {"available": False, "runs": 0, "median_s": None, "p90_s": None, "max_s": None},
+        "first_paint": {
+            "available": False, "runs": 0, "median_s": None, "p90_s": None, "max_s": None,
+        },
         "win_rate": {"available": False, "runs": 0, "released": 0, "rate": None},
+        "funnel": {
+            "available": False,
+            "started": 0,
+            "previewed": 0,
+            "released": 0,
+            "preview_rate": None,
+            "publish_rate": None,
+            "publish_of_preview": None,
+        },
         "retention": {
             "d7": {"days": 7, "eligible": 0, "retained": 0, "rate": None, "available": False},
             "d30": {"days": 30, "eligible": 0, "retained": 0, "rate": None, "available": False},
@@ -189,6 +217,34 @@ class TestPublicSnapshot:
         pub = mp.public_snapshot(_snap())
         assert set(pub["ttfv"]) == {"available", "runs", "median_s", "p90_s", "max_s"}
 
+    def test_first_paint_is_published_with_the_same_shape_as_ttfv(self):
+        # L91: первый пиксель измерялся с L86, но наружу не уходил.
+        pub = mp.public_snapshot(_snap())
+        assert set(pub["first_paint"]) == {
+            "available", "runs", "median_s", "p90_s", "max_s",
+        }
+        assert pub["first_paint"]["median_s"] == 1.5
+
+    def test_funnel_publishes_shares_not_project_counters(self):
+        pub = mp.public_snapshot(_snap())
+        assert set(pub["funnel"]) == {
+            "available", "started", "preview_rate", "publish_rate", "publish_of_preview",
+        }
+        assert "previewed" not in pub["funnel"]
+        assert "released" not in pub["funnel"]
+        assert pub["funnel"]["publish_rate"] == 0.25
+
+    def test_summary_is_part_of_the_snapshot(self):
+        pub = mp.public_snapshot(_snap())
+        assert pub["summary"] == "TTFV 6 с · первый пиксель 1.5 с · до публикации 25%"
+
+    def test_a_snapshot_without_a_funnel_takes_the_publish_share_from_win_rate(self):
+        snap = _snap()
+        snap.pop("funnel")
+        pub = mp.public_snapshot(snap)
+        assert pub["funnel"]["available"] is False
+        assert pub["summary"].endswith("до публикации 25%")
+
     def test_retention_has_only_the_two_windows(self):
         pub = mp.public_snapshot(_snap())
         assert set(pub["retention"]) == {"d7", "d30"}
@@ -239,6 +295,36 @@ class TestValues:
     def test_ttfv_value_says_unknown(self):
         assert "данных нет" in mp._ttfv_value(_snap()["ttfv"] | {"available": False})
 
+    def test_paint_value_quotes_median_and_p90(self):
+        assert mp._paint_value(_snap()["first_paint"]) == "медиана 1.5 с, p90 2 с (замеров 2)"
+
+    def test_paint_value_says_unknown(self):
+        assert "данных нет" in mp._paint_value(_snap()["first_paint"] | {"available": False})
+
+    def test_funnel_value_quotes_both_steps_and_the_share_of_preview(self):
+        assert mp._funnel_value(_snap()["funnel"]) == (
+            "превью увидели 50% забегов, до публикации дошли 25%; "
+            "среди дошедших до превью — 50%"
+        )
+
+    def test_funnel_value_skips_the_preview_share_when_it_is_unknown(self):
+        block = dict(_snap()["funnel"], publish_of_preview=None)
+        text = mp._funnel_value(block)
+        assert "среди дошедших до превью" not in text
+        assert "до публикации дошли 25%" in text
+
+    def test_funnel_value_says_unknown(self):
+        block = _snap()["funnel"] | {"available": False}
+        assert "данных нет" in mp._funnel_value(block)
+
+    def test_summary_line_joins_the_three_marketing_numbers(self):
+        pub = mp.public_snapshot(_snap())
+        assert mp.summary_line(pub) == "TTFV 6 с · первый пиксель 1.5 с · до публикации 25%"
+
+    def test_summary_line_says_unknown_everywhere_on_an_empty_install(self):
+        pub = mp.public_snapshot(_empty_snap())
+        assert mp.summary_line(pub).count("данных нет") == 3
+
     def test_win_value_quotes_released_and_rate(self):
         assert mp._win_value(_snap()["win_rate"]) == "1 из 4 забегов (25%)"
 
@@ -285,12 +371,15 @@ class TestValues:
     def test_payment_value_says_unknown(self):
         assert "данных нет" in mp._pay_value({"available": False, "rate": None})
 
-    def test_rows_cover_the_five_answers(self):
+    def test_rows_cover_the_marketing_answers(self):
         rows = mp.rows(mp.public_snapshot(_snap()))
-        assert len(rows) == 6
+        assert len(rows) == 8
         names = [name for name, _, _ in rows]
         assert any(name.startswith("TTFV") for name in names)
-        assert any(name.startswith("Win rate") for name in names)
+        assert "Первый пиксель — черновик превью" in names
+        win = [name for name in names if name.startswith("Win rate")]
+        assert win and "доля дошедших до публикации" in win[0]
+        assert "Воронка: забег → превью → публикация" in names
         assert "Retention D7" in names
         assert "Retention D30" in names
         assert "Себестоимость забега" in names
@@ -337,6 +426,35 @@ class TestRender:
         assert "<h2>Как считаем</h2>" in html
         for line in mp.METHOD:
             assert escape(line, quote=True) in html
+
+    def test_first_paint_and_funnel_are_explained_on_the_page(self):
+        html = self._html()
+        assert "первый пиксель" in html.lower()
+        assert "Воронка до публикации" in html
+
+    def test_summary_is_printed_above_the_table(self):
+        html = self._html()
+        line = "TTFV 6 с · первый пиксель 1.5 с · до публикации 25%"
+        assert line in html
+        assert html.index(line) < html.index("<table>")
+
+    def test_share_block_is_absent_without_a_public_base(self):
+        html = self._html()
+        assert "Рассказать числами" not in html
+        assert "t.me/share" not in html
+
+    def test_share_block_leads_to_the_metrics_page(self):
+        html = self._html(base_url=FACTORY)
+        assert "<h2>Рассказать числами</h2>" in html
+        assert "url=https%3A%2F%2Ffactory.example.com%2Fmetrics" in html
+        assert ">Telegram</a>" in html
+        assert ">X</a>" in html
+
+    def test_share_block_is_escaped(self):
+        pub = mp.public_snapshot(_snap())
+        pub["events"] = {"total": 1, "last_ts": ""}
+        html = mp.render(pub, base_url=f"{FACTORY}/?x=<script>")
+        assert "<script>" not in html
 
     def test_honest_limits_are_on_the_page(self):
         html = self._html()
@@ -458,6 +576,33 @@ class TestWeb:
         assert "path" not in body["events"]
         assert "total_usd" not in body["cost"]
 
+    def test_public_api_carries_the_pixel_and_the_funnel(self, client):
+        body = client.get("/api/metrics/public").json()
+        assert set(body["first_paint"]) == {
+            "available", "runs", "median_s", "p90_s", "max_s",
+        }
+        assert set(body["funnel"]) == {
+            "available", "started", "preview_rate", "publish_rate", "publish_of_preview",
+        }
+        assert body["summary"] == (
+            "TTFV данных нет · первый пиксель данных нет · до публикации данных нет"
+        )
+
+    def test_a_started_run_makes_the_publish_share_a_number_not_a_dash(self, client):
+        assert client.post(
+            "/api/threads/run", json={"thread_id": "mp-sum", "brief": "тест"},
+        ).status_code == 200
+        body = client.get("/api/metrics/public").json()
+        assert body["funnel"]["started"] >= 1
+        assert "до публикации 0%" in body["summary"]
+
+    def test_metrics_page_shows_the_pixel_the_funnel_and_the_share_block(self, client):
+        html = client.get("/metrics").text
+        assert "Первый пиксель — черновик превью" in html
+        assert "Воронка: забег → превью → публикация" in html
+        assert "<h2>Рассказать числами</h2>" in html
+        assert "url=http%3A%2F%2Ftestserver%2Fmetrics" in html
+
     def test_public_endpoints_need_no_api_key(self, client, monkeypatch):
         from factory.config import clear_settings_cache
 
@@ -526,6 +671,23 @@ class TestCli:
         assert set(body["payment"]) == {"available", "rate"}
         assert "path" not in body["events"]
         assert "total_usd" not in body["cost"]
+
+    def test_public_json_carries_the_pixel_funnel_and_summary(self, tmp_path, monkeypatch):
+        res = self._run(tmp_path, monkeypatch, ["product-metrics", "--public"])
+        assert res.exit_code == 0, res.output
+        body = json.loads(res.output)
+        assert body["first_paint"]["available"] is False
+        assert "publish_rate" in body["funnel"]
+        assert body["summary"].startswith("TTFV данных нет")
+
+    def test_owner_json_carries_the_funnel_counters(self, tmp_path, monkeypatch):
+        res = self._run(tmp_path, monkeypatch, ["product-metrics", "--json"])
+        assert res.exit_code == 0, res.output
+        body = json.loads(res.output)
+        assert set(body["funnel"]) == {
+            "available", "started", "previewed", "released",
+            "preview_rate", "publish_rate", "publish_of_preview",
+        }
 
     def test_owner_json_still_has_the_full_snapshot(self, tmp_path, monkeypatch):
         res = self._run(tmp_path, monkeypatch, ["product-metrics", "--json"])

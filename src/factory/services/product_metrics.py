@@ -255,6 +255,38 @@ def win_rate(events: list[Event]) -> dict[str, Any]:
     }
 
 
+def funnel(events: list[Event]) -> dict[str, Any]:
+    """Воронка забега (L91): старт → превью → свет на одной когорте проектов.
+
+    Это и есть «доля дошедших до публикации» без украшений: считаем разные
+    проекты, а не события, и только те, у кого записан старт — иначе числитель
+    и знаменатель про разное. Превью — это готовый превью или хотя бы первый
+    пиксель черновика (L86): человек уже что-то увидел.
+    """
+    started = {e.project_id for e in events if e.kind == RUN_STARTED and e.project_id}
+    previewed = {
+        e.project_id
+        for e in events
+        if e.kind in (PREVIEW_READY, FIRST_PAINT) and e.project_id
+    }
+    released = {e.project_id for e in events if e.kind == RELEASED and e.project_id}
+    with_preview = started & previewed
+    in_light = started & released
+    return {
+        "available": bool(started),
+        "started": len(started),
+        "previewed": len(with_preview),
+        "released": len(in_light),
+        "preview_rate": round(len(with_preview) / len(started), 4) if started else None,
+        "publish_rate": round(len(in_light) / len(started), 4) if started else None,
+        # Из тех, кто уже увидел превью, доля дошедших до публикации: честнее
+        # вопроса «сколько забегов вообще доехало», когда часть умерла раньше.
+        "publish_of_preview": (
+            round(len(in_light) / len(with_preview), 4) if with_preview else None
+        ),
+    }
+
+
 def _activity_by_account(
     events: list[Event], extra: dict[str, list[datetime]] | None = None,
 ) -> dict[str, list[datetime]]:
@@ -420,6 +452,7 @@ def snapshot(settings: Any, *, now: datetime | None = None) -> dict[str, Any]:
         "ttfv": ttfv(events),
         "first_paint": first_paint(events),
         "win_rate": win_rate(events),
+        "funnel": funnel(events),
         "retention": retention(events, accounts, extra_activity=extra, now=moment),
         "cost": cost(settings, events),
         "payment": payment(settings, accounts),
@@ -466,6 +499,23 @@ def as_lines(snap: dict[str, Any]) -> list[str]:
         )
     else:
         lines.append("Win rate: забегов нет — записанных стартов ещё не было")
+    funnel_block = snap.get("funnel") or {}
+    if funnel_block.get("available"):
+        line = (
+            f"Воронка: превью у {funnel_block.get('previewed')} из "
+            f"{funnel_block.get('started')} забегов "
+            f"({round(float(funnel_block.get('preview_rate') or 0) * 100, 1)}%), "
+            f"в свет — {funnel_block.get('released')} "
+            f"({round(float(funnel_block.get('publish_rate') or 0) * 100, 1)}%)"
+        )
+        if funnel_block.get("publish_of_preview") is not None:
+            line += (
+                f"; из дошедших до превью — "
+                f"{round(float(funnel_block.get('publish_of_preview') or 0) * 100, 1)}%"
+            )
+        lines.append(line)
+    else:
+        lines.append("Воронка: забегов нет — записанных стартов ещё не было")
     for key in ("d7", "d30"):
         block = ret.get(key) or {}
         days = block.get("days")

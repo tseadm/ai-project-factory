@@ -199,6 +199,50 @@ class TestWinRate:
         assert block["orphan_releases"] == 1
 
 
+# ---------------------------------------------------------------- воронка (L91)
+
+
+class TestFunnel:
+    def test_no_runs_means_unknown(self):
+        block = pm.funnel([])
+        assert block["available"] is False
+        assert block["publish_rate"] is None and block["preview_rate"] is None
+
+    def test_a_started_run_without_any_preview_is_zero_not_unknown(self):
+        block = pm.funnel([_event(pm.RUN_STARTED, "p1")])
+        assert block["started"] == 1 and block["previewed"] == 0
+        assert block["preview_rate"] == 0.0 and block["publish_rate"] == 0.0
+        assert block["publish_of_preview"] is None
+
+    def test_first_paint_counts_as_a_preview(self):
+        events = [_event(pm.RUN_STARTED, "p1"), _event(pm.FIRST_PAINT, "p1")]
+        block = pm.funnel(events)
+        assert block["previewed"] == 1
+        assert block["preview_rate"] == 1.0
+        assert block["publish_rate"] == 0.0
+
+    def test_preview_and_release_are_counted_per_project(self):
+        events = [
+            _event(pm.RUN_STARTED, "p1"),
+            _event(pm.RUN_STARTED, "p2"),
+            _event(pm.PREVIEW_READY, "p1"),
+            _event(pm.PREVIEW_READY, "p1"),
+            _event(pm.PREVIEW_READY, "p2"),
+            _event(pm.RELEASED, "p1"),
+        ]
+        block = pm.funnel(events)
+        assert block["started"] == 2 and block["previewed"] == 2
+        assert block["released"] == 1
+        assert block["preview_rate"] == 1.0
+        assert block["publish_rate"] == 0.5
+        assert block["publish_of_preview"] == 0.5
+
+    def test_a_release_without_a_start_is_not_in_the_funnel(self):
+        events = [_event(pm.RUN_STARTED, "p1"), _event(pm.RELEASED, "cli-only")]
+        block = pm.funnel(events)
+        assert block["started"] == 1 and block["released"] == 0
+
+
 # ------------------------------------------------------------------ retention
 
 
@@ -400,7 +444,10 @@ class TestSnapshot:
         pm.record_run_started(s, "p1", account="acme")
         pm.record_preview_ready(s, "p1", 8.0, account="acme")
         snap = pm.snapshot(s)
-        for key in ("ttfv", "win_rate", "retention", "cost", "payment", "events"):
+        for key in (
+            "ttfv", "first_paint", "win_rate", "funnel", "retention", "cost", "payment",
+            "events",
+        ):
             assert key in snap
         assert snap["events"]["total"] == 2
         assert snap["events"]["kinds"] == {pm.RUN_STARTED: 1, pm.PREVIEW_READY: 1}
@@ -410,6 +457,7 @@ class TestSnapshot:
         text = "\n".join(pm.as_lines(pm.snapshot(_settings(tmp_path))))
         assert "TTFV: замеров нет" in text
         assert "Win rate: забегов нет" in text
+        assert "Воронка: забегов нет" in text
         assert "Retention D7: когорты нет" in text
         assert "Себестоимость: расхода LLM ещё нет" in text
         assert "Оплата: платежей нет" in text
@@ -422,6 +470,8 @@ class TestSnapshot:
         text = "\n".join(pm.as_lines(pm.snapshot(s)))
         assert "медиана 6.0 c" in text
         assert "1 из 1 забегов" in text
+        assert "Воронка: превью у 1 из 1 забегов (100.0%)" in text
+        assert "в свет — 1 (100.0%)" in text
         assert "Событий в журнале: 3" in text
 
 
