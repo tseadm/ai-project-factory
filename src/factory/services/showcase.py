@@ -334,12 +334,16 @@ def _head(card: Card, *, canonical: str) -> str:
     return "\n".join(lines)
 
 
-def render(card: Card, *, base_url: str = "") -> str:
+def render(card: Card, *, base_url: str = "", share: str = "") -> str:
     """HTML витрины одного релиза (самодостаточный, без скриптов).
 
     `base_url` (L78) — публичный адрес фабрики: из него собирается `canonical`
     самой витрины (`/p/<id>`). Без него (локальный файл, CLI) ссылка не
     появляется: относительный `canonical` краулеру бесполезен.
+
+    `share` (L88) — готовый блок «Поделиться» (`services.share.block_html`):
+    витрина остаётся без скриптов, а ссылки площадок и адрес продукта видны
+    человеку сразу. Пустая строка — блока нет (делиться нечем).
     """
     public = is_public(card)
     url = card.live_url if public else ""
@@ -380,6 +384,7 @@ def render(card: Card, *, base_url: str = "") -> str:
             lead.rstrip("\n") if lead else "",
             action,
             facts_block.rstrip("\n") if facts_block else "",
+            share.rstrip("\n") if share else "",
             "    <footer>",
             # Одна дорога (L78): витрина → галерея → «хочу такой же».
             f'      <a href="{_e(remix)}">Хочу такой же</a>',

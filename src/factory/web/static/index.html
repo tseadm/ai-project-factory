@@ -1734,10 +1734,12 @@ async function runQuickStart() {
     toast("Quick start: " + res.thread_id, "ok");
     openStepStream(res.job_id);
     box.style.display = "";
-    const show = (note) => {
+    /* L88: the public address is the same URL with a domain and HTTPS —
+       shareable as is, no deploy needed while there is no live host. */
+    const show = (note, shareHtml) => {
       text.innerHTML = 'Thread <b>' + esc(res.thread_id) + '</b>' + esc(note || "") +
         ' · live preview <a href="' + esc(res.preview_url) + '" target="_blank">' +
-        esc(res.preview_url) + '</a>';
+        esc(res.preview_url) + '</a>' + (shareHtml || "");
     };
     /* L86: the draft page opens the same URL right away — the real build
        replaces it at that address, no reload of the app is needed. */
@@ -1748,7 +1750,15 @@ async function runQuickStart() {
     if (job && job.status === "error") show(" failed: " + (job.error || "unknown error"));
     else {
       const url = r.deploy && r.deploy.url ? " · deployed: " + r.deploy.url : "";
-      show(" — phase " + (r.phase || "unknown") + url);
+      let shareHtml = "";
+      try {
+        const st = await api("/api/quickstart/" + encodeURIComponent(res.thread_id));
+        if (st && st.public_url) {
+          shareHtml = ' · share: <a href="' + esc(st.public_url) + '" target="_blank">' +
+            esc(st.public_url) + '</a>';
+        }
+      } catch (e) { /* the share link is a bonus, the build result is what matters */ }
+      show(" — phase " + (r.phase || "unknown") + url, shareHtml);
     }
     await Promise.all([loadThreads(), loadGates()]);
   } catch (e) {

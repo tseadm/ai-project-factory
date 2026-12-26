@@ -51,6 +51,7 @@ from factory.services import (
     product_metrics,
     run_queue,
     run_trace,
+    share,
 )
 from factory.services.api_access import (
     ApiKey,
@@ -532,6 +533,9 @@ _API_KEY_EXEMPT = {
 # релиза, который уже в свете. Ключ тут взять неоткуда (человек пришёл по ссылке
 # с витрины), а наружу отдаётся ровно то же, что и на публичной странице /p/<id>.
 _PUBLIC_SHOWCASE_PREFIX = "/api/showcase/"
+# «Поделиться» (L88) — тот же публичный адрес продукта, что и в ответах
+# быстрого старта: человек пришёл по ссылке из мессенджера и ключа не имеет.
+_PUBLIC_SHARE_PREFIX = "/api/share/"
 
 
 def _cors_error(request: Request, payload: dict, status_code: int) -> JSONResponse:
@@ -556,6 +560,7 @@ async def _api_key_guard(request: Request, call_next):
         not path.startswith("/api")
         or path in _API_KEY_EXEMPT
         or path.startswith(_PUBLIC_SHOWCASE_PREFIX)
+        or path.startswith(_PUBLIC_SHARE_PREFIX)
     ):
         return await call_next(request)
 
@@ -1269,6 +1274,7 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
             "status": "queued",
             "queue": "postgres",
             "preview_url": qs.preview_url(thread_id),
+            "public_url": _public_address(request, trusted.workdir_root, thread_id),
             "draft": bool(draft),
             "gates": qs.trusted_profile(trusted),
             "status_url": f"/api/jobs/{run.run_id}",
@@ -1320,6 +1326,7 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
         "thread_id": thread_id,
         "status": "queued",
         "preview_url": qs.preview_url(thread_id),
+        "public_url": _public_address(request, trusted.workdir_root, thread_id),
         "draft": bool(draft),
         "gates": qs.trusted_profile(trusted),
         "status_url": f"/api/jobs/{job.job_id}",
@@ -1333,17 +1340,25 @@ def quickstart_status(project_id: str, request: Request) -> dict:
 
     С L86 различает три состояния: продукт собран (`ready`), показан черновик
     (`draft`) или ничего нет. Адрес превью непустой в первых двух случаях.
+
+    С L88 рядом с относительным `preview_url` есть `public_url` — тот же адрес
+    с доменом и HTTPS (готовый к отправке в мессенджер), и блок `share`:
+    ссылки площадок, короткая `/r/<id>` для релиза в свете и подпись. Черновик
+    адрес имеет, а `share` — нет: обещанием делиться нельзя.
     """
     from factory.services import quickstart as qs
 
     s = settings_for(request)
     view = qs.preview_view(s.workdir_root, project_id)
+    base = _share_base(request)
     return {
         "project_id": project_id,
         "ready": view["kind"] == "product",
         "entry": view["entry"],
         "draft": view["kind"] == "draft",
         "preview_url": view["url"],
+        "public_url": share.address(s.workdir_root, project_id, base_url=base)["url"],
+        "share": share.share_data(s.workdir_root, project_id, base_url=base),
         "gates": qs.trusted_profile(_with_trusted_gates(s)),
     }
 
@@ -1837,7 +1852,18 @@ async def showcase_page(project_id: str, request: Request) -> HTMLResponse:
         path=get_settings().clicks_path,
         user_agent=request.headers.get("user-agent", ""),
     )
-    return HTMLResponse(showcase_service.render(card, base_url=_public_base(request)))
+    # L88: у витрины появляется «Поделиться» — готовые ссылки площадок и сам
+    # публичный адрес продукта (домен + HTTPS), а canonical строится по той же
+    # нормализованной базе, что и ссылки: один адрес вместо двух разных.
+    base = _share_base(request)
+    block = share.block_html(
+        share.share_data(
+            get_settings().workdir_root, project_id, base_url=base, card=card,
+        )
+    )
+    return HTMLResponse(
+        showcase_service.render(card, base_url=base, share=block),
+    )
 
 
 @app.get("/r/{project_id}")
@@ -1864,6 +1890,23 @@ async def short_link_redirect(
     return RedirectResponse(url=card.live_url or f"/p/{project_id}", status_code=302)
 
 
+@app.get("/api/share/{project_id}")
+async def share_view(project_id: str, request: Request) -> dict:
+    """Публичный адрес продукта и ссылки «Поделиться» (L88).
+
+    Публично ровно то, что и так открыто человеку: адрес продукта (деплой или
+    превью фабрики) и ссылки площадок. Ключа тут взять неоткуда — человек
+    пришёл по ссылке из мессенджера, — поэтому эндпоинт в списке исключений
+    `_PUBLIC_SHARE_PREFIX`. Делиться нечем (продукта нет, есть только черновик
+    L86, он же обещание) — честный 404, а не адрес в пустоту.
+    """
+    s = settings_for(request)
+    data = share.share_data(s.workdir_root, project_id, base_url=_share_base(request))
+    if data is None:
+        raise HTTPException(status_code=404, detail="Поделиться пока нечем")
+    return data
+
+
 @app.get("/api/showcase/{project_id}")
 async def showcase_card(project_id: str) -> dict:
     """Карточка витрины для кнопки «Хочу такой же» (L60).
@@ -1886,6 +1929,38 @@ async def showcase_card(project_id: str) -> dict:
 
 
 # ------------------------------------------- галерея, шаблоны, sitemap (L64)
+
+
+def _share_base(request: Request) -> str:
+    """Тот же адрес фабрики, но с доменом и HTTPS (L88).
+
+    `_public_base` отдаёт адрес как есть (в том числе `http://…` за обратным
+    прокси): на нём держатся canonical, sitemap и ссылки отписки. Для всего,
+    что человек увидит в мессенджере, схема важна — поэтому `share.public_base`
+    учитывает `X-Forwarded-Proto`/`X-Forwarded-Host` и поднимает публичный
+    домен до `https`, оставляя локальный хост как есть.
+    """
+    return share.public_base(
+        get_settings(),
+        scheme=request.url.scheme,
+        host=request.url.netloc,
+        forward_proto=request.headers.get("x-forwarded-proto", ""),
+        forward_host=request.headers.get("x-forwarded-host", ""),
+    )
+
+
+def _public_address(
+    request: Request, workdir_root: Any, project_id: str, live_url: str = "",
+) -> str:
+    """Публичный адрес продукта по умолчанию (L88): домен + HTTPS.
+
+    Пока продукт не задеплоен, адрес по умолчанию — превью фабрики
+    (`/preview/<id>/`), а не пустота: поделиться можно уже собранным продуктом,
+    не дожидаясь хостинга. Живой деплой главнее, витрина — последний вариант.
+    """
+    return share.address(
+        workdir_root, project_id, base_url=_share_base(request), live_url=live_url,
+    )["url"]
 
 
 def _public_base(request: Request) -> str:
