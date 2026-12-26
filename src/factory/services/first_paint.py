@@ -34,6 +34,7 @@ LLM, без сети, за миллисекунды) собирается стр
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
 import time
@@ -47,6 +48,10 @@ logger = logging.getLogger("factory.first_paint")
 DRAFT_DIR = "first_paints"
 DRAFT_SUFFIX = ".html"
 
+# L87: рядом с HTML лежит мета черновика (идея и ход работы). Страница — для
+# глаз, мета — чтобы `record_step` знал идею и не переписывал её из вёрстки.
+META_SUFFIX = ".json"
+
 # Метка черновика в `meta name="generator"`: по ней `is_draft` отличает
 # страницу-обещание от настоящего продукта модели.
 DRAFT_MARK = "factory:first-paint"
@@ -57,6 +62,10 @@ REFRESH_SECONDS = 5
 
 # Сколько черновик считается обещанием: дальше это уже заглушка, а не «вот-вот».
 STALE_SECONDS = 30 * 60
+
+# L87: сколько последних шагов показывать в ленте «Ход работы». У графа 14
+# узлов плюс циклы исполнения и QA; лента в черновике — не архив.
+MAX_LIVE_STEPS = 12
 
 # Заголовок из идеи: первая фраза, но не длиннее строки.
 TITLE_LIMIT = 70
@@ -73,6 +82,44 @@ _SENTENCE_END = re.compile(r"[.!?。！？\n]")
 def draft_dir(workdir_root: Path | str) -> Path:
     """Каталог черновиков: `first_paints/` рядом с `projects/`."""
     return Path(workdir_root).parent / DRAFT_DIR
+
+
+def meta_path(workdir_root: Path | str, project_id: str) -> Path | None:
+    """Мета черновика (идея + ход работы, L87); `None` — id небезопасен."""
+    path = draft_path(workdir_root, project_id)
+    if path is None:
+        return None
+    return path.with_suffix(META_SUFFIX)
+
+
+def _read_meta(workdir_root: Path | str, project_id: str) -> dict[str, Any]:
+    """Мета черновика: всегда словарь; нет файла или мусор — пустой."""
+    path = meta_path(workdir_root, project_id)
+    if path is None or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_meta(
+    workdir_root: Path | str, project_id: str, meta: dict[str, Any],
+) -> bool:
+    """Записать мету черновика. Никогда не бросает: черновик — не повод падать."""
+    path = meta_path(workdir_root, project_id)
+    if path is None:
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8",
+        )
+    except OSError as exc:
+        logger.warning("Мета черновика не записана (%s): %s", project_id, exc)
+        return False
+    return True
 
 
 def draft_path(workdir_root: Path | str, project_id: str) -> Path | None:
@@ -147,7 +194,107 @@ def write_draft(workdir_root: Path | str, project_id: str, idea: str) -> Path | 
     except OSError as exc:
         logger.warning("Черновик первого пикселя не записан (%s): %s", project_id, exc)
         return None
+    _write_meta(workdir_root, project_id, {"idea": idea, "steps": []})
     logger.info("Первый пиксель %s: черновик превью записан", project_id)
+    return path
+
+
+# --------------------------------------------------- живой черновик (L87)
+
+# Узлы графа по-русски: черновик читает человек, а не разработчик в логах.
+_NODE_RU: dict[str, str] = {
+    "ideation": "Идея",
+    "pitch": "Питч",
+    "design": "Макет",
+    "planning": "План",
+    "execution": "Код",
+    "qa": "QA",
+    "verification": "Проверка",
+    "ops": "Инфраструктура",
+    "growth": "Рост",
+    "publish": "Публикация",
+    "release": "Релиз",
+    "reporting": "Отчёт",
+    "feedback": "Обратная связь",
+    "strategy": "Стратегия",
+}
+
+
+def _detail_of(update: Any) -> tuple[str, tuple[int, int] | None]:
+    """Что узел сделал — из обновления состояния графа, без выдумок.
+
+    Пустое обновление даёт пустую строку: «Макет» без подробностей — это
+    правда (узел остановился на гейте), а не выдуманный прогресс.
+    """
+    if not isinstance(update, dict):
+        return "", None
+    parts: list[str] = []
+    phase = str(update.get("phase") or "")
+    if phase:
+        parts.append(f"фаза {phase}")
+    tasks = update.get("tasks")
+    progress: tuple[int, int] | None = None
+    if isinstance(tasks, dict) and tasks:
+        done = sum(
+            1
+            for item in tasks.values()
+            if isinstance(item, dict) and str(item.get("status")) == "done"
+        )
+        progress = (done, len(tasks))
+        parts.append(f"задачи {done}/{len(tasks)}")
+    passed = update.get("verification_passed")
+    if passed is not None:
+        parts.append("проверка пройдена" if passed else "проверка не пройдена")
+    release = update.get("release")
+    if isinstance(release, dict) and release.get("released") is not None:
+        parts.append("релиз есть" if release.get("released") else "релиза нет")
+    deploy = update.get("deploy_result")
+    if isinstance(deploy, dict) and deploy.get("url"):
+        parts.append(f"деплой {deploy['url']}")
+    return "; ".join(parts)[:200], progress
+
+
+def steps_of(workdir_root: Path | str, project_id: str) -> list[dict[str, Any]]:
+    """Ход работы черновика: шаги из меты (для API, логов и тестов)."""
+    raw = _read_meta(workdir_root, project_id).get("steps") or []
+    return [step for step in raw if isinstance(step, dict)]
+
+
+def record_step(
+    workdir_root: Path | str,
+    project_id: str,
+    node: str,
+    update: Any = None,
+) -> Path | None:
+    """Дописать шаг в живой черновик и перерисовать страницу (L87).
+
+    Пока граф идёт (идея → макет → код → проверка), по адресу превью видно не
+    застывшее обещание, а ход работы: какой узел сейчас и что он сделал.
+    Черновика нет (продукт собран, забег не наш) — молча `None`: страницу-
+    обещание после сборки продукта никто не воскрешает.
+    """
+    path = draft_path(workdir_root, project_id)
+    if path is None or not path.is_file():
+        return None
+    meta = _read_meta(workdir_root, project_id)
+    idea = str(meta.get("idea") or "")
+    steps = [step for step in (meta.get("steps") or []) if isinstance(step, dict)]
+    detail, progress = _detail_of(update)
+    steps.append({
+        "node": str(node or ""),
+        "title": _NODE_RU.get(str(node), str(node)),
+        "detail": detail,
+        "progress": progress,
+        "at": round(time.time(), 1),
+    })
+    steps = steps[-MAX_LIVE_STEPS:]
+    if not _write_meta(workdir_root, project_id, {"idea": idea, "steps": steps}):
+        return None
+    try:
+        path.write_text(draft_html(idea, project_id, steps=steps), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Живой черновик не перерисован (%s): %s", project_id, exc)
+        return None
     return path
 
 
@@ -161,6 +308,12 @@ def retire_draft(workdir_root: Path | str, project_id: str) -> bool:
     except OSError as exc:
         logger.warning("Черновик первого пикселя не снят (%s): %s", project_id, exc)
         return False
+    meta = meta_path(workdir_root, project_id)
+    if meta is not None and meta.is_file():
+        try:
+            meta.unlink()
+        except OSError:
+            pass
     logger.info("Первый пиксель %s: черновик снят — продукт собран", project_id)
     return True
 
@@ -195,6 +348,12 @@ h1 { margin: 0 0 16px; font-size: clamp(24px, 6vw, 40px); line-height: 1.15; }
 .steps li.now { border-color: #7aa7ff; font-weight: 600;
   box-shadow: 0 0 0 3px rgba(122, 167, 255, 0.15); }
 .hint { margin: 0; font-size: 14px; color: #5b6675; }
+h2 { margin: 24px 0 10px; font-size: 18px; }
+.live { display: grid; gap: 6px; margin: 0 0 24px; padding: 0; list-style: none;
+  font-size: 14px; }
+.live li { display: flex; gap: 10px; padding: 8px 12px; background: #fff;
+  border: 1px solid #dfe5ee; border-left: 3px solid #7aa7ff; border-radius: 0 8px 8px 0; }
+.live li b { flex: 0 0 auto; }
 code { padding: 1px 6px; border-radius: 6px; background: #eef2f8; font-size: 13px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 @media (max-width: 480px) { main { padding: 28px 16px 48px; } }
@@ -205,6 +364,7 @@ code { padding: 1px 6px; border-radius: 6px; background: #eef2f8; font-size: 13p
   .steps li.done { color: #4ade80; border-color: #1f4d33; }
   .steps li.done::before { background: #14331f; }
   .steps li.now { border-color: #4c7dff; }
+  .live li { background: #161b22; border-color: #2a323d; border-left-color: #4c7dff; }
   code { background: #1c2430; }
 }
 """
@@ -219,17 +379,31 @@ _DRAFT_STEPS = (
 )
 
 
-def draft_html(idea: str, project_id: str) -> str:
-    """Страница-обещание: слова идеи, лестница шагов и честный бейдж «черновик»."""
+def draft_html(
+    idea: str,
+    project_id: str,
+    steps: list[dict[str, Any]] | None = None,
+) -> str:
+    """Страница-обещание: слова идеи, лестница шагов и ход работы (L87)."""
     text = " ".join((idea or "").split())
     title = html.escape(headline(text))
     lead = html.escape(text or "Идея отправлена в работу.")
     pid = html.escape(str(project_id or ""))
-    steps = "".join(
+    ladder = "".join(
         f'<li class="{cls}">{html.escape(label)}</li>' if cls
         else f"<li>{html.escape(label)}</li>"
         for cls, label in _DRAFT_STEPS
     )
+    live = ""
+    if steps:
+        items = "".join(
+            f"<li><b>{html.escape(str(step.get('title') or step.get('node') or ''))}</b>"
+            f"<span>{html.escape(str(step.get('detail') or ''))}</span></li>"
+            for step in steps
+            if isinstance(step, dict)
+        )
+        if items:
+            live = f'<h2>Ход работы</h2>\n<ol class="live">{items}</ol>\n'
     return (
         "<!DOCTYPE html>\n"
         '<html lang="ru">\n<head>\n'
@@ -248,7 +422,8 @@ def draft_html(idea: str, project_id: str) -> str:
         '<p class="kicker">Идея в работе</p>\n'
         f"<h1>{title}</h1>\n"
         f'<p class="lead">{lead}</p>\n'
-        f'<ol class="steps">{steps}</ol>\n'
+        f'<ol class="steps">{ladder}</ol>\n'
+        f"{live}"
         '<p class="hint">Проект <code>'
         f"{pid}</code> — шаги сборки видны в потоке на дашборде.</p>\n"
         "</main>\n</body>\n</html>\n"
@@ -264,4 +439,5 @@ def as_dict(workdir_root: Path | str, project_id: str) -> dict[str, Any]:
         "path": str(path) if path is not None else "",
         "stale_s": STALE_SECONDS,
         "refresh_s": REFRESH_SECONDS,
+        "steps": len(steps_of(workdir_root, project_id)),
     }

@@ -121,8 +121,14 @@ def _execute_quickstart(
     trusted = _trusted(base)
     g = create_factory_graph(tenant, trusted)
     with run_trace.watch(trusted, run_id=run.run_id, thread_id=run.thread_id) as on_step:
+
+        def live_step(node: str, update: Any) -> None:
+            """L87: шаг идёт и в журнал, и в живой черновик превью."""
+            on_step(node, update)
+            first_paint.record_step(trusted.workdir_root, run.thread_id, node, update)
+
         try:
-            out = g.run(run.thread_id, initial=initial or None, on_step=on_step) or {}
+            out = g.run(run.thread_id, initial=initial or None, on_step=live_step) or {}
             deploy = qs.auto_deploy(trusted, run.thread_id, out)
             entry = qs.preview_entry(trusted.workdir_root, run.thread_id)
             if entry:
