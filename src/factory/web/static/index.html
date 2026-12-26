@@ -505,6 +505,19 @@
         </div>
 
         <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Visual editor — drag a block instead of typing (L92)</h3>
+          <div class="form-grid">
+            <label class="field">Project
+              <input id="ve-project" placeholder="qs-5e19fb9f">
+            </label>
+            <div class="row" style="gap:12px;flex-wrap:wrap;align-items:center">
+              <button class="primary" data-action="ve-open">Open visual editor</button>
+              <span class="muted">Blocks, text, colours and order — the same diff, preview and deploy as chat edits.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
           <h3><span class="dot"></span>Start a thread</h3>
           <div class="form-grid">
             <label class="field">Thread ID
@@ -1906,6 +1919,16 @@ async function revertChatEdit() {
   }
 }
 
+/* Visual editor (L92): the product page opens in its own editor that takes
+   operations (move, text, style, duplicate, delete, insert) and posts them to
+   /api/visual/apply — the same diff, preview and deploy as chat edits, only
+   without a model call. */
+function openVisualEditor() {
+  const project = (document.getElementById("ve-project").value || "").trim();
+  if (!project) { toast("Project id is required", "error"); return; }
+  window.open("/edit/" + encodeURIComponent(project), "_blank");
+}
+
 async function pollJob(jobId) {
   for (let i = 0; i < 240; i++) {
     await new Promise(r => setTimeout(r, 1500));
@@ -2092,6 +2115,7 @@ document.addEventListener("click", (ev) => {
   if (a === "quickstart") runQuickStart();
   else if (a === "chat-edit") runChatEdit();
   else if (a === "chat-revert") revertChatEdit();
+  else if (a === "ve-open") openVisualEditor();
   else if (a === "github-sync") runGithubSync();
   else if (a === "domain-attach") runDomainAttach();
   else if (a === "run-thread") runThread();

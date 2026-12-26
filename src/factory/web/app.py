@@ -1477,6 +1477,57 @@ def chat_revert_endpoint(project_id: str, request: Request) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# L92: визуальный редактор — перетащить элемент вместо «написать в чат»
+# ---------------------------------------------------------------------------
+
+class VisualApplyRequest(BaseModel):
+    """Пачка визуальных операций над разметкой продукта (L92)."""
+
+    project_id: str = Field(min_length=1, max_length=120)
+    ops: list[dict] = Field(default_factory=list, max_length=24)
+    file: str = Field(default="", max_length=200)
+    deploy: bool = False
+
+
+@app.get("/api/visual/{project_id}")
+def visual_outline_endpoint(project_id: str, request: Request, file: str = "") -> dict:
+    """Блоки страницы продукта для панели редактора (L92).
+
+    Только чтение: парсер разметки детерминированный, модель не вызывается.
+    """
+    from factory.services import visual_edit as ve
+
+    s = settings_for(request)
+    return ve.outline_payload(s.workdir_root, project_id, file=file)
+
+
+@app.post("/api/visual/apply")
+def visual_apply_endpoint(req: VisualApplyRequest, request: Request) -> dict:
+    """Применить визуальные операции: дифф → проверки → превью → деплой (L92).
+
+    Тот же путь, что у чат-правок L82 (`apply_edits`, `run_checks`, `deploy_now`,
+    история и откат), только операции детерминированные — без вызова модели.
+    """
+    from factory.services import visual_edit as ve
+
+    s = settings_for(request)
+    result = ve.apply_ops(
+        s.workdir_root, req.project_id, req.ops,
+        file=req.file, deploy=req.deploy, settings=s,
+    )
+    return result.model_dump()
+
+
+@app.get("/edit/{project_id}", response_class=HTMLResponse)
+def visual_edit_page(project_id: str, request: Request) -> HTMLResponse:
+    """Страница визуального редактора: панель блоков, превью, дифф (L92)."""
+    from factory.services import visual_edit as ve
+
+    s = settings_for(request)
+    return HTMLResponse(ve.page(s.workdir_root, project_id))
+
+
 @app.get("/api/metrics")
 def api_metrics_view() -> dict:
     """Латентность и коды ответов по эндпоинтам (in-memory, для диагностики)."""
