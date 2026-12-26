@@ -725,7 +725,7 @@ factory showcase l58-own2 --json          # карточка как JSON
   `/p/<id>`) и, с L71, `remix_url` — адрес того же входа `/?remix=<id>`. Наружу —
   только релиз в свете, остальным 404: перебрать чужие
   проекты по этому адресу нельзя. API-ключ не нужен (`_PUBLIC_SHOWCASE_PREFIX` в
-  [`web/app.py`](src/factory/web/app.py:448)) — человек пришёл по ссылке с витрины.
+  [`web/app.py`](src/factory/web/app.py:449)) — человек пришёл по ссылке с витрины.
 - В форме забега появилось поле «Своя идея» (`#run-idea`): SPA шлёт `idea`,
   поэтому свой текст идеи наконец работает и из браузера, а не только из CLI.
 - `/?remix=<id>` предзаполняет форму (`prefillRemix()`): идея с витрины, id
@@ -1102,13 +1102,13 @@ factory demos l66-live --json     # полный разбор: pitch, cta, base_
   `factory account grant <e-mail> 5` и кнопка «Выйти из кабинета» (стирает
   `factory.access` из localStorage; серверных сессий в cookie нет, поэтому выход — это
   забытьё ключа в браузере).
-- **Мостик «вошёл → сразу в кабинете»** ([`web/app.py`](src/factory/web/app.py:1619)):
+- **Мостик «вошёл → сразу в кабинете»** ([`web/app.py`](src/factory/web/app.py:1634)):
   `/auth/<токен>` печатает ссылку `/#acct=<тенант>&key=<ключ>` и через 1.5 с сам
   уходит по ней. Всё после `#` в адрес запроса и в Referer не попадает, SPA читает
   фрагмент (`applyAuthHash`), кладёт в `localStorage` и `history.replaceState` чистит
   адрес — ключ не остаётся в истории и закладках. Без JS страница по-прежнему
   показывает ключ, тенант и `curl`.
-- **Ссылка входа письмом** (`_send_login_link`, [`web/app.py`](src/factory/web/app.py:1672)):
+- **Ссылка входа письмом** (`_send_login_link`, [`web/app.py`](src/factory/web/app.py:1687)):
   `FACTORY_AUTH_EMAIL_LINK=true` отправляет `/auth/<токен>` тем же SMTP, что письма
   проспектинга (`FACTORY_PUBLISH_EMAIL_*`), в письме — абсолютный адрес, тема «Вход в
   AI Project Factory» и заголовки `Auto-Submitted: auto-generated`. Письмо ушло — `url`
@@ -2552,7 +2552,7 @@ GET /api/config (с ключами)   -> 200, infra.configured=true, missing=[],
 * **TTFV — по секундомеру, а не по часам в файле.** Быстрый старт запоминает
   `time.monotonic()` на входе и пишет `preview_ready` ровно тогда, когда живой
   превью действительно появился
-  ([`app.py`](src/factory/web/app.py:1090)). Медиану, p90 и максимум считает
+  ([`app.py`](src/factory/web/app.py:1095)). Медиану, p90 и максимум считает
   [`ttfv()`](src/factory/services/product_metrics.py:214); нулевые замеры
   отбрасываются — «превью за 0.0 с» это не рекорд, а сбой;
 * **win rate — по проектам, а не по событиям.** Числитель — пересечение «проект
@@ -2583,7 +2583,7 @@ GET /api/config (с ключами)   -> 200, infra.configured=true, missing=[],
   `rate` — `null`, а не 0%: пустой `billing.json` значит и «никто не платил», и
   «оплата не подключена» — это разные вещи;
 * **видно везде.** `GET /api/product/metrics`
-  ([`app.py`](src/factory/web/app.py:1181)) отдаёт снимок
+  ([`app.py`](src/factory/web/app.py:1186)) отдаёт снимок
   [`snapshot()`](src/factory/services/product_metrics.py:400),
   `factory product-metrics [--json]` ([`cli.py`](src/factory/cli.py:1285))
   печатает его строками
@@ -2700,7 +2700,7 @@ curl -s http://127.0.0.1:8000/api/config | python -m json.tool | grep -A6 journa
   файл в `.broken`, а отдают отказ наверх (иначе отказ от рассылки записался бы
   в пустой список, которого никто не прочитает).
 * `/api/config` показывает владельцу, куда пишутся журналы
-  ([`app.py`](src/factory/web/app.py:796)): `journal.backend` (`file`/`postgres`),
+  ([`app.py`](src/factory/web/app.py:801)): `journal.backend` (`file`/`postgres`),
   `configured`, `connected`, `detail`, `tables` — без URL и пароля.
 * [`compose.yaml`](compose.yaml) — Postgres 16 + фабрика: `depends_on` с
   `condition: service_healthy` (фабрика не стартует раньше базы), volume
@@ -2813,17 +2813,17 @@ factory worker --once --json | python -m json.tool   # итог машинном
   отказом: без `FACTORY_DATABASE_URL` (код 1), при недоступной базе (код 1, с
   причиной без пароля), при `--workers 0` (код 2). Таблица «Забеги очереди» или
   `--json` для машинного глаза.
-* Веб-слой ([`app.py`](src/factory/web/app.py:809)): `/api/queue` отдаёт
+* Веб-слой ([`app.py`](src/factory/web/app.py:814)): `/api/queue` отдаёт
   `run_queue.status()`, `/api/runs/{run_id}` — один забег, `/api/config` несёт
   блок `queue` рядом с `journal`. При включённой очереди `POST /api/threads/run-async`
   и `POST /api/quickstart` **ставят забег в очередь** и отвечают 202
   (`"status": "queued", "queue": "postgres"`), `POST /api/threads/resume` — возвращает
   забег в очередь, а `/api/jobs/{id}` и SSE `/api/jobs/{id}/events` читают его из
-  очереди в том же формате ([`_job_payload`](src/factory/web/app.py:1105),
+  очереди в том же формате ([`_job_payload`](src/factory/web/app.py:1128),
   [`Run.as_job_dict`](src/factory/services/run_queue.py:205)): SPA и SSE не знают,
   поднят забег потоком процесса или его выполняет воркер.
 * Потолок процесса при включённой очереди не применяется
-  ([`_enforce_global_parallelism`](src/factory/web/app.py:658)): параллельность
+  ([`_enforce_global_parallelism`](src/factory/web/app.py:673)): параллельность
   задаёт число воркеров, а очередь сама держит забеги. Без `FACTORY_DATABASE_URL`
   ветка не меняется — 429 за прежний потолок остаётся.
 * Таблица `factory_runs` и индекс `(status, priority DESC, id)` добавлены в
@@ -2944,13 +2944,13 @@ curl -s localhost:8000/api/jobs/<job_id>/steps | python -m json.tool
   у графа без `stream` — откат на `invoke`; упавший зритель забег не ломает.
 * **Кто смотрит.** [`worker.execute`](src/factory/services/worker.py:78) и
   `_execute_quickstart` (забег из очереди), `_work` в `run-async` и в
-  `quickstart` ([`app.py`](src/factory/web/app.py:1082)) оборачивают граф в
+  `quickstart` ([`app.py`](src/factory/web/app.py:1087)) оборачивают граф в
   [`watch`](src/factory/services/run_trace.py:403) — один и тот же поток шагов
   независимо от того, кто исполняет забег.
 * **API.** Новый `GET /api/jobs/{id}/steps`
-  ([`job_steps`](src/factory/web/app.py:1134)) — `{"run_id", "count", "steps"}`,
+  ([`job_steps`](src/factory/web/app.py:1152)) — `{"run_id", "count", "steps"}`,
   404 только если нет ни задания, ни шагов; существующий SSE
-  [`job_events`](src/factory/web/app.py:1148) перед кадрами статуса отдаёт
+  [`job_events`](src/factory/web/app.py:1166) перед кадрами статуса отдаёт
   новые шаги (по курсору, поэтому переоткрытие потока не дублирует ленту).
 * **SPA.** Карточка «Step theater (L76)» в `index.html`: таблица шагов
   (`time`, `node`, факт + гейт + `X/Y tasks`), `EventSource` на
@@ -3118,7 +3118,7 @@ factory gallery --stats --json
   `{база}/p/<id>`; [`render()`](src/factory/services/showcase.py:337) передаёт его
   в [`_head()`](src/factory/services/showcase.py:308) только для релиза в свете
   (`is_public`), и тот же адрес уходит в `og:url`. База — `FACTORY_PUBLIC_URL`,
-  иначе хост запроса ([`_public_base()`](src/factory/web/app.py:1791)); без базы
+  иначе хост запроса ([`_public_base()`](src/factory/web/app.py:1966)); без базы
   `canonical` не печатается вовсе — врать про домен фабрика не будет.
   Ссылка на сам продукт (`live_url`) остаётся кнопкой «Открыть продукт», но
   каноническим адресом больше не притворяется;
@@ -3126,7 +3126,7 @@ factory gallery --stats --json
   [`_head()`](src/factory/services/showcase.py:308): `<meta name="robots"
   content="index,follow">` у публичной витрины и `noindex` у непубличной и у
   страницы «нет такого релиза»
-  ([`render_missing()`](src/factory/services/showcase.py:397));
+  ([`render_missing()`](src/factory/services/showcase.py:402));
 * **микроразметка schema.org.**
   [`_json_ld()`](src/factory/services/showcase.py:283) добавляет
   `<script type="application/ld+json">` с `SoftwareApplication`: имя, описание,
@@ -3146,7 +3146,7 @@ factory gallery --stats --json
   ссылке `/r/<id>`, а не навигации;
 * **честный счётчик показов.**
   [`record_view()`](src/factory/services/clicks.py:206) вызывается из
-  [`showcase_page()`](src/factory/web/app.py:1719) и увеличивает `views` — **только
+  [`showcase_page()`](src/factory/web/app.py:1835) и увеличивает `views` — **только
   человеку**: [`is_bot()`](src/factory/services/clicks.py:77) отсекает краулеров и
   скрипты по `User-Agent` (`Googlebot`, `yandex`, `curl`, `python-httpx`,
   `HeadlessChrome`, `facebookexternalhit`…). Пустой заголовок — не бот (это может
@@ -3841,16 +3841,16 @@ id="search">`, такой поля ловит уже браузер (по зум
   превью, одним правилом: **настоящий продукт > черновик > ничего**. Продукт всегда главнее —
   даже если черновик ещё лежит файлом на диске; тогда [`draft_html()`](src/factory/services/first_paint.py:382)
   не показывается, а отвечает его собственная страница.
-* [`POST /api/quickstart`](src/factory/web/app.py:1215) после `record_run_started` сразу зовёт
+* [`POST /api/quickstart`](src/factory/web/app.py:1220) после `record_run_started` сразу зовёт
   [`write_draft()`](src/factory/services/first_paint.py:186) и
   [`record_first_paint()`](src/factory/services/product_metrics.py:175) с замером
   `time.monotonic() - t0`; в оба ответа (через очередь забегов и локальный) добавлено поле
   `"draft": bool` — SPA пишет «draft preview is up» вместо «is being built;
-  [`GET /api/quickstart/{project_id}`](src/factory/web/app.py:1325) различает `ready` (продукт
+  [`GET /api/quickstart/{project_id}`](src/factory/web/app.py:1338) различает `ready` (продукт
   собран) и `draft` (обещание уже открыто), а `preview_url` непустой в обоих случаях;
-  [`/preview/{project_id}`](src/factory/web/app.py:1361) при `draft` отдаёт страницу черновика
+  [`/preview/{project_id}`](src/factory/web/app.py:1382) при `draft` отдаёт страницу черновика
   (200), при `product` — прежний 307 на его вход, иначе — 404 «ещё не собрано». Черновик
-  **снимается**, когда продукт собран: и в локальном [`_work()`](src/factory/web/app.py:1295),
+  **снимается**, когда продукт собран: и в локальном [`_work()`](src/factory/web/app.py:1286),
   и в воркере [`_execute_quickstart()`](src/factory/services/worker.py:117) перед
   `record_preview_ready`.
 * Метрика честная и отдельная: [`FIRST_PAINT = "first_paint"`](src/factory/services/product_metrics.py:56)
@@ -3941,7 +3941,7 @@ python scripts/_l86_live_probe.py /tmp/l86-probe
   [`MAX_LIVE_STEPS = 12`](src/factory/services/first_paint.py:68) — черновик не архив.
   [`retire_draft()`](src/factory/services/first_paint.py:301) теперь удаляет и мету,
   [`as_dict()`](src/factory/services/first_paint.py:433) отдаёт `"steps": N`.
-* Шаги идут тем же путём, что «театр шагов» L76: в [`_work()`](src/factory/web/app.py:1284)
+* Шаги идут тем же путём, что «театр шагов» L76: в [`_work()`](src/factory/web/app.py:1286)
   и в воркере [`_execute_quickstart()`](src/factory/services/worker.py:125) зритель
   `run_trace.watch` обёрнут в `live_step()` — сначала шаг в журнал, потом в черновик.
 * Черновик по-прежнему уступает продукту (L86) и не воскресает: после `retire_draft()` HTML
@@ -3995,6 +3995,94 @@ python scripts/_l86_live_probe.py /tmp/l86-probe
 считает время до настоящего продукта), а живой черновик сокращает время до **первого полезного
 экрана**. Пробник запускается вручную: это не тест и он тратит деньги.
 
+### Публичный адрес продукта и «Поделиться»: домен + HTTPS (L88)
+
+Запрос владельца: «публичный адрес продукта по умолчанию. Домен + HTTPS + «Поделиться» — без
+этого нет вирусности». До сих пор у продукта не было адреса по умолчанию: пока владелец не
+задеплоил его на Netlify/Vercel/Render, в ответах API жил только относительный путь
+`/preview/<id>/`, а у витрины `canonical` брался из запроса как есть — за обратным прокси
+`http://…`. У Lovable и Base44 продукт после сборки сразу имеет публичный адрес и кнопки
+«поделиться»; L88 добавляет ровно это и ничего не выдумывает.
+
+* [`share.py`](src/factory/services/share.py:1) — новый сервис публичного адреса и «Поделиться»:
+  * [`host_of()`](src/factory/services/share.py:91), [`is_local_host()`](src/factory/services/share.py:102)
+    и [`normalize_base()`](src/factory/services/share.py:121): публичный домен всегда получает
+    `https`, локальный (`localhost`, `127.*`, `::1`, `0.0.0.0`, `*.local`, имя без точки —
+    `testserver`, `factory`, имя контейнера) остаётся `http`; `javascript:` и мусор адресом
+    фабрики не становятся (только http(s) через `branding.base_url`);
+  * [`base_from_request()`](src/factory/services/share.py:141) и
+    [`public_base()`](src/factory/services/share.py:156): `X-Forwarded-Proto`/`X-Forwarded-Host`
+    главнее прямых заголовков, а `FACTORY_PUBLIC_URL` главнее и их;
+  * [`address()`](src/factory/services/share.py:181) — один адрес продукта по умолчанию в честном
+    порядке: живой деплой (`live`) → превью фабрики `/preview/<id>/` (`preview`) → витрина
+    релиза `/p/<id>` (`showcase`) → черновик L86 (`draft`, им делиться нельзя) → ничего;
+  * [`channel_links()`](src/factory/services/share.py:226) — готовые ссылки на Telegram
+    (`t.me/share/url`), X (`twitter.com/intent/tweet`), WhatsApp (`wa.me/?text`) и ВКонтакте
+    (`vk.com/share.php`); для релиза в свете ссылка площадки идёт через короткую
+    `/r/<id>?c=<площадка>` (её считает `services.clicks`, L62), чтобы было видно, какая площадка
+    привела человека;
+  * [`share_data()`](src/factory/services/share.py:255) — всё одним словарём: `public_url`,
+    `kind`, `short_url`, `canonical`, `https`, `links`, `link_list`, `text` (заголовок +
+    описание, обрезка до `TEXT_LIMIT = 200`); черновик и «ничего» дают `None`;
+  * [`block_html()`](src/factory/services/share.py:325) — HTML-блок «Поделиться» с маркером
+    `<!-- ai-factory:share -->`, инлайновыми стилями и **без скриптов** (как бейдж L61).
+* [`showcase.py`](src/factory/services/showcase.py:337): `render(card, *, base_url="", share="")`
+  вставляет блок перед футером — витрина показывает готовые ссылки площадок и сам публичный
+  адрес продукта.
+* [`app.py`](src/factory/web/app.py:1893): новый публичный
+  `GET /api/share/{project_id}` ([`share_view()`](src/factory/web/app.py:1894)) — без API-ключа
+  (префикс `_PUBLIC_SHARE_PREFIX` в `_api_key_guard`), отдаёт `share_data()` либо честный 404
+  «Поделиться пока нечем»; [`_share_base()`](src/factory/web/app.py:1934) считает базу с доменом и
+  HTTPS, [`_public_address()`](src/factory/web/app.py:1952) даёт адрес продукта по умолчанию;
+  `public_url` появился в ответах `POST /api/quickstart` и
+  `GET /api/quickstart/{project_id}` (рядом с `share`), а витрина `/p/<id>` строит `canonical` по
+  той же нормализованной базе, что и ссылки, — один адрес вместо двух разных.
+* [`index.html`](src/factory/web/static/index.html:1700): после быстрого старта строка рядом с
+  превью показывает `· share: <адрес>` — кликабельный публичный адрес продукта (английский
+  интерфейс, L68).
+
+```bash
+# живой пробник: домен + HTTPS, адрес продукта, четыре площадки и настоящий uvicorn
+.venv/bin/python scripts/_l88_live_probe.py
+```
+
+```json
+{
+  "ok": true,
+  "phases": {
+    "base": {"public_domain": "https://factory.example.com", "local": "http://localhost:8000",
+             "bare_name": "http://factory", "bad_scheme": "",
+             "forwarded": "https://shop.example.com", "configured": "https://factory.example.com"},
+    "address": {"nothing": {"url": "", "kind": ""},
+                "preview": {"url": "https://factory.example.com/preview/addr-preview/", "kind": "preview"},
+                "live": "https://coffee.example", "showcase": {"url": "https://factory.example.com/p/addr-board"},
+                "draft_kind": "draft"},
+    "links": {"platforms": ["telegram", "vk", "whatsapp", "x"],
+              "public_url": "https://factory.example.com/preview/ln-preview/",
+              "short_url_light": "https://factory.example.com/r/ln-light",
+              "canonical_light": "https://factory.example.com/p/ln-light",
+              "telegram_light": "https://t.me/share/url?url=https://factory.example.com/r/ln-light?c=telegram&text=…",
+              "block_marker": true, "block_has_no_script": true, "block_links": 4,
+              "draft_shareable": false},
+    "server": {"health": true,
+               "preview_url": "http://127.0.0.1:8190/preview/srv-preview/", "preview_local_http": true,
+               "forwarded_url": "https://factory.example.com/preview/srv-preview/", "forwarded_https": true,
+               "board_kind": "showcase", "board_short_url": "http://127.0.0.1:8190/r/srv-board",
+               "board_canonical": "http://127.0.0.1:8190/p/srv-board",
+               "draft_code": 404, "nope_code": 404, "showcase_block": true,
+               "redirect_code": 302, "redirect_location": "/p/srv-board",
+               "clicks": 1, "clicks_channel": 1}
+  }
+}
+```
+
+Честные границы: `share.py` не знает сети, LLM и секретов — только строки и разметка. Свой
+домен продукту L88 не выдаёт (это L90) и не включает пул инфраструктуры по умолчанию (L89):
+адрес по умолчанию — превью фабрики, пока продукт не задеплоен. Черновик L86 делиться не даёт:
+обещание — не продукт, `/api/share/<id>` отвечает 404. `_public_base` (canonical, sitemap,
+ссылки отписки) L88 не трогает — у него свои тесты; всё новое человек видит по
+нормализованной базе.
+
 ## Тесты
 
 ```bash
@@ -4003,7 +4091,7 @@ pytest
 
 Тесты герметичны: [`tests/conftest.py`](tests/conftest.py) на время сессии отключает чтение `.env`, поэтому значения приходят только из `os.environ`, который выставляют сами тесты. Рабочие ключи 2GIS/Yelp и включённый живой поиск в `.env` владельца на прогон не влияют.
 
-Покрыто (2845 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
+Покрыто (2953 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
 
 Изоляция арендаторов — не только файловая (L29): [`tests/test_tenant_isolation.py`](tests/test_tenant_isolation.py) — у гейта и у потока теперь есть владелец, чужой гейт не читается, не решается и не разблокирует действие, чужой поток не читается и не запускается (`PermissionDenied` + `tenant.access_denied` в аудите), глобальный процесс не читает записи тенанта, а `Settings(tenant_id=…)` уводит в `data/tenants/<slug>/` ещё и журнал отправок, каталог деплоя и снапшоты Notion.
 
@@ -4733,6 +4821,8 @@ narrow-полей. Живой пробник — [`scripts/_l85_live_probe.py`](
 
 Живой черновик (L87): [`tests/test_live_draft.py`](tests/test_live_draft.py) — мета черновика лежит рядом с HTML (`first_paints/<id>.json`), `write_draft()` пишет идею и пустую ленту, битая мета и не-объект читаются как пустые, `retire_draft()` удаляет мету, `as_dict()` считает шаги; `_detail_of()` берёт из обновления состояния только правду (`phase`, `задачи done/total` → прогресс, `verification_passed`, `release.released`, `deploy_result.url`), пустое обновление даёт пустую строку, мусор — тоже, длинная деталь обрезается до 200 символов; `record_step()` дописывает шаг в мету и перерисовывает страницу («Ход работы», «Идея», «фаза ideation»), шаги накапливаются в порядке узлов, лестница L86 остаётся, неизвестный узел сохраняет имя, прогресс хранится в мете, лента ограничена `MAX_LIVE_STEPS = 12`, текст шага экранируется, без черновика и после `retire_draft()` шаг возвращает `None` и страницу-обещание не воскрешает, небезопасный `project_id` отвергается, `OSError` при перерисовке и отказ `_write_meta()` не бросают исключения; `draft_html()` без шагов ленты не рисует; сквозной путь — фейковый граф зовёт `on_step`, `POST /api/quickstart` показывает ленту в превью, шаги совпадают с отчётом графа, шаг по-прежнему попадает в журнал `run_events.jsonl`, а собранный продукт снимает черновик вместе с лентой. Живой пробник [`scripts/_l87_real_ttfv.py`](scripts/_l87_real_ttfv.py) — реальный забег на боевом deepseek: черновик на 0.00 с, лента «Идея» на 35.06 с, первый вход превью на 51.14 с, TTFV журнала 262.25 с, $0.0886 и 23 вызова LLM (`"ok": true`). Вместе с L87 полный набор — `2845 passed`.
 
+Адрес и «Поделиться» (L88): [`tests/test_share.py`](tests/test_share.py) — `host_of()` разбирает схему, порт, путь и IPv6 в скобках; `is_local_host()` считает локальными `localhost`, петлю `127.*`, `::1`, `0.0.0.0`, `*.local`/`*.localhost` и любое имя без точки (`testserver`, `factory`), а публичный домен — нет; `normalize_base()` поднимает публичный домен до `https`, оставляет локальный `http`, слушает `X-Forwarded-Proto` и отвергает `javascript:` и длинный мусор; `base_from_request()` ставит `X-Forwarded-*` главнее прямых заголовков, а `public_base()` — `FACTORY_PUBLIC_URL` главнее обоих; `address()` идёт в порядке деплой → превью → витрина → черновик → ничего, не берёт `javascript:` в живые адреса, не отдаёт адреса без базы и отвергает небезопасный `project_id`; `channel_links()` собирает все четыре площадки (Telegram, X, WhatsApp, ВК) и для релиза в свете ведёт ссылку через `/r/<id>?c=<площадка>`; `share_data()` отдаёт `public_url`, `kind`, `short_url` (только релизу в свете), `canonical`, `https`, `links`/`link_list` и `text` из заголовка и описания с обрезкой до `TEXT_LIMIT`, а черновик и пустой каталог дают `None`; `block_html()` несёт маркер `<!-- ai-factory:share -->`, инлайновые стили, четыре ссылки и адрес текстом, но ни одного `<script>` и ни одной ссылки не-http; витрина вставляет блок перед футером, а без релиза не отдаёт его вовсе; веб-слой: `/api/share/<id>` публичен без API-ключа, отдаёт `preview` для собранного продукта и `showcase` с короткой ссылкой для релиза в свете, 404 на черновик, на пустой каталог и на `../etc`; заголовки `X-Forwarded-Proto: https` + `X-Forwarded-Host` дают `https://…`; `/api/quickstart/<id>` несёт `public_url` и `share`; витрина `/p/<id>` показывает блок и считает `canonical` по той же нормализованной базе.
+
 ## Дорожная карта (из спецификации)
 
 - [x] **Фаза 0** — LangGraph + checkpointing, Notion-интеграция (snapshot-режим), гейты
@@ -5416,9 +5506,9 @@ v0, Base44), но их взлёт сделан не глубиной кода, �
   [`run_events_path`](src/factory/config.py:332) (`FACTORY_RUN_EVENTS_PATH`);
   граф идёт потоком [`_streamed`](src/factory/graph/builder.py:842) (итог —
   последний `values`, поведение без зрителя прежнее — один `invoke`);
-  `GET /api/jobs/{id}/steps` ([`job_steps`](src/factory/web/app.py:1134)) и
+  `GET /api/jobs/{id}/steps` ([`job_steps`](src/factory/web/app.py:1152)) и
   кадры `event: step` в существующем SSE
-  ([`job_events`](src/factory/web/app.py:1148)); в SPA — карточка «Step theater
+  ([`job_events`](src/factory/web/app.py:1166)); в SPA — карточка «Step theater
   (L76)» с подпиской на поток
   ([`openStepStream`](src/factory/web/static/index.html:1765)) и `pollJob` как
   страховка статуса. Подробности — в разделе
@@ -5649,6 +5739,24 @@ v0, Base44), но их взлёт сделан не глубиной кода, �
   минут), расход **$0.0886** (23 вызова). Честные границы: лента — то, что узел сообщил, а не
   прогресс-бар; TTFV не меняется (он про настоящий продукт).
   [Раздел](#живой-черновик-превью-показывает-ход-работы-а-не-застывшее-обещание-l87)
+- [x] **L88 (P0) — публичный адрес продукта по умолчанию: домен + HTTPS + «Поделиться».**
+  Запрос владельца: «публичный адрес продукта по умолчанию. Домен + HTTPS + «Поделиться» — без
+  этого нет вирусности».
+  Сделано: `share.py` — один адрес продукта по умолчанию (`address()`: деплой → превью фабрики →
+  витрина → черновик → ничего), домен + HTTPS (`normalize_base()` поднимает публичный домен до
+  `https`, локальный хост оставляет `http`, `X-Forwarded-*` главнее прямых заголовков,
+  `javascript:` — не адрес), «Поделиться» (`share_data()` + `channel_links()`: Telegram, X,
+  WhatsApp, ВК; для релиза в свете — короткая `/r/<id>?c=<площадка>`), HTML-блок `block_html()`
+  без скриптов; на витрине `/p/<id>` блок вставляется перед футером, а `canonical` строится по той
+  же нормализованной базе; публичный `GET /api/share/<id>` без API-ключа (404 на черновик),
+  `public_url` в `POST /api/quickstart` и `GET /api/quickstart/<id>`; в SPA после быстрого старта
+  — строка `share: <адрес>`. Живой пробник: публичный домен → `https`, локальный → `http`,
+  forwarded-заголовки → `https://shop.example.com`; адрес продукта `/preview/<id>/`, у релиза в
+  свете — `/r/<id>?c=telegram`; живой uvicorn отдал `/api/share/<id>` (200), за прокси — `https://…`,
+  черновик и несуществующий проект — 404, витрина — блок «Поделиться», `/r/<id>?c=telegram` — 302
+  на витрину и `clicks.telegram = 1`. Честные границы: своего домена и авто-хостинга нет
+  (L89–L90); черновиком делиться нельзя; `_public_base` (canonical, sitemap, отписка) не тронут.
+  [Раздел](#публичный-адрес-продукта-и-поделиться-домен--https-l88)
 
 ## API для разработчиков
 
