@@ -270,11 +270,43 @@ def stats(settings: Any) -> dict[str, Any]:
     }
 
 
+def auto_enabled(settings: Any) -> bool:
+    """Пул держит себя налитым сам (L89) — по умолчанию да, zero-config."""
+    return bool(getattr(settings, "infra_pool_auto", True))
+
+
+def target_size(settings: Any) -> int:
+    """Сколько свободных слотов пул должен держать под рукой (L89)."""
+    raw = getattr(settings, "infra_pool_size", 4)
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        size = 4
+    return max(0, min(MAX_SLOTS, size))
+
+
+def need(settings: Any) -> int:
+    """Сколько слотов не хватает до целевого размера (0 — пул полон)."""
+    return max(0, target_size(settings) - stats(settings)["free"])
+
+
+def refillable(settings: Any) -> bool:
+    """Пул может наполниться сам: автопул включён и токены провайдера есть."""
+    from factory.services import infra_provision
+
+    return auto_enabled(settings) and infra_provision.configured(settings)
+
+
 def status(settings: Any) -> dict[str, Any]:
     """То же плюс признак «пул готов выдавать» — без секретов и без пути."""
     view = stats(settings)
     view["enabled"] = view["free"] > 0
     view["path"] = str(path_of(settings))
+    # L89: видно, что пул сам себя дозаправляет и сколько ему не хватает.
+    view["auto"] = auto_enabled(settings)
+    view["target"] = target_size(settings)
+    view["need"] = need(settings)
+    view["refillable"] = refillable(settings)
     return view
 
 
@@ -389,6 +421,7 @@ def seed(
     *,
     kind: str = DEFAULT_KIND,
     timeout: float = 30.0,
+    start: int = 1,
 ) -> dict[str, Any]:
     """Наполнить пул: создать `count` проектов Supabase токенами фабрики (L72).
 
@@ -396,6 +429,8 @@ def seed(
     отказ с именами переменных: слоты нельзя «нарисовать», их выдаёт провайдер.
     Идемпотентно: `provision` ищет проект по имени (`factory-pool-N`), поэтому
     повторный запуск не заводит вторые базы, а добавляет недостающие слоты.
+    `start` (L89) — первый номер имени: дозаправка не перетирает уже занятые
+    слоты `pool-1…pool-k`, а заводит `pool-(k+1)…`.
     """
     from factory.services import infra_provision
 
@@ -411,10 +446,14 @@ def seed(
             "added": [],
             "detail": "нужны " + ", ".join(infra_provision.missing(settings)),
         }
+    try:
+        first = max(1, int(start))
+    except (TypeError, ValueError):
+        first = 1
     added: list[dict[str, Any]] = []
     problems: list[str] = []
     for index in range(n):
-        project_id = f"pool-{index + 1}"
+        project_id = f"pool-{first + index}"
         try:
             result = infra_provision.provision(settings, project_id, timeout=timeout)
         except Exception as exc:  # noqa: BLE001 — провайдер не должен ронять seed
@@ -439,3 +478,126 @@ def seed(
         added.append(slot.public())
     detail = "; ".join(problems) if problems else f"в пуле новых слотов: {len(added)}"
     return {"ok": bool(added) and not problems, "added": added, "detail": detail}
+
+
+# ------------------------------------------------ zero-config пул (L89)
+
+
+_SEEDED = re.compile(r"pool-(\d+)")
+
+
+def next_index(settings: Any) -> int:
+    """Следующий номер для `pool-N`: занятые имена не переиспользуются (L89)."""
+    highest = 0
+    for slot in _read(settings):
+        for text in (slot.note, slot.project_ref, slot.slot_id):
+            match = _SEEDED.search(text or "")
+            if match:
+                highest = max(highest, int(match.group(1)))
+    return highest
+
+
+def auto_refill(settings: Any, *, timeout: float = 30.0) -> dict[str, Any]:
+    """Дозаправить пул до целевого размера — без ручных команд (L89).
+
+    Zero-config: как только у фабрики есть токены провайдера, свободные слоты
+    досоздаются сами. Отказы честные и без сети: автопул выключен флагом,
+    токенов нет, пул уже полон. `skipped=True` — это не ошибка, а «делать
+    нечего», вызывающему коду не нужно на него реагировать.
+    """
+    from factory.services import infra_provision
+
+    if not auto_enabled(settings):
+        return {
+            "ok": False,
+            "skipped": True,
+            "added": [],
+            "detail": "автопул выключен (FACTORY_INFRA_POOL_AUTO=0)",
+        }
+    if not infra_provision.configured(settings):
+        return {
+            "ok": False,
+            "skipped": True,
+            "added": [],
+            "detail": "нужны " + ", ".join(infra_provision.missing(settings)),
+        }
+    missing_slots = need(settings)
+    if missing_slots < 1:
+        return {
+            "ok": True,
+            "skipped": True,
+            "added": [],
+            "detail": f"пул полон: свободных {stats(settings)['free']} из {target_size(settings)}",
+        }
+    before = stats(settings)["total"]
+    result = seed(
+        settings,
+        missing_slots,
+        timeout=timeout,
+        start=max(1, next_index(settings) + 1),
+    )
+    grew = stats(settings)["total"] - before
+    return {
+        "ok": bool(grew),
+        "skipped": False,
+        "added": result["added"],
+        "grew": grew,
+        "detail": result["detail"] if grew else (result["detail"] or "пул не вырос"),
+    }
+
+
+def _project_alive(settings: Any, project_id: str) -> bool:
+    """Продукт ещё жив: есть его секреты в `data/infra` или каталог продукта.
+
+    Не знаем корня продуктов (`workdir_root` не задан) — считаем живым:
+    вернуть занятый слот живого продукта хуже, чем не вернуть мёртвый.
+    """
+    secrets_file = path_of(settings).with_name(f"{project_id}.json")
+    if secrets_file.is_file():
+        return True
+    root = getattr(settings, "workdir_root", None)
+    if not root:
+        return True
+    return (Path(root) / project_id).is_dir()
+
+
+def reclaim(settings: Any) -> dict[str, Any]:
+    """Вернуть в пул слоты продуктов, которых больше нет (L89).
+
+    Слот занимается продуктом навсегда, если его не вернуть: удалённый или
+    переехавший продукт держал бы доступ вечно, и пул бы «тёк». Здесь слот
+    освобождается, когда нет ни каталога продукта, ни его секретов.
+    """
+    freed: list[str] = []
+    with _lock(settings):
+        items = _read(settings)
+        changed = False
+        for index, slot in enumerate(items):
+            if slot.free or not slot.leased_by:
+                continue
+            if _project_alive(settings, slot.leased_by):
+                continue
+            items[index] = replace(slot, leased_by="", leased_at="")
+            freed.append(slot.slot_id)
+            changed = True
+        if changed:
+            _write(settings, items)
+    return {
+        "ok": True,
+        "freed": freed,
+        "detail": f"возвращено слотов: {len(freed)}" if freed else "терять нечего",
+    }
+
+
+def auto_step(settings: Any, *, timeout: float = 30.0) -> dict[str, Any]:
+    """Один самодостаточный шаг пула: вернуть брошенные слоты и дозаправить (L89)."""
+    back = reclaim(settings)
+    refill = auto_refill(settings, timeout=timeout)
+    return {
+        "ok": bool(back["ok"]) and (bool(refill["ok"]) or bool(refill.get("skipped"))),
+        "freed": back["freed"],
+        "added": refill["added"],
+        "refill": refill["detail"],
+        "reclaim": back["detail"],
+        "detail": f"{back['detail']}; {refill['detail']}",
+    }

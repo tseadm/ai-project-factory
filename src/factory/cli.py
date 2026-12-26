@@ -923,7 +923,7 @@ def worker(
 def infra_pool_status_cmd(
     as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
 ) -> None:
-    """Сколько слотов в пуле и сколько готово к выдаче прямо сейчас (L77)."""
+    """Сколько слотов в пуле и сколько готово к выдаче прямо сейчас (L77/L89)."""
     from factory.services import infra_pool
 
     settings = get_settings()
@@ -931,11 +931,20 @@ def infra_pool_status_cmd(
     if as_json:
         console.print_json(json.dumps(view, ensure_ascii=False))
         return
+    auto = "автопул вкл" if view["auto"] else "автопул выкл"
     console.print(
         f"[bold]Пул инфраструктуры[/bold]: всего {view['total']}, "
-        f"свободно {view['free']}, занято {view['leased']} — {view['path']}"
+        f"свободно {view['free']}, занято {view['leased']}, "
+        f"цель {view['target']} ({auto}) — {view['path']}"
     )
     if view["free"]:
+        return
+    if view["refillable"]:
+        # L89: zero-config — пул наполнится сам, команда нужна только для скорости.
+        console.print(
+            "[yellow]Свободных слотов нет[/yellow], но пул наполнится сам при следующем "
+            "запуске (`factory infra pool auto` — сделать это сейчас)."
+        )
         return
     console.print(
         "[yellow]Свободных слотов нет[/yellow] — продукт-приложение останется на SQLite. "
@@ -943,6 +952,29 @@ def infra_pool_status_cmd(
         "FACTORY_SUPABASE_ACCESS_TOKEN и FACTORY_SUPABASE_ORG_ID) или "
         "`factory infra pool add --db-url ...` своим доступом."
     )
+
+
+@infra_pool_app.command("auto")
+def infra_pool_auto_cmd(
+    as_json: bool = typer.Option(False, "--json", help="Машинный вывод"),
+) -> None:
+    """Обслужить пул самим: вернуть брошенные слоты и дозаправить (L89)."""
+    from factory.services import infra_pool
+
+    settings = get_settings()
+    result = infra_pool.auto_step(settings)
+    if as_json:
+        console.print_json(json.dumps(result, ensure_ascii=False))
+        return
+    for slot_id in result["freed"]:
+        console.print(f"[green]↩[/green] слот {slot_id} вернулся в пул")
+    for slot in result["added"]:
+        console.print(
+            f"[green]+[/green] слот {slot['slot_id']} ({slot['kind']}): "
+            f"{', '.join(slot['env']) or 'без переменных'}"
+        )
+    color = "green" if result["ok"] else "yellow"
+    console.print(f"[{color}]{result['detail']}[/{color}]")
 
 
 @infra_pool_app.command("seed")

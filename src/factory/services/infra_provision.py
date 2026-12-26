@@ -505,6 +505,11 @@ def ensure(
     и в сеть не ходит: повторный деплой не заводит вторую базу. Своих токенов
     нет, зато в пуле есть свободный слот — продукт получает готовый доступ
     (`status="pool"`), а не отказ.
+
+    L89: пул обслуживает себя сам — сначала возвращаются слоты продуктов,
+    которых больше нет (`reclaim`), затем пул дозаправляется до целевого
+    размера (`auto_refill`), если у фабрики есть токены провайдера. Ручных
+    команд `factory infra pool seed` больше не нужно.
     """
     record = read_record(project_dir)
     stored = stored_env(settings, project_id)
@@ -528,4 +533,16 @@ def ensure(
     pooled = _from_pool(settings, project_dir, project_id)
     if pooled is not None:
         return pooled
+    from factory.services import infra_pool
+
+    # Слоты удалённых продуктов возвращаются в пул — «всё включено» не течёт.
+    if infra_pool.reclaim(settings)["freed"]:
+        pooled = _from_pool(settings, project_dir, project_id)
+        if pooled is not None:
+            return pooled
+    # Пул пуст, зато у фабрики есть токены — дозаправляем и выдаём слот сами.
+    if infra_pool.auto_refill(settings, timeout=timeout).get("grew"):
+        pooled = _from_pool(settings, project_dir, project_id)
+        if pooled is not None:
+            return pooled
     return result
