@@ -4152,6 +4152,94 @@ python scripts/_l86_live_probe.py /tmp/l86-probe
 забирает у живых продуктов и консервативен: без корня продуктов в настройках он не возвращает ни
 одного слота.
 
+### GitHub sync и свой домен: паритет с Lovable (L90)
+
+Запрос владельца: «GitHub sync и свой домен — паритет с Lovable». Публикация в git была (фаза 3,
+`FACTORY_GIT_REMOTE_URL`), но репозиторий владелец заводил сам и токен вшивал в адрес руками, а
+своего домена у продукта не было вовсе — «Поделиться» делилось техническим адресом площадки.
+L90 закрывает оба пробела: репозиторий продукта заводится сам, домен привязывается к площадке и
+становится публичным адресом продукта.
+
+* [`github_sync.py`](src/factory/services/github_sync.py:1) — «подключить GitHub» одной командой:
+  * [`repo_name()`](src/factory/services/github_sync.py:60) берёт имя репозитория из `project_id`
+    (через `deployer.project_slug`), [`repo_push_url()`](src/factory/services/github_sync.py:74)
+    собирает адрес push (`https://x-access-token:<токен>@github.com/…`), а токен маскирует
+    `git_service.mask_credentials`;
+  * [`whoami()`](src/factory/services/github_sync.py:87) /
+    [`owner_for()`](src/factory/services/github_sync.py:109) — владелец из
+    `FACTORY_GITHUB_OWNER` главнее `GET /user`;
+  * [`ensure_repo()`](src/factory/services/github_sync.py:114) идемпотентен: репозиторий есть — не
+    создаём; 404 → `POST /user/repos` (свой аккаунт) или `/orgs/<owner>/repos` (организация);
+    422 «name already exists» → «уже есть»; сеть недоступна → причина словами, а не падение;
+  * [`sync()`](src/factory/services/github_sync.py:232) — репозиторий → `git init` (если нужно) →
+    remote с токеном → push ветки; результат
+    [`SyncResult`](src/factory/services/github_sync.py:198) несёт `repo`, `html_url`, `branch`,
+    `sha`, `created`; без `FACTORY_GITHUB_TOKEN` — `skipped` и **ни одного сетевого вызова**;
+  * [`status()`](src/factory/services/github_sync.py:278) — только `SET`/`EMPTY`, без секретов.
+* [`custom_domain.py`](src/factory/services/custom_domain.py:1) — свой домен продукта:
+  * [`normalize_domain()`](src/factory/services/custom_domain.py:41): `HTTPS://Example.COM/www/` →
+    `example.com`, порт и точка срезаются, `localhost`, IP-адреса и мусор доменом не становятся,
+    punycode годен;
+  * [`dns_records()`](src/factory/services/custom_domain.py:74): Vercel — `A @ 76.76.21.21` +
+    `CNAME www cname.vercel-dns.com`, Netlify — `ALIAS @` + `CNAME www`, Render — `A @` + `CNAME`;
+    неизвестная площадка не получает выдуманных A-записей;
+  * [`attach()`](src/factory/services/custom_domain.py:279) привязывает домен к площадке:
+    [`_vercel_attach`](src/factory/services/custom_domain.py:227) —
+    `POST /v10/projects/<id>/domains` (409 = «уже привязан»),
+    [`_netlify_attach`](src/factory/services/custom_domain.py:249) —
+    `POST /sites/<site_id>/domains` через
+    [`Deployer.netlify_site_id()`](src/factory/services/deployer.py:1665). Нет токена площадки —
+    **dry-run**: DNS-план есть, вызова в сеть нет;
+  * привязанный домен живёт в `data/domains.json` (`FACTORY_DOMAINS_PATH`) и отдаётся
+    [`url()`](src/factory/services/custom_domain.py:178),
+    [`get()`](src/factory/services/custom_domain.py:161),
+    [`records()`](src/factory/services/custom_domain.py:184),
+    [`status()`](src/factory/services/custom_domain.py:354);
+    [`detach()`](src/factory/services/custom_domain.py:343) забывает домен в фабрике.
+* [`share.py`](src/factory/services/share.py:64): новый вид адреса `domain` —
+  [`address()`](src/factory/services/share.py:182) и
+  [`share_data()`](src/factory/services/share.py:262) принимают `custom_url` и ставят его **выше**
+  живого деплоя: «Поделиться» делится своим доменом, а не `*.netlify.app` (только `https://`;
+  `http://` и `javascript:` доменом не становятся).
+* [`app.py`](src/factory/web/app.py:1648): `GET /api/github/status`, `POST /api/github/sync`
+  (плохой `project_id` → 400), `GET /api/domains/<id>`, `POST /api/domains`; свой домен
+  подставляется в `/api/share/<id>`, `/api/quickstart/<id>` (поле `custom_domain`), витрину и
+  `_public_address`.
+* [`cli.py`](src/factory/cli.py:70): `factory github status|sync PROJECT [--name]
+  [--private/--public] [--branch] [--json]` и `factory domain status [PROJECT]|attach PROJECT
+  DOMAIN [--platform] [--target] [--json]`.
+* [`index.html`](src/factory/web/static/index.html:489): карточка «GitHub and your own domain
+  (L90)» с кнопками `github-sync` и `domain-attach`; DNS-план печатается рядом.
+
+```bash
+# живой пробник: git push в локальный bare, привязка домена, адрес и настоящий uvicorn
+.venv/bin/python scripts/_l90_live_probe.py
+```
+
+```json
+{
+  "ok": true,
+  "phases": {
+    "github": {"skipped_without_token": true, "first_repo": "octo/real-90", "first_branch": "main",
+               "first_sha": "293e0868e73c", "bare_has_commit": true,
+               "pushed_files": ["index.html"], "second_created": false,
+               "token_not_in_result": true},
+    "domain": {"normalized": "shop.example.com", "dry_run": true, "dry_dns_names": ["@", "www"],
+               "attach_ok": true, "attach_url": "https://shop.example.com",
+               "attach_platform": "vercel", "again_attached": false},
+    "address": {"own_kind": "domain", "http_kind": "live", "script_kind": "live"},
+    "server": {"share_url": "https://shop.example.com", "share_kind": "domain",
+               "post_dry_run": true, "sync_skipped": true, "secret_free": true}
+  }
+}
+```
+
+Честные границы: `github_sync` не коммитит за продукт (пушит то, что уже закоммитил конвейер) и не
+открывает pull request; права токена заранее не проверяются — GitHub ответит 401/403, и это
+попадёт в `detail`. Домен привязывается только к Vercel и Netlify (`render` честно отвечает
+«площадка не умеет привязывать домены»); `detach` забывает домен в фабрике, но не удаляет его на
+площадке. DNS-записи — план, а не факт: пока владелец не вставил их в свой DNS, домен не откроется.
+
 ## Тесты
 
 ```bash
@@ -4160,7 +4248,7 @@ pytest
 
 Тесты герметичны: [`tests/conftest.py`](tests/conftest.py) на время сессии отключает чтение `.env`, поэтому значения приходят только из `os.environ`, который выставляют сами тесты. Рабочие ключи 2GIS/Yelp и включённый живой поиск в `.env` владельца на прогон не влияют.
 
-Покрыто (2994 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
+Покрыто (3086 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
 
 Изоляция арендаторов — не только файловая (L29): [`tests/test_tenant_isolation.py`](tests/test_tenant_isolation.py) — у гейта и у потока теперь есть владелец, чужой гейт не читается, не решается и не разблокирует действие, чужой поток не читается и не запускается (`PermissionDenied` + `tenant.access_denied` в аудите), глобальный процесс не читает записи тенанта, а `Settings(tenant_id=…)` уводит в `data/tenants/<slug>/` ещё и журнал отправок, каталог деплоя и снапшоты Notion.
 
@@ -4893,6 +4981,8 @@ narrow-полей. Живой пробник — [`scripts/_l85_live_probe.py`](
 Адрес и «Поделиться» (L88): [`tests/test_share.py`](tests/test_share.py) — `host_of()` разбирает схему, порт, путь и IPv6 в скобках; `is_local_host()` считает локальными `localhost`, петлю `127.*`, `::1`, `0.0.0.0`, `*.local`/`*.localhost` и любое имя без точки (`testserver`, `factory`), а публичный домен — нет; `normalize_base()` поднимает публичный домен до `https`, оставляет локальный `http`, слушает `X-Forwarded-Proto` и отвергает `javascript:` и длинный мусор; `base_from_request()` ставит `X-Forwarded-*` главнее прямых заголовков, а `public_base()` — `FACTORY_PUBLIC_URL` главнее обоих; `address()` идёт в порядке деплой → превью → витрина → черновик → ничего, не берёт `javascript:` в живые адреса, не отдаёт адреса без базы и отвергает небезопасный `project_id`; `channel_links()` собирает все четыре площадки (Telegram, X, WhatsApp, ВК) и для релиза в свете ведёт ссылку через `/r/<id>?c=<площадка>`; `share_data()` отдаёт `public_url`, `kind`, `short_url` (только релизу в свете), `canonical`, `https`, `links`/`link_list` и `text` из заголовка и описания с обрезкой до `TEXT_LIMIT`, а черновик и пустой каталог дают `None`; `block_html()` несёт маркер `<!-- ai-factory:share -->`, инлайновые стили, четыре ссылки и адрес текстом, но ни одного `<script>` и ни одной ссылки не-http; витрина вставляет блок перед футером, а без релиза не отдаёт его вовсе; веб-слой: `/api/share/<id>` публичен без API-ключа, отдаёт `preview` для собранного продукта и `showcase` с короткой ссылкой для релиза в свете, 404 на черновик, на пустой каталог и на `../etc`; заголовки `X-Forwarded-Proto: https` + `X-Forwarded-Host` дают `https://…`; `/api/quickstart/<id>` несёт `public_url` и `share`; витрина `/p/<id>` показывает блок и считает `canonical` по той же нормализованной базе.
 
 Пул инфраструктуры сам себя обслуживает (L89): [`tests/test_infra_pool_auto.py`](tests/test_infra_pool_auto.py) — автопул включён по умолчанию, `FACTORY_INFRA_POOL_AUTO=0` его выключает, цель `infra_pool_size` зажимается в 0…200 и переживает мусор (`"7"`, `"мусор"`, `None`); `need()` считает только свободные слоты, занятый не в счёт; `status()` несёт `auto`, `target`, `need`, `refillable` (без токенов — `False`, с выключенным флагом — тоже); `seed(start=…)` заводит `pool-N` с нужного номера, `next_index()` считает следующий и не трогает занятые имена; `auto_refill()` без токенов и при выключенном флаге возвращает `skipped` и **не ходит в сеть** (провайдер-двойник, который падает при вызове), наполняет пул до цели, досоздаёт только недостающее, останавливается на первом отказе провайдера и не зацикливается; `reclaim()` возвращает слот удалённого продукта, но оставляет слот живого (каталог продукта или его секреты на диске), консервативен без `workdir_root` и молчит на пустом пуле; `auto_step()` делает оба шага за раз; `ensure()` при пустом пуле и токенах сам наполняет пул и выдаёт слот (`status="pool"`, в пуле четыре слота), не дозаправляется при выключенном флаге, не ходит в сеть без токенов и сначала возвращает брошенный слот; `/api/config` показывает `auto`/`target`/`need`/`refillable`, SPA выводит `auto` и `target`; CLI — `infra pool status` с целью и автопулом, `infra pool auto` без токенов честный, `--json` отдаёт `freed` и `added`.
+
+GitHub sync и свой домен (L90): [`tests/test_github_sync.py`](tests/test_github_sync.py) — имя репозитория из `project_id` и адрес push без токена и с токеном (`x-access-token`, токен только в заголовках API и в маскируемом адресе remote), `whoami`/`owner_for` (владелец из настроек главнее `GET /user`), `ensure_repo` (есть → не создаём; 404 → `POST /user/repos` или `/orgs/<owner>/repos`; 422 «already exists» → «уже есть»; 401 и мёртвая сеть → честный `ok=False` словами), `sync` без токена — `skipped` и ни одного сетевого вызова, успешный sync идёт через `GitService` (init → remote → push) и отдаёт `repo`/`html_url`/`sha`/`branch`, ошибка push — `ok=False`, а не «молча уехало»; `status` без секретов (`SET`/`EMPTY`); веб: `/api/github/status`, `POST /api/github/sync`, плохой `project_id` → 400; SPA-кнопка `data-action="github-sync"`. [`tests/test_custom_domain.py`](tests/test_custom_domain.py) — `normalize_domain()` (`HTTPS://Example.COM/www/?x=1` → `example.com`, порт и точка срезаются, `localhost`/`*.localhost`, IP-адреса, `user@host` и мусор отвергаются, punycode годен, метка не начинается и не кончается дефисом); `dns_records()` для Vercel (`A @ 76.76.21.21` + `CNAME www cname.vercel-dns.com`), Netlify (`ALIAS @` + `CNAME www`), Render (`A @ 216.24.57.1` + `CNAME` на target) и неизвестной площадки (без выдуманных A-записей); `platform_for()` (явная площадка главнее токенов, Vercel раньше Netlify); `attach()` без токена — dry-run с DNS-планом и без сети, успех Vercel-двойника → `ok`, запись в `domains.json` и `url()` = `https://домен`, 409 = «уже привязан», 500 и `ConnectError` — `ok=False` без записи, токен уходит только в заголовок; Netlify — через `Deployer.netlify_site_id()` (пустой site_id → домен не привязан, «exists» → уже привязан, 403 → отказ), `render` честно говорит «площадка не умеет привязывать домены»; `detach`, `get`/`url`/`records`/`status` (без секретов, битый файл — пустой склад); свой домен — публичный адрес продукта (`share.address` ставит `domain` выше `live`, но `http://` и `javascript:` доменом не становятся; `share_data` отдаёт `kind="domain"`); веб: `GET /api/domains/<id>`, `POST /api/domains` (dry-run с `@`/`www`), свой домен в `/api/share/<id>` и полем `custom_domain` в `/api/quickstart/<id>`; CLI `domain status` и `domain attach` (dry-run печатает DNS и отдаётся `--json`); SPA-кнопка `data-action="domain-attach"`.
 
 ## Дорожная карта (из спецификации)
 
@@ -5845,6 +5935,31 @@ v0, Base44), но их взлёт сделан не глубиной кода, �
   `/api/config` показывает `auto=true target=2 need=2`. Честные границы: без токенов Supabase
   автопул молчит и продукт остаётся на SQLite (как до L77); хостинг продукта — L90.
   [Раздел](#пул-инфраструктуры-сам-себя-обслуживает-zero-config-по-умолчанию-l89)
+
+- [x] **L90 (P0) — GitHub sync и свой домен (паритет с Lovable).**
+  Запрос владельца: «GitHub sync и свой домен — паритет с Lovable».
+  Сделано: `github_sync.py` — `ensure_repo()` находит репозиторий по имени продукта и создаёт
+  его только при отсутствии (`POST /user/repos` или `/orgs/<owner>/repos`, 422 «already exists»
+  → «уже есть»), `sync()` делает `git init` → remote с токеном (`x-access-token`, маскируется
+  `mask_credentials`) → push ветки и отдаёт `repo`/`html_url`/`branch`/`sha`; без
+  `FACTORY_GITHUB_TOKEN` — `skipped` и ни одного сетевого вызова; `status()` — только
+  `SET`/`EMPTY`. `custom_domain.py` — `normalize_domain()` (схема, путь, порт срезаются;
+  `localhost`/IP/мусор отвергаются), `dns_records()` по площадкам (Vercel, Netlify, Render),
+  `attach()` (Vercel `POST /v10/projects/<id>/domains`, Netlify `POST /sites/<site_id>/domains`
+  через `Deployer.netlify_site_id()`; без токена — dry-run с DNS-планом), хранение в
+  `data/domains.json`, `detach()`. Свой домен (`KIND_DOMAIN = "domain"`) стал публичным адресом
+  продукта в `share.address`/`share_data` — выше живого деплоя, только `https://`. Веб:
+  `GET /api/github/status`, `POST /api/github/sync`, `GET /api/domains/<id>`, `POST /api/domains`,
+  домен в `/api/share/<id>` и `custom_domain` в `/api/quickstart/<id>`; CLI `factory github
+  status|sync` и `factory domain status|attach`; SPA-карточка «GitHub and your own domain (L90)».
+  Живой пробник: настоящий `git push` в локальный bare-репозиторий (коммит в bare совпадает с
+  `sha` результата, повторный sync не создаёт репозиторий заново), привязка домена к
+  Vercel-двойнику, dry-run с DNS-планом, `/api/share` отдаёт свой домен (`kind=domain`).
+  Честные границы: коммитов за продукт `github_sync` не делает и pull request не открывает;
+  права токена заранее не проверяются (401/403 попадают в `detail`); домен привязывается
+  только к Vercel и Netlify, `detach` не удаляет его на площадке, DNS-записи — план для
+  владельца, а не факт.
+  [Раздел](#github-sync-и-свой-домен-паритет-с-lovable-l90)
 
 ## API для разработчиков
 
