@@ -518,6 +518,19 @@
         </div>
 
         <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Data & rules — drag a field, get a route (L93)</h3>
+          <div class="form-grid">
+            <label class="field">Project
+              <input id="be-project" placeholder="qs-5e19fb9f">
+            </label>
+            <div class="row" style="gap:12px;flex-wrap:wrap;align-items:center">
+              <button class="primary" data-action="be-open">Open data & rules</button>
+              <span class="muted">Tables, fields, access rules and API routes — generated code and product tests before anything ships.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
           <h3><span class="dot"></span>Start a thread</h3>
           <div class="form-grid">
             <label class="field">Thread ID
@@ -1929,6 +1942,16 @@ function openVisualEditor() {
   window.open("/edit/" + encodeURIComponent(project), "_blank");
 }
 
+/* Data & rules (L93): the same drag-and-drop idea one layer deeper — tables,
+   fields, access rules and the API routes generated for them. The page posts
+   operations to /api/backend/apply; if the product's own tests were green and
+   turn red after an edit, the turn is reverted. */
+function openBackendEditor() {
+  const project = (document.getElementById("be-project").value || "").trim();
+  if (!project) { toast("Project id is required", "error"); return; }
+  window.open("/edit/" + encodeURIComponent(project) + "/backend", "_blank");
+}
+
 async function pollJob(jobId) {
   for (let i = 0; i < 240; i++) {
     await new Promise(r => setTimeout(r, 1500));
@@ -2116,6 +2139,7 @@ document.addEventListener("click", (ev) => {
   else if (a === "chat-edit") runChatEdit();
   else if (a === "chat-revert") revertChatEdit();
   else if (a === "ve-open") openVisualEditor();
+  else if (a === "be-open") openBackendEditor();
   else if (a === "github-sync") runGithubSync();
   else if (a === "domain-attach") runDomainAttach();
   else if (a === "run-thread") runThread();

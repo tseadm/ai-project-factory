@@ -35,7 +35,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from factory.services import quickstart
+from factory.services import api_wiring, import_audit, quickstart
 from factory.services.code_validation import validate_text
 from factory.services.dom_wiring import check_wiring
 from factory.services.file_plan import clean_relative_path
@@ -61,8 +61,16 @@ MAX_STORED_DIFF = 4000
 
 #: Что правим словами: только текст продукта. Бинарники и `.json` — нет.
 _TEXT_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".mjs", ".svg", ".txt"})
+#: Код продукта (L93): бэкенд открыт для правок, но только с проверками —
+#: синтаксис, отсутствующие имена импортов и связность «скрипт ↔ API».
+_PY_SUFFIXES = frozenset({".py"})
+#: Всё, что вообще можно править: фронт и код бэкенда.
+_EDITABLE_SUFFIXES = _TEXT_SUFFIXES | _PY_SUFFIXES
 #: Каталоги, в которые правка не заходит (зависимости, кеши, служебное).
-_SKIP_DIRS = frozenset({"node_modules", "__pycache__", "migrations", ".git", "state"})
+_SKIP_DIRS = frozenset({
+    "node_modules", "__pycache__", "migrations", ".git", "state",
+    "venv", "env", "dist", "build",
+})
 
 
 class FileEdit(BaseModel):
@@ -139,7 +147,12 @@ def _read(path: Path, limit: int = 0) -> str:
 
 
 def is_editable(rel: str) -> bool:
-    """Можно ли править этот путь: статика продукта, без служебного и скрытого."""
+    """Можно ли править этот путь: статика и код продукта, без служебного.
+
+    С L93 под правки попадает и Python-код бэкенда (`app/db.py`, роуты) —
+    за него отвечают проверки `run_checks`: синтаксис, имена импортов и
+    связность вызовов API с роутами.
+    """
     parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p]
     if not parts or any(p.startswith(".") for p in parts):
         return False
@@ -147,7 +160,7 @@ def is_editable(rel: str) -> bool:
         return False
     if parts[-1] in quickstart.PREVIEW_DENY_NAMES:
         return False
-    return Path(parts[-1]).suffix.lower() in _TEXT_SUFFIXES
+    return Path(parts[-1]).suffix.lower() in _EDITABLE_SUFFIXES
 
 
 def product_files(workdir: Path | str, limit: int = MAX_FILES_READ) -> list[str]:
@@ -315,24 +328,33 @@ def apply_edits(
 
 
 def run_checks(workdir: Path | str, paths: Iterable[str]) -> tuple[list[str], list[str]]:
-    """Проверки сразу после правки: формат файлов и связность JS с разметкой.
+    """Проверки сразу после правки: формат, имена импортов и связность.
 
-    Это тот же набор, что у верификатора (L80/L81), только здесь он ловит
-    ошибку в момент правки, а не через десять минут на вердикте.
+    Это тот же набор, что у верификатора (L80/L81/L93), только здесь он ловит
+    ошибку в момент правки, а не через десять минут на вердикте: разметка и
+    скрипты сверяются по id и селекторам, Python-код — по именам импортов, а
+    вызовы `fetch("/api/…")` — по роутам бэкенда.
     """
     root = Path(workdir)
+    rels = [str(rel) for rel in paths]
     errors: list[str] = []
-    for rel in paths:
+    for rel in rels:
         path = root / rel
         if not path.is_file():
             continue
         errors.extend(f"{rel}: {err}" for err in validate_text(rel, _read(path)))
+    py_paths = {rel for rel in rels if Path(rel).suffix.lower() in _PY_SUFFIXES}
+    if py_paths:
+        for gap in import_audit.missing_imports(root):
+            if gap.split(" -> ", 1)[0] in py_paths:
+                errors.append(gap)
     report = check_wiring(root)
     wiring = [f"id без разметки: {name}" for name in sorted(report.missing)[:10]]
     wiring.extend(
         f"селектор без разметки: {name}" for name in sorted(report.selectors_missing)[:10]
     )
     wiring.extend(f"битая ссылка на файл: {name}" for name in sorted(report.broken)[:10])
+    wiring.extend(api_wiring.as_lines(api_wiring.check_api_wiring(root)))
     return errors, wiring
 
 

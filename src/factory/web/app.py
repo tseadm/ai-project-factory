@@ -1528,6 +1528,57 @@ def visual_edit_page(project_id: str, request: Request) -> HTMLResponse:
     return HTMLResponse(ve.page(s.workdir_root, project_id))
 
 
+# ---------------------------------------------------------------------------
+# L93: конструктор данных и правил — перетащить поле → роут → превью
+# ---------------------------------------------------------------------------
+
+class BackendApplyRequest(BaseModel):
+    """Пачка операций конструктора данных над схемой и роутами продукта (L93)."""
+
+    project_id: str = Field(min_length=1, max_length=120)
+    ops: list[dict] = Field(default_factory=list, max_length=16)
+    deploy: bool = False
+
+
+@app.get("/api/backend/{project_id}")
+def backend_outline_endpoint(project_id: str, request: Request) -> dict:
+    """Таблицы, доступ и связность API продукта для панели «Данные и правила» (L93).
+
+    Только чтение: схема разбирается детерминированным парсером, модель не нужна.
+    """
+    from factory.services import backend_edit as be
+
+    s = settings_for(request)
+    return be.outline_payload(s.workdir_root, project_id)
+
+
+@app.post("/api/backend/apply")
+def backend_apply_endpoint(req: BackendApplyRequest, request: Request) -> dict:
+    """Применить операции конструктора данных: схема → роуты → тесты продукта (L93).
+
+    Идёт тем же путём, что чат-правки L82 (`apply_edits`, `run_checks`, `deploy_now`,
+    история и откат). Если тесты продукта были зелёными и упали после правки — ход
+    отменяется автоматически.
+    """
+    from factory.services import backend_edit as be
+
+    s = settings_for(request)
+    result = be.apply_ops(
+        s.workdir_root, req.project_id, req.ops,
+        deploy=req.deploy, settings=s,
+    )
+    return result.model_dump()
+
+
+@app.get("/edit/{project_id}/backend", response_class=HTMLResponse)
+def backend_edit_page(project_id: str, request: Request) -> HTMLResponse:
+    """Страница «Данные и правила»: таблицы, поля, роуты и применение пачкой (L93)."""
+    from factory.services import backend_edit as be
+
+    s = settings_for(request)
+    return HTMLResponse(be.page(s.workdir_root, project_id))
+
+
 @app.get("/api/metrics")
 def api_metrics_view() -> dict:
     """Латентность и коды ответов по эндпоинтам (in-memory, для диагностики)."""

@@ -105,9 +105,12 @@ def test_only_product_static_is_editable():
     assert is_editable("index.html") is True
     assert is_editable("js/app.js") is True
     assert is_editable("style.css") is True
+    # L93: код продукта тоже правится — бэкенд больше не «за кадром».
+    assert is_editable("app/db.py") is True
+    assert is_editable("app.py") is True
     for bad in (
-        "", "state.json", "netlify.toml", "README.md", "app.py", "logo.png",
-        "node_modules/x.js", ".git/config", "state/chat.json",
+        "", "state.json", "netlify.toml", "README.md", "logo.png",
+        "node_modules/x.js", ".git/config", "state/chat.json", "venv/lib/x.py",
     ):
         assert is_editable(bad) is False, bad
 
