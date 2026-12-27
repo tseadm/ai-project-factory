@@ -17,6 +17,10 @@ data/
 .env.real
 .env.*.local
 
+# Локальное состояние деплой-CLI (витрина и стенд L102)
+.netlify/
+.vercel/
+
 # IDE / OS
 .idea/
 .vscode/
