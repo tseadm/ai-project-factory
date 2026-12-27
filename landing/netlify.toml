@@ -1,0 +1,10 @@
+# Статический лендинг фабрики (L102). Деплой: `netlify deploy --prod --dir landing`
+[build]
+  publish = "."
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    X-Frame-Options = "SAMEORIGIN"

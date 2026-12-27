@@ -1,0 +1,31 @@
+# Что НЕ уезжает в сборку демо-стенда на Vercel.
+# Главное: секреты окружения (`.env`, `.env.real`) не должны попадать в бандл
+# функции — даже как файлы. Образец без значений оставляем для читателя.
+.git
+.env
+.env.real
+.env.*.local
+!/.env.example
+
+# Локальные данные фабрики и мусор прогонов
+data
+.smoke
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+
+# Тесты, пробники, отчёты и метаданные репозитория — не нужны в рантайме
+tests
+scripts
+.vercel
+.github
+Makefile
+compose.yaml
+Dockerfile
+.dockerignore
+.python-version
+README.md
+SPEC.md

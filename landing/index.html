@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Project Factory — фабрика, которая доводит идею до релиза</title>
+<meta name="description" content="Автономная фабрика продуктов: идея → рынок → план → код → приёмка макета → релиз → промо → метрики. Гейты как код: вы решаете, что подтверждает ИИ, а что только вы.">
+<meta property="og:title" content="AI Project Factory — фабрика, которая доводит идею до релиза">
+<meta property="og:description" content="101 итерация, 3678 тестов, 14 этапов конвейера. Гейты как код и выборочный пилот ИИ.">
+<meta property="og:type" content="website">
+<style>
+  :root{
+    --bg:#070b14; --bg2:#0d1424; --card:#111a2e; --line:#1f2b45;
+    --text:#e8eefc; --muted:#93a3c0; --accent:#4f8cff; --accent2:#22d3ee;
+    --ok:#34d399; --warn:#fbbf24; --bad:#f87171;
+    --radius:14px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:radial-gradient(1200px 600px at 15% -10%, #14213d 0%, transparent 60%),
+               radial-gradient(900px 500px at 90% 0%, #0b2b33 0%, transparent 55%),
+               var(--bg);
+    color:var(--text);
+    font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+  header.nav{display:flex;align-items:center;justify-content:space-between;padding:22px 0}
+  .logo{display:flex;gap:10px;align-items:center;font-weight:700;letter-spacing:.2px}
+  .logo .mark{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:inline-block}
+  .nav-links{display:flex;gap:18px;align-items:center;font-size:14px}
+  .btn{display:inline-block;padding:11px 18px;border-radius:11px;font-weight:600;border:1px solid var(--line);color:var(--text);background:#101a2e}
+  .btn.primary{background:linear-gradient(135deg,var(--accent),#2f6fe4);border-color:transparent;color:#fff}
+  .btn:hover{text-decoration:none;border-color:#2b3d61}
+  .hero{padding:56px 0 22px}
+  .badge{display:inline-flex;gap:8px;align-items:center;font-size:13px;color:var(--muted);
+    border:1px solid var(--line);border-radius:999px;padding:6px 12px;background:#0c1425}
+  h1{font-size:clamp(32px,5.2vw,54px);line-height:1.1;margin:18px 0 14px;letter-spacing:-.5px}
+  h1 .grad{background:linear-gradient(120deg,#8ab4ff,#67e8f9);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .lead{font-size:clamp(16px,2.1vw,20px);color:#c3d0e8;max-width:760px}
+  .lead-en{color:var(--muted);font-size:14px;max-width:760px;margin-top:10px}
+  .cta{display:flex;gap:12px;flex-wrap:wrap;margin:26px 0 8px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:34px 0 10px}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:16px}
+  .stat b{display:block;font-size:26px;line-height:1.1}
+  .stat span{color:var(--muted);font-size:13px}
+  section{padding:44px 0}
+  h2{font-size:clamp(22px,3vw,30px);margin:0 0 8px;letter-spacing:-.3px}
+  .sub{color:var(--muted);max-width:800px;margin:0 0 22px}
+  .grid{display:grid;gap:14px}
+  .g2{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+  .g3{grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px}
+  .card h3{margin:0 0 8px;font-size:17px}
+  .card p{margin:0;color:#b9c6dd;font-size:14.5px}
+  .pill{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:2px 9px;display:inline-block;margin-bottom:8px}
+  .pipe{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 18px}
+  .pipe span{background:#0e1729;border:1px solid var(--line);border-radius:10px;padding:7px 11px;font-size:13.5px;color:#cbd7ee}
+  .pipe span.hot{border-color:#2f5f9e;background:#0e1d33;color:#bcd4ff}
+  table{width:100%;border-collapse:collapse;font-size:14px;margin-top:6px}
+  th,td{border-bottom:1px solid var(--line);padding:11px 10px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:600}
+  .yes{color:var(--ok)} .no{color:var(--bad)} .part{color:var(--warn)}
+  pre{background:#0a1120;border:1px solid var(--line);border-radius:var(--radius);padding:16px;overflow:auto;font-size:13.5px;color:#cfe0ff}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  ul.clean{list-style:none;padding:0;margin:0}
+  ul.clean li{padding-left:24px;position:relative;margin:8px 0;color:#b9c6dd}
+  ul.clean li:before{content:"→";position:absolute;left:0;color:var(--accent)}
+  ul.warn li:before{content:"✕";color:var(--bad)}
+  .quote{border-left:3px solid var(--accent);padding:12px 16px;background:#0c1526;border-radius:0 var(--radius) var(--radius) 0;color:#c3d0e8}
+  footer{border-top:1px solid var(--line);padding:28px 0 50px;color:var(--muted);font-size:14px}
+  .foot-row{display:flex;gap:16px;flex-wrap:wrap;justify-content:space-between;align-items:center}
+  @media (max-width:640px){
+    .nav-links{display:none}
+    .stat b{font-size:22px}
+    th:nth-child(2),td:nth-child(2){display:none}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="nav">
+    <div class="logo"><span class="mark"></span> AI Project Factory</div>
+    <nav class="nav-links">
+      <a href="#how">Как работает</a>
+      <a href="#diff">Чем отличается</a>
+      <a href="#try">Как запустить</a>
+      <a href="#limits">Границы</a>
+      <a class="btn primary" href="#access">Запросить доступ</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <span class="badge">v1.0 · 101 итерация · 3678 автотестов · 31 живой пробник</span>
+    <h1>Фабрика, которая доводит идею <span class="grad">до релиза</span>, а не до лендинга</h1>
+    <p class="lead">
+      Опишите продукт одной фразой. Дальше — проверка рынка, план, код, приёмка макета,
+      релиз, промо и метрики. Гейты — как код: вы заранее решаете, какие решения
+      подтверждает ИИ, а какие только вы.
+    </p>
+    <p class="lead-en">
+      An autonomous product factory: idea → market check → plan → code → design contract →
+      release → growth → metrics. Human-in-the-loop gates as code, with a selective AI pilot.
+    </p>
+    <div class="cta">
+      <a class="btn primary" href="#access">Запросить доступ к исходникам</a>
+      <a class="btn" href="demo/design-preview.html">Посмотреть реальный макет из прогона</a>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><b>14</b><span>этапов конвейера</span></div>
+      <div class="stat"><b>3678</b><span>автотестов, зелёные в CI</span></div>
+      <div class="stat"><b>88</b><span>сервисов в ядре</span></div>
+      <div class="stat"><b>101</b><span>HTTP-маршрут</span></div>
+      <div class="stat"><b>8</b><span>типов гейтов</span></div>
+      <div class="stat"><b>31</b><span>живой пробник</span></div>
+    </div>
+  </section>
+
+  <section id="how">
+    <h2>Как это работает</h2>
+    <p class="sub">Один прогон — от фразы до метрик. Каждый этап оставляет артефакт, который можно проверить.</p>
+    <div class="pipe">
+      <span class="hot">ideation</span><span class="hot">pitch</span><span>design</span>
+      <span>planning</span><span class="hot">execution</span><span>qa</span>
+      <span>verification</span><span>ops</span><span>growth</span>
+      <span>publish</span><span class="hot">release</span><span>reporting</span>
+      <span>feedback</span><span>strategy</span>
+    </div>
+    <div class="grid g3">
+      <div class="card">
+        <span class="pill">вход</span>
+        <h3>Одна фраза — и набросок</h3>
+        <p>Суть, для кого, что человек получает и в чём выгода — человеческими словами за секунды.
+           Не «сгенерированный README», а объяснение для заказчика.</p>
+      </div>
+      <div class="card">
+        <span class="pill">ядро</span>
+        <h3>Детерминированные проверки</h3>
+        <p>Валидация плана, связность HTML↔JS, селекторы, приёмка макета по контракту
+           (Design Contract Enforcer). ИИ предлагает — проверяет код, а не вторая галлюцинация.</p>
+      </div>
+      <div class="card">
+        <span class="pill">петля</span>
+        <h3>Скриншот → дифф → фикс</h3>
+        <p>Собственный браузерный цикл: снимаем страницу, сравниваем с эталоном,
+           находим регресс, чиним. Плюс живой dev-сервер с перезагрузкой и git-таймлайном.</p>
+      </div>
+      <div class="card">
+        <span class="pill">IDE</span>
+        <h3>IDE и агент внутри неё</h3>
+        <p>Дерево файлов, редактор, проверки, git-панель. Агент правит словами:
+           план правок → запись только через IDE → проверки до/после → откат при регрессии.</p>
+      </div>
+      <div class="card">
+        <span class="pill">данные</span>
+        <h3>Консоль данных и политики</h3>
+        <p>Таблицы, строки, миграция колонки. Политики доступа <code>public/owner/service/nobody</code>
+           описаны в файле, а не в облачной панели, и превращаются в guard-код продукта.</p>
+      </div>
+      <div class="card">
+        <span class="pill">контроль</span>
+        <h3>Гейты как код</h3>
+        <p>Идея, деньги, публичные коммуникации, хостинг, изменения продукта.
+           Решение — файл с аудитом: кто подтвердил, почему, в каком проекте.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="diff">
+    <h2>Чем отличается</h2>
+    <p class="sub">
+      Ниже — честное сравнение с тем, что люди обычно пробуют первым. Да, часть строк
+      в нашу пользу; часть — нет, и это написано прямо.
+    </p>
+    <table>
+      <thead>
+        <tr><th>Возможность</th><th>Обычный способ</th><th>Фабрика</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Идея → приложение</td>
+          <td><span class="part">да, промптом</span></td>
+          <td><span class="yes">да, 14 этапов с артефактами</span></td>
+        </tr>
+        <tr>
+          <td>Агент внутри IDE</td>
+          <td><span class="part">есть у редакторов</span></td>
+          <td><span class="yes">есть: правка → проверки → откат</span></td>
+        </tr>
+        <tr>
+          <td>Живой превью и HMR</td>
+          <td><span class="yes">есть</span></td>
+          <td><span class="yes">есть: dev-сервер, git-таймлайн</span></td>
+        </tr>
+        <tr>
+          <td>Визуальная регрессия</td>
+          <td><span class="no">редко</span></td>
+          <td><span class="yes">есть: скриншот → дифф → фикс</span></td>
+        </tr>
+        <tr>
+          <td>Консоль данных + политики</td>
+          <td><span class="part">да, как managed-сервис</span></td>
+          <td><span class="part">да, но как код продукта; managed-облака нет</span></td>
+        </tr>
+        <tr>
+          <td>Право решать, что подтверждает ИИ</td>
+          <td><span class="no">обычно нет</span></td>
+          <td><span class="yes">да: выборочный пилот по каждому гейту</span></td>
+        </tr>
+        <tr>
+          <td>Публичные коммуникации через ИИ</td>
+          <td><span class="no">никак не ограничено</span></td>
+          <td><span class="yes">запрещено на уровне кода, всегда человек</span></td>
+        </tr>
+        <tr>
+          <td>Что после релиза</td>
+          <td><span class="no">заканчивается</span></td>
+          <td><span class="yes">проспектинг, промо, метрики, новая стратегия</span></td>
+        </tr>
+        <tr>
+          <td>Проверяемость «мы это умеем»</td>
+          <td><span class="no">на слово</span></td>
+          <td><span class="yes">3678 тестов + живой пробник на каждый слой</span></td>
+        </tr>
+        <tr>
+          <td>Managed-хостинг с нуля</td>
+          <td><span class="yes">да</span></td>
+          <td><span class="no">нет: деплой продукта — наружу, к провайдеру</span></td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="quote" style="margin-top:18px">
+      Ключевая разница не в «кто больше умеет», а в том, что фабрика <b>не просит доверия на веру</b>:
+      каждое утверждение подтверждается тестом или пробником, а спорные решения остаются у человека.
+    </div>
+  </section>
+
+  <section id="try">
+    <h2>Как запустить у себя</h2>
+    <p class="sub">Локально, без облака и без чужих аккаунтов. LLM-провайдер — любой OpenAI-совместимый, включая локальную Ollama.</p>
+<pre><code># 1. забрать репозиторий и поставить окружение
+git clone <адрес выдаётся по запросу> ai-project-factory
+cd ai-project-factory
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]"
+cp .env.example .env            # ключи провайдера — по желанию
+
+# 2. один клик: суть, выгоды, черновик и панель «что осталось»
+factory oneclick "сервис бронирования теннисных кортов с оплатой онлайн"
+
+# 3. полный прогон или дашборд
+factory run --idea "тот же продукт" --thread my-first
+factory web                      # http://127.0.0.1:8000
+
+# 4. кто что подтверждает — политика пилота
+factory pilot my-first --all                  # ИИ решает всё, что ему можно
+factory pilot my-first --human spend_approval # деньги — только человек
+
+# 5. проверить, что всё правда
+python -m pytest -q              # 3678 тестов
+python scripts/_l101_live_probe.py</code></pre>
+    <p class="sub" style="margin-top:14px">
+      Публичного SaaS-стенда пока нет: демо-прогон требует вашего ключа модели и вашего
+      хранилища. Это осознанное решение — фабрика работает на вашей машине и пишет только
+      туда, куда вы сказали.
+    </p>
+  </section>
+
+  <section id="limits">
+    <h2>Честные границы</h2>
+    <p class="sub">То, чего фабрика не делает — чтобы не тратить ваше время.</p>
+    <ul class="clean warn">
+      <li>Не заменяет managed-облако: база, вход и платежи генерируются как каркас приложения, а не как хостинг с репликами и бэкапами.</li>
+      <li>Не сильнее Cursor в глубине модели: агент упирается в качество выбранной вами модели.</li>
+      <li>Не публикует от вашего имени: пост в соцсети, письмо лиду, платёж и деплой — только через подтверждённый гейт.</li>
+      <li>Не прячет ошибки: если проверка не выполнена, статус так и написано — <code>skipped</code>, а не «зелено».</li>
+      <li>Не работает «сама по себе в интернете»: это инструмент на вашей машине, а не сетевой сервис.</li>
+    </ul>
+  </section>
+
+  <section id="access">
+    <h2>Запросить доступ</h2>
+    <p class="sub">
+      Исходники приватные. Напишите письмо — верну доступ к репозиторию и пришлю
+      запись прогона: идея → макет → продукт → релиз.
+    </p>
+    <div class="cta">
+      <a class="btn primary" href="mailto:gafur.adm09adm@yandex.ru?subject=AI%20Project%20Factory%20—%20доступ%20к%20исходникам">Написать: запрос доступа</a>
+      <a class="btn" href="demo/design-preview.html">Пример макета из прогона</a>
+    </div>
+    <div class="grid g2" style="margin-top:22px">
+      <div class="card">
+        <h3>Кому подойдёт</h3>
+        <p>Основателям-одиночкам и студиям, кто делает много узких продуктов и не хочет
+           каждый раз собирать заново рынок, план, проверки и релиз.</p>
+      </div>
+      <div class="card">
+        <h3>Кому не подойдёт</h3>
+        <p>Тем, кто ждёт «нажал кнопку — получил бизнес». Фабрика убирает рутину
+           и оставляет решения человеку — но решения всё ещё ваши.</p>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="foot-row">
+      <div>AI Project Factory · 101 итерация · 3678 тестов · MIT-подобная внутренняя лицензия проекта</div>
+      <div><a href="demo/design-preview.html">Пример макета</a> · <a href="mailto:gafur.adm09adm@yandex.ru">Почта</a></div>
+    </div>
+  </footer>
+
+</div>
+</body>
+</html>
