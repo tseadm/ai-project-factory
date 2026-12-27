@@ -529,6 +529,69 @@
         </div>
 
         <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Data console — tables, rows, policies (L99)</h3>
+          <div class="form-grid">
+            <label class="field">Project
+              <input id="db-project" placeholder="qs-5e19fb9f">
+            </label>
+            <label class="field">What to do
+              <span class="muted">Tables and row counts, the rows themselves, access rules and a new column — in one tab.</span>
+            </label>
+            <label class="field">Access rule
+              <input id="db-policy-spec" placeholder="notes:read=public,write=owner">
+            </label>
+            <div class="row" style="grid-column:1/-1;gap:12px;flex-wrap:wrap;align-items:center">
+              <button class="primary" data-action="db-open">Open data console</button>
+              <button data-action="db-tables">Show tables</button>
+              <button data-action="db-policy">Save access rule</button>
+            </div>
+          </div>
+          <pre id="db-out" class="muted" style="display:none;margin-top:12px;white-space:pre-wrap"></pre>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Agent inside the IDE — ask for a change (L100)</h3>
+          <div class="form-grid">
+            <label class="field">Project
+              <input id="ia-project" placeholder="qs-5e19fb9f">
+            </label>
+            <label class="field">What to change, in words
+              <input id="ia-ask" placeholder="Make the booking button stand out and add a caption">
+            </label>
+            <label class="field">What to do
+              <span class="muted">The agent writes files through the same locks as Save, runs checks and rolls back if checks get worse.</span>
+            </label>
+            <div class="row" style="grid-column:1/-1;gap:12px;flex-wrap:wrap;align-items:center">
+              <button class="primary" data-action="ia-run">Ask the agent</button>
+              <button data-action="ia-history">What the agent did</button>
+              <button data-action="ia-open">Open the IDE</button>
+            </div>
+          </div>
+          <pre id="ia-out" class="muted" style="display:none;margin-top:12px;white-space:pre-wrap"></pre>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Gate pilot — what the AI may approve (L101)</h3>
+          <div class="form-grid">
+            <label class="field">Project
+              <input id="gp-project" placeholder="qs-5e19fb9f">
+            </label>
+            <label class="field">Who decides
+              <input id="gp-spec" placeholder="all;human:spend_approval">
+            </label>
+            <label class="field">How it reads
+              <span class="muted">all hands the AI every gate it may decide; none clears the pilot; ai:… / human:… name gates one by one. Client-facing posts (public_comm) always stay with a human.</span>
+            </label>
+            <div class="row" style="grid-column:1/-1;gap:12px;flex-wrap:wrap;align-items:center">
+              <button class="primary" data-action="gp-save">Set the pilot</button>
+              <button data-action="gp-show">Who decides now</button>
+              <button data-action="gp-clear">Back to all human</button>
+            </div>
+          </div>
+          <pre id="gp-out" class="muted" style="display:none;margin-top:12px;white-space:pre-wrap"></pre>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
           <h3><span class="dot"></span>Chat edits — change the product in words (L82)</h3>
           <div class="form-grid">
             <label class="field">Project
@@ -2002,6 +2065,176 @@ function openOneClickPage() {
   window.open("/done/" + encodeURIComponent(project), "_blank", "noopener");
 }
 
+function dbProject() { return (document.getElementById("db-project").value || "").trim(); }
+function dbOut(msg) {
+  const box = document.getElementById("db-out");
+  box.style.display = "";
+  box.textContent = msg || "";
+}
+function dbText(res) {
+  const items = res.tables || [];
+  if (!items.length) {
+    return res.note || res.error || "No tables in the product database yet";
+  }
+  const head = (res.db || "data/app.db") + (res.db_exists ? "" : " (no database yet)");
+  const lines = items.map(t => t.name + " — " + t.rows + " rows"
+    + (t.readonly ? " · read-only" : "")
+    + " · read " + ((t.policy || {}).read || "owner")
+    + ", write " + ((t.policy || {}).write || "owner"));
+  return [head, "tables: " + items.length].concat(lines).join("\\n");
+}
+function openDbConsole() {
+  const project = dbProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  window.open("/db/" + encodeURIComponent(project), "_blank", "noopener");
+}
+async function runDbTables() {
+  const project = dbProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  try {
+    const res = await api("/api/db/" + encodeURIComponent(project));
+    dbOut(dbText(res));
+    toast("Data: " + (res.count || 0) + " tables", "ok");
+  } catch (e) {
+    dbOut("Data console failed: " + e.message);
+    toast("Data: " + e.message, "error");
+  }
+}
+async function runDbPolicy() {
+  const project = dbProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  const spec = (document.getElementById("db-policy-spec").value || "").trim();
+  const cut = spec.indexOf(":");
+  const table = cut >= 0 ? spec.slice(0, cut).trim() : "";
+  const tail = cut >= 0 ? spec.slice(cut + 1) : "";
+  const out = { table };
+  tail.split(/[,;]/).forEach(part => {
+    const eq = part.indexOf("=");
+    if (eq < 0) { return; }
+    const key = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if ((key === "read" || key === "write") && value) { out[key] = value; }
+  });
+  if (!table) { toast("Rule looks like notes:read=public,write=owner", "error"); return; }
+  try {
+    const res = await api("/api/db/" + encodeURIComponent(project) + "/policy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(out),
+    });
+    dbOut(res.ok
+      ? "Access rule saved: " + res.table + " — read " + res.policy.read
+        + ", write " + res.policy.write + " (" + (res.written || []).join(", ") + ")"
+      : "Rule not saved: " + (res.error || "unknown reason"));
+    toast("Data rule: " + (res.ok ? "saved" : "no"), res.ok ? "ok" : "error");
+  } catch (e) {
+    dbOut("Rule failed: " + e.message);
+    toast("Data: " + e.message, "error");
+  }
+}
+
+function iaProject() { return (document.getElementById("ia-project").value || "").trim(); }
+function iaOut(msg) {
+  const box = document.getElementById("ia-out");
+  box.style.display = "";
+  box.textContent = msg || "";
+}
+function iaText(res) {
+  const lines = [(res.status || "?") + " — " + (res.reply || res.note || "")];
+  (res.steps || []).forEach(s => {
+    lines.push((s.status || "") + " " + (s.path || "") + (s.note ? " — " + s.note : ""));
+  });
+  (res.errors || []).forEach(e => lines.push("! " + e));
+  return lines.join("\n");
+}
+async function runIdeAgent() {
+  const project = iaProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  const message = (document.getElementById("ia-ask").value || "").trim();
+  if (!message) { toast("Say what to change in the product", "error"); return; }
+  try {
+    const res = await api("/api/ide/" + encodeURIComponent(project) + "/agent", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message }),
+    });
+    iaOut(iaText(res));
+    toast("Agent: " + (res.status || "?"), res.ok ? "ok" : "error");
+  } catch (e) {
+    iaOut("Agent failed: " + e.message);
+    toast("Agent: " + e.message, "error");
+  }
+}
+async function runIdeAgentHistory() {
+  const project = iaProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  try {
+    const res = await api("/api/ide/" + encodeURIComponent(project) + "/agent");
+    const turns = res.turns || [];
+    if (!turns.length) { iaOut("The agent has not run in this project yet"); return; }
+    iaOut(turns.map(t => (t.status || "") + " · " + (t.message || "")
+      + " · " + (t.touched || []).join(", ")).join("\n"));
+  } catch (e) {
+    iaOut("Agent history failed: " + e.message);
+  }
+}
+function openIdePage() {
+  const project = iaProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  window.open("/ide/" + encodeURIComponent(project), "_blank", "noopener");
+}
+
+function gpProject() { return (document.getElementById("gp-project").value || "").trim(); }
+function gpOut(msg) {
+  const box = document.getElementById("gp-out");
+  box.style.display = "";
+  box.textContent = msg || "";
+}
+function gpText(res) {
+  const lines = [(res.ok ? "ok" : "refused") + " — " + (res.note || res.source || "")];
+  lines.push("AI decides: " + ((res.ai_gates || []).join(", ") || "—"));
+  lines.push("Human decides: " + ((res.human_gates || []).join(", ") || "—"));
+  lines.push("Always human: " + ((res.always_human || []).join(", ") || "—"));
+  return lines.join("\n");
+}
+async function runPilotShow() {
+  const project = gpProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  try {
+    gpOut(gpText(await api("/api/pilot/" + encodeURIComponent(project))));
+  } catch (e) {
+    gpOut("Pilot failed: " + e.message);
+  }
+}
+async function runPilotSave() {
+  const project = gpProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  const spec = (document.getElementById("gp-spec").value || "").trim();
+  try {
+    const res = await api("/api/pilot/" + encodeURIComponent(project), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ spec }),
+    });
+    gpOut(gpText(res));
+    toast("Pilot: " + (res.ok ? "set" : "refused"), res.ok ? "ok" : "error");
+  } catch (e) {
+    gpOut("Pilot failed: " + e.message);
+    toast("Pilot: " + e.message, "error");
+  }
+}
+async function runPilotClear() {
+  const project = gpProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  try {
+    const res = await api("/api/pilot/" + encodeURIComponent(project), { method: "DELETE" });
+    gpOut(gpText(res));
+    toast("Pilot: " + (res.cleared ? "cleared" : "nothing to clear"), "ok");
+  } catch (e) {
+    gpOut("Pilot failed: " + e.message);
+  }
+}
+
 async function runQuickStart() {
   const idea = (document.getElementById("qs-idea").value || "").trim();
   if (!idea) { toast("Describe the idea in a few words", "error"); return; }
@@ -2430,6 +2663,15 @@ document.addEventListener("click", (ev) => {
   else if (a === "oc-start") runOneClick();
   else if (a === "oc-panel") runOneClickPanel();
   else if (a === "oc-page") openOneClickPage();
+  else if (a === "db-open") openDbConsole();
+  else if (a === "db-tables") runDbTables();
+  else if (a === "db-policy") runDbPolicy();
+  else if (a === "gp-save") runPilotSave();
+  else if (a === "gp-show") runPilotShow();
+  else if (a === "gp-clear") runPilotClear();
+  else if (a === "ia-run") runIdeAgent();
+  else if (a === "ia-history") runIdeAgentHistory();
+  else if (a === "ia-open") openIdePage();
   else if (a === "github-sync") runGithubSync();
   else if (a === "domain-attach") runDomainAttach();
   else if (a === "run-thread") runThread();

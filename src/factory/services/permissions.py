@@ -22,6 +22,7 @@ from uuid import uuid4
 from factory.config import Settings
 from factory.domain.gate import Gate, GateStatus, GateType, PermissionDenied
 from factory.logging_setup import audit_json
+from factory.services import gate_pilot
 
 logger = logging.getLogger("factory.permissions")
 
@@ -133,6 +134,10 @@ class GateRegistry:
         # L69: доверенный профиль быстрого старта (idea/spend — политикой,
         # публикация и изменения продукта — всегда человеком).
         self.trusted = bool(getattr(settings, "trusted_gates", False))
+        # L101: выборочный пилот — глобальный спек из настроек. Политика проекта
+        # (`<gates_dir>/pilot/<проект>.json`) сильнее него и читается на каждом
+        # гейте, поэтому «передать ИИ» можно в самом начале забега.
+        self.pilot_default = str(getattr(settings, "gate_pilot", "") or "")
         self.default_timeout_hours = settings.default_gate_timeout_hours
         self._spend_extra = set(settings.extra_spend_actions())
         # Владелец записей этого реестра (L29). Изоляция арендаторов была
@@ -264,8 +269,48 @@ class GateRegistry:
         )
         return gate
 
+    def _apply_pilot(self, gate: Gate) -> bool:
+        """L101: выборочный пилот — ИИ решает те гейты, что владелец ему отдал.
+
+        Возвращает `True`, если гейт уже решён пилотом: остальным авто-одобрениям
+        тогда делать нечего (иначе они перезаписали бы `decided_by`). Публичные
+        коммуникации (раздел 0в) пилот не пробивает никогда — говорит «нельзя»
+        и пишет причину в аудит.
+        """
+        side, reason = gate_pilot.decide(
+            self._dir, gate.project_id, gate.gate_type, default=self.pilot_default,
+        )
+        if side == "blocked":
+            logger.warning(
+                "Пилот гейтов НЕ применён к %s (%s): %s",
+                gate.gate_id, gate.gate_type.value, reason,
+            )
+            logger.info("AUDIT %s", audit_json(
+                "gate.pilot_blocked",
+                gate_id=gate.gate_id, type=gate.gate_type.value,
+                project_id=gate.project_id, reason=reason,
+            ))
+            return False
+        if side != "ai":
+            return False
+        try:
+            gate.approve(decided_by=gate_pilot.PILOT_DECIDED_BY, comment=reason)
+        except PermissionDenied as exc:  # гейт уже истёк — человеку, не пилоту
+            logger.warning("Пилот не одобрил гейт %s: %s", gate.gate_id, exc)
+            return False
+        logger.info("AUDIT %s", audit_json(
+            "gate.pilot_ai_approved",
+            gate_id=gate.gate_id, type=gate.gate_type.value,
+            project_id=gate.project_id, decided_by=gate_pilot.PILOT_DECIDED_BY,
+            reason=reason,
+        ))
+        return True
+
     def _auto_approve(self, gate: Gate) -> None:
         """Авто-одобрение (ТОЛЬКО dev/demo) — обязательные гейты раздела 0 не пробивает."""
+        # L101: выборочный пилот — владелец в начале забега сказал, что отдаёт ИИ.
+        if self._apply_pilot(gate):
+            return
         # L69: доверенный профиль быстрого старта. Решение принимает политика
         # владельца, поэтому оно попадает в аудит: кто и почему одобрил гейт.
         if (

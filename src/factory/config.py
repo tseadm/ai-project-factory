@@ -60,6 +60,12 @@ class Settings(BaseSettings):
     # Разрешено и в prod — ради быстрого старта; публичные коммуникации политика
     # не пробивает никогда (раздел 0в).
     trusted_gates: bool = False
+    # L101: выборочный пилот гейтов — какие решения владелец оставляет себе, а какие
+    # передаёт ИИ. Спец: "all" | "none" | "ai:idea_approval,design_approval" |
+    # "all;human:spend_approval". Пусто -> пилот выключен (все гейты человеку).
+    # Политика проекта (`<gates_dir>/pilot/<проект>.json`) сильнее этого спека.
+    # Публичные коммуникации (раздел 0в) пилот не пробивает никогда.
+    gate_pilot: str = Field(default="", max_length=300)
     # Регистрация НОВЫХ денежных действий без правки кода: CSV имён.
     # Пример: FACTORY_SPEND_ACTIONS_EXTRA="deploy_paid_postgres,pay_sms_gateway"
     spend_actions_extra: str = ""

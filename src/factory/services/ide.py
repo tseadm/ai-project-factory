@@ -438,6 +438,11 @@ _PAGE = """<!DOCTYPE html>
   #ide-git button { min-height: 24px; padding: 2px 6px; font-size: 11px; }
   #ide-msg { width: 100%; font: inherit; padding: 6px 8px; border-radius: 8px;
     border: 1px solid #8886; background: #0b0d11; color: inherit; margin-bottom: 6px; }
+  #ide-ask { width: 100%; font: inherit; padding: 6px 8px; border-radius: 8px;
+    border: 1px solid #8886; background: #0b0d11; color: inherit; margin-bottom: 6px; }
+  #ide-agent-out { margin: 8px 0 0; padding: 8px; max-height: 170px; overflow: auto;
+    border: 1px solid #8884; border-radius: 8px; white-space: pre-wrap;
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
   #ide-frame { width: 100%; height: 58%; border: 1px solid #8884; border-radius: 8px;
     background: #fff; }
   #ide-hint { margin: 0; padding: 8px 14px; font-size: 12px; border-bottom: 1px solid #8884; }
@@ -476,7 +481,13 @@ _PAGE = """<!DOCTYPE html>
     <pre id="ide-result" hidden></pre>
   </section>
   <section class="panel">
-    <h2>Git</h2>
+    <h2>Agent</h2>
+    <div id="ide-agent">
+      <input id="ide-ask" placeholder="Что поправить в продукте?" maxlength="500">
+      <button data-action="ide-agent" title="Агент: правки, проверки, откат">Ask agent</button>
+      <pre id="ide-agent-out" hidden></pre>
+    </div>
+    <h2 style="margin-top:14px">Git</h2>
     <div id="ide-git">
       <p class="muted" id="ide-git-state">Загрузка…</p>
       <ul id="ide-changes"></ul>
@@ -508,6 +519,8 @@ _PAGE = """<!DOCTYPE html>
   var commits = document.getElementById("ide-commits");
   var gitState = document.getElementById("ide-git-state");
   var msg = document.getElementById("ide-msg");
+  var ask = document.getElementById("ide-ask");
+  var agentOut = document.getElementById("ide-agent-out");
   var current = "";
   var saved = "";
   var dirty = false;
@@ -658,6 +671,27 @@ _PAGE = """<!DOCTYPE html>
     }).catch(function () { say("проверки не отработали", false); });
   }
 
+  function runAgent() {
+    var text = ask.value.trim();
+    if (!text) { say("Напишите, что поправить в продукте", false); return; }
+    agentOut.hidden = false;
+    agentOut.textContent = "Агент думает…";
+    post(api + "/agent", { message: text }).then(function (data) {
+      var lines = [(data.status || "?") + " · " + (data.reply || data.note || "")];
+      (data.steps || []).forEach(function (step) {
+        lines.push((step.status || "") + " " + (step.path || "") +
+          (step.note ? " — " + step.note : ""));
+      });
+      (data.errors || []).forEach(function (err) { lines.push("! " + err); });
+      agentOut.textContent = lines.join("\\n");
+      say(data.ok ? "Агент применил правку" : (data.note || "агент не смог"), !!data.ok);
+      ask.value = "";
+      loadTree();
+      loadGit();
+      refreshPreview();
+    }).catch(function () { agentOut.textContent = "агент не ответил"; });
+  }
+
   function commit() {
     post(api + "/git/commit", { message: msg.value || "" }).then(function (data) {
       if (!data.ok) { say(data.detail || "коммит не вышел", false); return; }
@@ -691,6 +725,7 @@ _PAGE = """<!DOCTYPE html>
     var action = target && target.getAttribute ? target.getAttribute("data-action") : "";
     if (action === "ide-save") { save(); }
     else if (action === "ide-check") { runChecks(); }
+    else if (action === "ide-agent") { runAgent(); }
     else if (action === "ide-commit") { commit(); }
     else if (action === "ide-reload") { loadTree(); loadGit(); refreshPreview(); }
   });

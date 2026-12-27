@@ -1904,14 +1904,17 @@ def ide_cmd(
         False, "--deep", help="Вместе с --check: ещё и проектный CI (pytest/ruff/npm)"
     ),
     commit: str = typer.Option("", "--commit", help="Закоммитить изменения с сообщением"),
+    ask: str = typer.Option("", "--ask", help="Задача агенту внутри IDE словами (L100)"),
     as_json: bool = typer.Option(False, "--json", help="Печатать всё в JSON"),
 ) -> None:
-    """IDE продукта из консоли: дерево, git, проверки и коммит (L97).
+    """IDE продукта из консоли: дерево, git, проверки, коммит и агент (L97/L100).
 
     Та же IDE, что открывается в браузере по `/ide/<project_id>`, но без
     браузера: какие файлы есть в продукте, что изменилось в git, что говорят
     проверки. Коммит — только по явному `--commit`: сама команда ничего не
-    коммитит и не пушит.
+    коммитит и не пушит. `--ask` отдаёт задачу агенту внутри IDE: он пишет
+    файлы через те же замки, что и кнопка Save, а при ухудшении проверок
+    возвращает файлы как было.
     """
     _log()
     from factory.services import ide
@@ -1927,6 +1930,15 @@ def ide_cmd(
     }
     if check:
         payload["checks"] = ide.check(s.workdir_root, project_id, deep=deep)
+    if ask:
+        from factory.llm import LLMClient
+        from factory.services import ide_agent
+
+        payload["agent"] = ide_agent.run(
+            s.workdir_root, project_id, ask, LLMClient(s),
+        )
+        payload["tree"] = ide.tree(s.workdir_root, project_id)
+        payload["git"] = ide.git_state(s.workdir_root, project_id)
     if commit:
         payload["commit"] = ide.git_commit(s.workdir_root, project_id, commit)
         payload["git"] = ide.git_state(s.workdir_root, project_id)
@@ -1968,6 +1980,19 @@ def _print_ide(payload: dict[str, Any]) -> None:
                           soft_wrap=True)
     else:
         console.print("[dim]git: проекта ещё нет под git — первый коммит его создаст[/dim]")
+    agent = payload.get("agent")
+    if agent:
+        from factory.services import ide_agent as ia
+
+        colour = "green" if agent.get("ok") else "yellow"
+        console.print(f"[{colour}]{ia.as_line(agent)}[/{colour}]", soft_wrap=True)
+        if agent.get("reply"):
+            console.print(f"  [dim]{agent.get('reply')}[/dim]", soft_wrap=True)
+        for step in agent.get("steps") or []:
+            console.print(f"  [dim]{step.get('status', '')}[/dim] {step.get('path', '')} "
+                          f"{step.get('note', '')}", soft_wrap=True)
+        for line in agent.get("errors") or []:
+            console.print(f"  [red]•[/red] {line}", soft_wrap=True)
     checks = payload.get("checks")
     if checks:
         lines = list(checks.get("errors") or []) + list(checks.get("wiring") or [])
@@ -2098,6 +2123,246 @@ def _print_oneclick(payload: dict[str, Any]) -> None:
             console.print(f"      [dim]{item.get('note', '')}[/dim]", soft_wrap=True)
     if payload.get("note"):
         console.print(f"\n[dim]{payload['note']}[/dim]", soft_wrap=True)
+
+
+def _parse_policy_spec(spec: str) -> tuple[str, dict[str, str]]:
+    """`таблица:read=public,write=owner` → имя таблицы и правила (L99)."""
+    name, _, tail = str(spec or "").partition(":")
+    rules: dict[str, str] = {}
+    for part in tail.replace(";", ",").split(","):
+        key, _, value = part.partition("=")
+        action = key.strip().lower()
+        if action in ("read", "write") and value.strip():
+            rules[action] = value.strip()
+    return name.strip(), rules
+
+
+def _parse_column_spec(spec: str) -> tuple[str, str, str]:
+    """`таблица:поле:тип` → таблица, поле и тип (тип по умолчанию — `text`)."""
+    parts = [item.strip() for item in str(spec or "").split(":")]
+    if len(parts) < 2:
+        return "", "", ""
+    kind = parts[2] if len(parts) > 2 and parts[2] else "text"
+    return parts[0], parts[1], kind
+
+
+def _parse_row_spec(spec: str) -> tuple[str, dict[str, str]]:
+    """`таблица:поле=значение,поле=значение` → таблица и значения строки (L99)."""
+    name, _, tail = str(spec or "").partition(":")
+    values: dict[str, str] = {}
+    for part in tail.replace(";", ",").split(","):
+        key, sep, value = part.partition("=")
+        if sep and key.strip():
+            values[key.strip()] = value.strip()
+    return name.strip(), values
+
+
+@app.command("db")
+def db_cmd(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    table: str = typer.Option("", "--table", "-t", help="Показать строки этой таблицы"),
+    limit: int = typer.Option(20, "--limit", "-l", help="Сколько строк показать"),
+    policy: list[str] = typer.Option(
+        [], "--policy", help="Правило доступа: ТАБЛИЦА:read=public,write=owner"
+    ),
+    add_column: list[str] = typer.Option(
+        [], "--add-column", help="Миграция: ТАБЛИЦА:ПОЛЕ:ТИП"
+    ),
+    insert: list[str] = typer.Option(
+        [], "--insert", help="Строка: ТАБЛИЦА:поле=значение,поле=значение"
+    ),
+    delete: list[str] = typer.Option([], "--delete", help="Удалить строку: ТАБЛИЦА:ID"),
+    as_json: bool = typer.Option(False, "--json", help="Печатать всё в JSON"),
+) -> None:
+    """Консоль данных продукта: таблицы, строки, политики и миграция (L99).
+
+    Та же консоль, что открывается в браузере по `/db/<project_id>`: где лежит
+    база продукта, какие в ней таблицы и сколько строк, какие правила доступа
+    заданы и что получилось после правки. Политики пишутся в продукт
+    (`data/policies.json` и `app/policies.py`), миграция — в базу и в `SCHEMA`.
+    """
+    _log()
+    from factory.services import data_console as dc
+
+    s = get_settings()
+    panel = dc.console(s.workdir_root, project_id)
+    payload: dict[str, Any] = {
+        "project_id": project_id,
+        "console": panel,
+        "page_url": f"/db/{project_id}",
+    }
+    if table:
+        payload["rows"] = dc.rows(s.workdir_root, project_id, table, limit=limit)
+    applied: list[dict[str, Any]] = []
+    for spec in policy:
+        name, rules = _parse_policy_spec(spec)
+        applied.append(
+            dc.set_policy(
+                s.workdir_root, project_id, name,
+                read=rules.get("read", ""), write=rules.get("write", ""),
+            )
+        )
+    for spec in add_column:
+        name, column, kind = _parse_column_spec(spec)
+        applied.append(
+            dc.add_column(s.workdir_root, project_id, name, column, kind=kind),
+        )
+    for spec in insert:
+        name, values = _parse_row_spec(spec)
+        applied.append(dc.insert(s.workdir_root, project_id, name, values))
+    for spec in delete:
+        name, _, raw_id = str(spec or "").partition(":")
+        applied.append(dc.delete_row(s.workdir_root, project_id, name, raw_id))
+    if applied:
+        payload["applied"] = applied
+        payload["console"] = dc.console(s.workdir_root, project_id)
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    _print_db(payload)
+
+
+def _print_db(payload: dict[str, Any]) -> None:
+    """Консоль данных в терминале: таблицы, строки и что применилось (L99)."""
+    from factory.services import data_console as dc
+
+    panel = payload.get("console") or {}
+    console.print(f"[bold]{dc.as_line(panel)}[/bold]", soft_wrap=True)
+    for note in (panel.get("note"), panel.get("error")):
+        if note:
+            console.print(f"[yellow]{note}[/yellow]", soft_wrap=True)
+    items = panel.get("tables") or []
+    if items:
+        table = Table(title=f"Таблицы продукта: {payload.get('project_id', '')}")
+        table.add_column("Таблица")
+        table.add_column("Строк", justify="right")
+        table.add_column("Колонок", justify="right")
+        table.add_column("Чтение")
+        table.add_column("Запись")
+        for item in items:
+            rules = item.get("policy") or {}
+            table.add_row(
+                str(item.get("name", "")),
+                str(item.get("rows", 0)),
+                str(len(item.get("columns") or [])),
+                str(rules.get("read", "")),
+                str(rules.get("write", "")),
+            )
+        console.print(table)
+    else:
+        console.print("[yellow]В базе продукта нет таблиц[/yellow]")
+    shown = payload.get("rows")
+    if shown:
+        if not shown.get("ok"):
+            console.print(f"[red]{shown.get('error', '')}[/red]", soft_wrap=True)
+        else:
+            console.print(
+                f"[bold]{shown.get('table')}[/bold]: строк {len(shown.get('rows') or [])} "
+                f"из {shown.get('total', 0)}"
+                + (" · только чтение" if shown.get("readonly") else ""),
+                soft_wrap=True,
+            )
+            columns = shown.get("columns") or []
+            rows_table = Table(title=f"Строки: {shown.get('table')}")
+            for name in columns:
+                rows_table.add_column(str(name))
+            for row in (shown.get("rows") or [])[:20]:
+                rows_table.add_row(*[str(row.get(name, "—")) for name in columns])
+            console.print(rows_table)
+    for item in payload.get("applied") or []:
+        ok = bool(item.get("ok"))
+        mark = "[green]✓[/green]" if ok else "[red]✗[/red]"
+        detail = item.get("error") or item.get("note") or ""
+        if item.get("table") and not detail:
+            detail = f"{item.get('table')}: {item.get('policy') or item.get('sql') or ''}"
+        console.print(f"  {mark} {detail}", soft_wrap=True)
+
+
+def _pilot_spec(all_gates: bool, ai: list[str], human: list[str]) -> str:
+    """Собрать спек пилота гейтов из флагов CLI (L101)."""
+    parts: list[str] = []
+    if all_gates:
+        parts.append("all")
+    for flag, side in ((ai, "ai"), (human, "human")):
+        names = [item.strip() for raw in flag for item in str(raw).split(",") if item.strip()]
+        if names:
+            parts.append(f"{side}:{','.join(names)}")
+    return ";".join(parts)
+
+
+@app.command("pilot")
+def pilot_cmd(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    all_gates: bool = typer.Option(False, "--all", help="Все гейты, что можно, — ИИ"),
+    none: bool = typer.Option(False, "--none", help="Снять пилот: все гейты человеку"),
+    ai: list[str] = typer.Option(
+        [], "--ai", help="Гейты ИИ: idea_approval,design_approval",
+    ),
+    human: list[str] = typer.Option(
+        [], "--human", help="Гейты человеку: spend_approval",
+    ),
+    show: bool = typer.Option(False, "--show", help="Только показать политику проекта"),
+    as_json: bool = typer.Option(False, "--json", help="Печатать всё в JSON"),
+) -> None:
+    """Выборочный пилот гейтов: что решает ИИ, а что человек (L101).
+
+    Владелец в начале говорит, какие гейты он оставляет себе, а какие передаёт ИИ:
+    `--all` (всё, что можно, — ИИ), `--ai …` и `--human …` (выборочно),
+    `--none` (снять пилот). Публичные коммуникации с клиентами (раздел 0в)
+    не отдаются ИИ никогда: такой гейт всё равно ждёт человека.
+    """
+    _log()
+    from factory.services import gate_pilot as gp
+
+    s = get_settings()
+    spec = _pilot_spec(all_gates, ai, human)
+    if none:
+        panel = gp.clear_policy(s.gates_dir, project_id)
+    elif spec and not show:
+        panel = gp.set_policy(s.gates_dir, project_id, spec)
+    else:
+        panel = gp.payload(s.gates_dir, project_id, default=s.gate_pilot)
+    payload: dict[str, Any] = {"project_id": project_id, "pilot": panel}
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        if not panel.get("ok"):
+            raise typer.Exit(1)
+        return
+    _print_pilot(payload)
+    if not panel.get("ok"):
+        raise typer.Exit(1)
+
+
+def _print_pilot(payload: dict[str, Any]) -> None:
+    """Пилот гейтов в терминале: кто что решает и откуда политика (L101)."""
+    from factory.services import gate_pilot as gp
+
+    panel = payload.get("pilot") or {}
+    console.print(f"[bold]{gp.as_line(panel)}[/bold]", soft_wrap=True)
+    if panel.get("source"):
+        console.print(
+            f"[dim]источник: {panel.get('source')} · спек: {panel.get('spec') or '—'}[/dim]",
+            soft_wrap=True,
+        )
+    if panel.get("note"):
+        console.print(f"[yellow]{panel.get('note')}[/yellow]", soft_wrap=True)
+    known = panel.get("known") or []
+    if not known:
+        return
+    ai_gates = set(panel.get("ai_gates") or [])
+    always = set(panel.get("always_human") or [])
+    table = Table(title=f"Гейты проекта {payload.get('project_id', '')}")
+    table.add_column("Гейт")
+    table.add_column("Решает")
+    for name in known:
+        if name in ai_gates:
+            side = "ИИ"
+        elif name in always:
+            side = "человек (всегда)"
+        else:
+            side = "человек"
+        table.add_row(str(name), side)
+    console.print(table)
 
 
 def _print_timeline(items: list[Any]) -> None:

@@ -86,6 +86,9 @@ class RunRequest(BaseModel):
     idea: str = Field(default="", max_length=2000)
     # Ремейк (L60): id релиза, с витрины которого взята идея («хочу такой же»).
     remix_of: str = Field(default="", max_length=120)
+    # L101: выборочный пилот гейтов — какие решения владелец передаёт ИИ на старте
+    # («all», «none», «ai:idea_approval,design_approval»). Пусто -> политика проекта.
+    pilot: str = Field(default="", max_length=300)
 
 
 class AsyncRunRequest(RunRequest):
@@ -957,6 +960,17 @@ def _run_initial(req: RunRequest) -> dict:
     }
 
 
+def _apply_pilot_spec(settings: Any, project_id: str, spec: str) -> dict:
+    """L101: политика пилота гейтов на старте забега (или текущая, если спек пуст)."""
+    from factory.services import gate_pilot
+
+    if str(spec or "").strip():
+        return gate_pilot.set_policy(settings.gates_dir, project_id, spec)
+    return gate_pilot.payload(
+        settings.gates_dir, project_id, default=getattr(settings, "gate_pilot", ""),
+    )
+
+
 @app.post("/api/threads/run")
 def run_thread(req: RunRequest, request: Request) -> dict:
     """Запустить новый поток (ideation -> ... -> стоп на гейте)."""
@@ -965,6 +979,8 @@ def run_thread(req: RunRequest, request: Request) -> dict:
     _enforce_project_quota(s, req.thread_id)
     _enforce_global_parallelism(s, req.thread_id)
     _spend_credit(request, req.thread_id)
+    # L101: владелец в начале говорит, какие гейты отдаёт ИИ, а какие оставляет себе.
+    pilot = _apply_pilot_spec(s, req.thread_id, req.pilot)
     # L73: старт забега — знаменатель win rate в продуктовых метриках.
     product_metrics.record_run_started(s, req.thread_id, account=tenant)
     g = graph_for(request)
@@ -974,6 +990,7 @@ def run_thread(req: RunRequest, request: Request) -> dict:
             "thread_id": req.thread_id,
             "phase": _safe_str(out.get("phase")),
             "idea_gate_id": _safe_str(out.get("idea_gate_id")),
+            "pilot": pilot,
             "message": (
                 "Поток остановлен: продукт не в свете (нужен гейт публикации или хостинг)"
                 if out.get("phase") == "awaiting_release"
@@ -1252,6 +1269,8 @@ class QuickStartRequest(BaseModel):
     idea: str = Field(min_length=1, max_length=2000)
     thread_id: str = Field(default="", max_length=120)
     remix_of: str = Field(default="", max_length=120)
+    # L101: выборочный пилот гейтов («all», «none», «ai:…», «all;human:spend_approval»).
+    pilot: str = Field(default="", max_length=300)
 
 
 def _with_trusted_gates(settings: Any) -> Any:
@@ -1287,6 +1306,8 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
     _enforce_project_quota(s, thread_id)
     _enforce_global_parallelism(s, thread_id)
     _spend_credit(request, thread_id)
+    # L101: пилот гейтов решает, что на этом забеге отдано ИИ (владелец сказал).
+    pilot = _apply_pilot_spec(s, thread_id, req.pilot)
     trusted = _with_trusted_gates(s)
     # L73: секундомер TTFV — от нажатия «собрать» до живого превью.
     t0 = time.monotonic()
@@ -1329,6 +1350,7 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
             "public_url": _public_address(request, trusted.workdir_root, thread_id),
             "draft": bool(draft),
             "gates": qs.trusted_profile(trusted),
+            "pilot": pilot,
             "status_url": f"/api/jobs/{run.run_id}",
             "events_url": f"/api/jobs/{run.run_id}/events",
         }
@@ -1381,6 +1403,7 @@ def quickstart(req: QuickStartRequest, request: Request) -> dict:
         "public_url": _public_address(request, trusted.workdir_root, thread_id),
         "draft": bool(draft),
         "gates": qs.trusted_profile(trusted),
+        "pilot": pilot,
         "status_url": f"/api/jobs/{job.job_id}",
         "events_url": f"/api/jobs/{job.job_id}/events",
     }
@@ -1858,6 +1881,150 @@ def ide_preview_endpoint(project_id: str, request: Request) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# L100: AI-агент внутри IDE — план правок, запись, проверки, откат
+# ---------------------------------------------------------------------------
+
+class IdeAgentRequest(BaseModel):
+    """Задача агенту внутри IDE словами владельца (L100)."""
+
+    message: str = Field(min_length=1, max_length=2000)
+    provider: str = Field(default="", max_length=40)
+
+
+@app.post("/api/ide/{project_id}/agent")
+def ide_agent_endpoint(project_id: str, req: IdeAgentRequest, request: Request) -> dict:
+    """Агент внутри IDE: задача словами -> план -> запись -> проверки -> откат (L100).
+
+    Модель вызывается один раз. Правки идут через `ide.save_file`, проверки — через
+    `ide.check`, а если замечаний стало больше, файлы возвращаются как были
+    (`rolled_back`): агент не оставляет продукт сломанным.
+    """
+    from factory.llm import LLMClient
+    from factory.services import ide_agent
+
+    s = settings_for(request)
+    return ide_agent.run(
+        s.workdir_root, project_id, req.message, LLMClient(s),
+        provider=req.provider or None,
+    )
+
+
+@app.get("/api/ide/{project_id}/agent")
+def ide_agent_history_endpoint(
+    project_id: str, request: Request, limit: int = Query(default=20, ge=1, le=100),
+) -> dict:
+    """История ходов IDE-агента по проекту: что просили и чем кончилось (L100)."""
+    from factory.services import ide_agent
+
+    return ide_agent.history_payload(settings_for(request).workdir_root, project_id, limit=limit)
+
+
+# ---------------------------------------------------------------------------
+# L99: консоль данных продукта — таблицы, строки, политики и миграции
+# ---------------------------------------------------------------------------
+
+class DbRowRequest(BaseModel):
+    """Новая строка в своей таблице продукта (L99)."""
+
+    table: str = Field(min_length=1, max_length=60)
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class DbDeleteRequest(BaseModel):
+    """Удаление строки своей таблицы по id (L99)."""
+
+    table: str = Field(min_length=1, max_length=60)
+    row_id: Any = None
+
+
+class DbPolicyRequest(BaseModel):
+    """Правило доступа к таблице: кто читает и кто пишет (L99)."""
+
+    table: str = Field(min_length=1, max_length=60)
+    read: str = Field(default="", max_length=20)
+    write: str = Field(default="", max_length=20)
+
+
+class DbColumnRequest(BaseModel):
+    """Новое поле таблицы: миграция в базу и в SCHEMA (L99)."""
+
+    table: str = Field(min_length=1, max_length=60)
+    name: str = Field(min_length=1, max_length=40)
+    kind: str = Field(default="text", max_length=20)
+    default: str = Field(default="", max_length=120)
+
+
+@app.get("/db/{project_id}", response_class=HTMLResponse)
+def db_page(project_id: str, request: Request) -> HTMLResponse:
+    """Страница консоли данных: таблицы, строки, политики (L99)."""
+    from factory.services import data_console
+
+    return HTMLResponse(data_console.page(settings_for(request).workdir_root, project_id))
+
+
+@app.get("/api/db/{project_id}")
+def db_overview_endpoint(project_id: str, request: Request) -> dict:
+    """Сводка консоли: где база, таблицы со строками, политики (L99)."""
+    from factory.services import data_console
+
+    return data_console.console(settings_for(request).workdir_root, project_id)
+
+
+@app.get("/api/db/{project_id}/rows")
+def db_rows_endpoint(
+    project_id: str, request: Request, table: str = "", limit: int = 50, offset: int = 0,
+) -> dict:
+    """Строки таблицы продукта: только по имени из базы, только на чтение (L99)."""
+    from factory.services import data_console
+
+    return data_console.rows(
+        settings_for(request).workdir_root, project_id, table, limit=limit, offset=offset,
+    )
+
+
+@app.post("/api/db/{project_id}/rows")
+def db_insert_endpoint(project_id: str, req: DbRowRequest, request: Request) -> dict:
+    """Добавить строку в свою таблицу продукта (L99)."""
+    from factory.services import data_console
+
+    return data_console.insert(
+        settings_for(request).workdir_root, project_id, req.table, req.values,
+    )
+
+
+@app.post("/api/db/{project_id}/delete")
+def db_delete_endpoint(project_id: str, req: DbDeleteRequest, request: Request) -> dict:
+    """Удалить строку своей таблицы по id (L99)."""
+    from factory.services import data_console
+
+    return data_console.delete_row(
+        settings_for(request).workdir_root, project_id, req.table, req.row_id,
+    )
+
+
+@app.post("/api/db/{project_id}/policy")
+def db_policy_endpoint(project_id: str, req: DbPolicyRequest, request: Request) -> dict:
+    """Правило доступа к таблице: `policies.json` + `app/policies.py` (L99)."""
+    from factory.services import data_console
+
+    return data_console.set_policy(
+        settings_for(request).workdir_root, project_id, req.table,
+        read=req.read, write=req.write,
+    )
+
+
+@app.post("/api/db/{project_id}/column")
+def db_column_endpoint(project_id: str, req: DbColumnRequest, request: Request) -> dict:
+    """Миграция: поле в базе продукта и в `SCHEMA` (L99)."""
+    from factory.services import data_console
+
+    return data_console.add_column(
+        settings_for(request).workdir_root, project_id, req.table, req.name,
+        kind=req.kind, default=req.default,
+    )
+
+
+# ---------------------------------------------------------------------------
 # L98: один клик — всё включено, по-русски и без инженерных слов
 # ---------------------------------------------------------------------------
 
@@ -2061,6 +2228,46 @@ def decide_gate(gate_id: str, req: GateDecideRequest, request: Request) -> dict:
         return payload
     finally:
         g.close()
+
+
+# ---------------------------------------------------------------------------
+# L101: выборочный пилот гейтов — что решает ИИ, а что человек
+# ---------------------------------------------------------------------------
+
+class PilotPolicyRequest(BaseModel):
+    """Политика пилота: спек строкой (`all`, `none`, `ai:…`) или карта гейтов."""
+
+    spec: str = Field(default="", max_length=300)
+    gates: dict[str, str] = Field(default_factory=dict)
+
+
+@app.get("/api/pilot/{project_id}")
+def pilot_view(project_id: str, request: Request) -> dict:
+    """Кто решает гейты проекта: ИИ или человек — и откуда взялась политика."""
+    from factory.services import gate_pilot
+
+    s = settings_for(request)
+    return gate_pilot.payload(
+        s.gates_dir, project_id, default=getattr(s, "gate_pilot", ""),
+    )
+
+
+@app.post("/api/pilot/{project_id}")
+def pilot_set(project_id: str, req: PilotPolicyRequest, request: Request) -> dict:
+    """Задать пилот проекта: часть гейтов ИИ, часть человеку или все ИИ."""
+    from factory.services import gate_pilot
+
+    s = settings_for(request)
+    return gate_pilot.set_policy(s.gates_dir, project_id, req.spec, gates=req.gates or None)
+
+
+@app.delete("/api/pilot/{project_id}")
+def pilot_clear(project_id: str, request: Request) -> dict:
+    """Снять политику пилота: все гейты проекта снова решает человек."""
+    from factory.services import gate_pilot
+
+    s = settings_for(request)
+    return gate_pilot.clear_policy(s.gates_dir, project_id)
 
 
 # ---------------------------------------------------------------------------
