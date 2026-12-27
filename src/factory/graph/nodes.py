@@ -119,6 +119,10 @@ class GraphDeps:
         autofix_max_rounds: int = 2,
         escalation_auto_rounds: int = 1,
         external_checks: bool = False,
+        browser_verify_enabled: bool = False,
+        browser_diff_threshold_pct: float = 2.0,
+        browser_timeout_seconds: float = 180.0,
+        browser_rebaseline: bool = False,
         metrics: Any = None,
         market_analysis_enabled: bool = True,
         market_analysis_top_n: int = 3,
@@ -165,6 +169,11 @@ class GraphDeps:
         # L53: живые внешние проверки в верификации (npm ci, docker build, схема).
         # В самом GraphDeps по умолчанию выключены — включает граф по настройке.
         self.external_checks = external_checks
+        # L94: браузерный визуальный цикл (скриншот → дифф → находка).
+        self.browser_verify_enabled = browser_verify_enabled
+        self.browser_diff_threshold_pct = browser_diff_threshold_pct
+        self.browser_timeout_seconds = browser_timeout_seconds
+        self.browser_rebaseline = browser_rebaseline
         self.market_analysis_enabled = market_analysis_enabled
         self.market_analysis_top_n = market_analysis_top_n
         self.feedback_enabled = feedback_enabled
@@ -646,6 +655,36 @@ def _design_contract_check(
         }
 
 
+def _browser_check(deps: GraphDeps, workdir: Path, project_id: str) -> Any:
+    """L94: браузерный визуальный цикл — скриншот, дифф с эталоном, находки.
+
+    Возвращает `BrowserReport` или None, когда прогон выключен флагом. Ни один
+    исход не роняет граф: `skipped` (нет playwright или страницы) и `error` —
+    это отсутствие вердикта, а не зелёный, и находки браузера уходят в отчёт
+    верификатора наравне с остальными.
+    """
+    if not getattr(deps, "browser_verify_enabled", False):
+        return None
+    from factory.services.browser_verify import BrowserVerifier
+
+    try:
+        verifier = BrowserVerifier(
+            enabled=True,
+            timeout_seconds=getattr(deps, "browser_timeout_seconds", 180.0),
+            diff_threshold_pct=getattr(deps, "browser_diff_threshold_pct", 2.0),
+            rebaseline=getattr(deps, "browser_rebaseline", False),
+        )
+        return verifier.run(workdir, project_id=project_id)
+    except Exception as exc:  # noqa: BLE001 — прогон не должен ронять пайплайн
+        logger.warning("Браузерный прогон не выполнен: %s", exc)
+        from factory.domain.browser import BrowserReport
+
+        return BrowserReport(
+            project_id=project_id, verdict="error",
+            reason=f"браузерный прогон не выполнен: {exc}"[:500],
+        )
+
+
 # --------------------------------------------------------------------------
 # PLANNING (раздел 3)
 # --------------------------------------------------------------------------
@@ -1098,6 +1137,13 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
     # mobile.css и meta viewport — только если вёрстка ещё не адаптивна.
     mobile = mobile_layout.ensure(workdir, idea)
     mobile_note = mobile.note()
+    # L94: скриншот → дифф → находка. Браузер смотрит на ту же страницу, что
+    # увидит человек, и сравнивает её с замороженным эталоном (десктоп и
+    # телефон): расхождение приходит находкой с адресом — доля пикселей,
+    # прямоугольник, полоса — и уходит в тот же авто-фикс, что и остальные
+    # блокирующие замечания.
+    browser_report = _browser_check(deps, workdir, pid)
+    browser_note = browser_report.summary_line() if browser_report is not None else ""
 
     attempt = int(state.get("verification_attempts", 0)) + 1
     quorum = (
@@ -1127,6 +1173,7 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
                 verifier.verify(
                     idea, graph, ps, design, attempt=attempt,
                     design_contract=design_contract,
+                    browser_report=browser_report,
                 )
             )
         except Exception as exc:  # noqa: BLE001 — один верификатор не роняет кворум
@@ -1158,10 +1205,14 @@ def verification_node(state: FactoryState, deps: GraphDeps) -> dict:
         "scaffold": scaffold.as_dict(),
         "payments": payments.as_dict(),
         "mobile": mobile.as_dict(),
+        "browser_report": (
+            browser_report.model_dump() if browser_report is not None else None
+        ),
         "audit_log": [f"verification attempt {attempt}: {report.verdict}"]
         + ([f"L83 каркас входа: {scaffold_note}"] if scaffold_note else [])
         + ([f"L84 каркас оплаты: {payments_note}"] if payments_note else [])
-        + ([f"L85 мобильная адаптация: {mobile_note}"] if mobile_note else []),
+        + ([f"L85 мобильная адаптация: {mobile_note}"] if mobile_note else [])
+        + ([f"L94 браузер: {browser_note}"] if browser_note else []),
     }
 
     # Авто-фикс вместо эскалации: блокирующие находки -> задачи-фиксы, поток

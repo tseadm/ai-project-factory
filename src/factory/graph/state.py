@@ -63,6 +63,9 @@ class FactoryState(MessagesState):
     # Приёмка макета детерминированными гейтами DCE (DceReport, dict):
     # verdict=pass|fail|error|skipped + дефекты с JSON Pointer'ами.
     design_contract: dict | None = None
+    # L94: браузерный визуальный цикл (BrowserReport, dict) — скриншоты двух
+    # экранов, дифф с эталоном и находки с адресом «где разошлось».
+    browser_report: dict | None = None
 
     # ---- PLANNING ----
     task_graph: dict | None = None                            # TaskGraph (dict)

@@ -512,6 +512,55 @@ class GitService:
     def log(self, n: int = 5) -> str:
         return self._run("log", f"-{n}", "--oneline")
 
+    def history(self, n: int = 20) -> list[dict[str, str]]:
+        """Коммиты с метаданными: `[{sha, short, message, when}]`, новый первым.
+
+        Нужно таймлайну живого окружения (L95): из этих точек владелец
+        возвращается кнопкой. Пусто — если репозитория или коммитов ещё нет.
+        """
+        if not self.is_repo():
+            return []
+        out = self._run(
+            "log", f"-{max(1, int(n))}", "--pretty=format:%H%x1f%h%x1f%s%x1f%aI", check=False,
+        )
+        entries: list[dict[str, str]] = []
+        for line in out.splitlines():
+            parts = line.split("\x1f")
+            if len(parts) != 4:
+                continue
+            sha, short, message, when = parts
+            entries.append({
+                "sha": sha, "short": short, "message": message, "when": when,
+            })
+        return entries
+
+    def tree_files(self, ref: str) -> list[str]:
+        """Файлы дерева коммита (`git ls-tree -r --name-only <ref>`) — для откатов (L95)."""
+        if not self.is_repo() or not ref:
+            return []
+        out = self._run("ls-tree", "-r", "--name-only", ref, check=False)
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def checkout_tree(self, ref: str) -> str:
+        """Вернуть файлы рабочей копии к состоянию коммита (L95)."""
+        if not self.is_repo() or not ref:
+            return ""
+        return self._run("checkout", ref, "--", ".", check=False)
+
+    def object_kind(self, ref: str) -> str:
+        """Тип объекта git: `commit` / `tree` / `blob` / `tag`, пусто — нет такого."""
+        if not self.is_repo() or not ref:
+            return ""
+        return self._run("cat-file", "-t", ref, check=False).strip()
+
+    def remove_files(self, paths: Iterable[str]) -> list[str]:
+        """Убрать файлы из рабочей копии и индекса (`git rm`) — для откатов (L95)."""
+        existing = [p for p in dict.fromkeys(paths) if (self.workdir / p).exists()]
+        if not existing or not self.is_repo():
+            return []
+        self._run("rm", "-q", "--", *existing, check=False)
+        return existing
+
     def ls_files(self) -> list[str]:
         """Список отслеживаемых файлов репозитория (git ls-files)."""
         out = self._run("ls-files")

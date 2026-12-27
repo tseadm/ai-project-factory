@@ -23,6 +23,7 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from factory.agents.base import Agent
+from factory.domain.browser import BrowserReport
 from factory.domain.design import DesignSpec
 from factory.domain.design_contract import DceReport
 from factory.domain.idea import Idea
@@ -117,6 +118,7 @@ class IndependentVerifier(Agent):
         design: DesignSpec | None,
         attempt: int = 1,
         design_contract: DceReport | None = None,
+        browser_report: BrowserReport | None = None,
     ) -> VerificationReport:
         """Полная независимая проверка проекта."""
         report = VerificationReport(
@@ -143,6 +145,9 @@ class IndependentVerifier(Agent):
         self._check_spec(report, idea, task_graph)
         self._check_contracts(report, task_graph, project_state)
         self._check_external(report)
+        # L94: свой браузерный судья — скриншот, дифф с эталоном и находки с
+        # адресом «где именно разошлось».
+        self._check_browser(report, browser_report)
 
         report.compute_verdict()
         self.log(
@@ -647,6 +652,56 @@ class IndependentVerifier(Agent):
                 area="functional", severity="error",
                 title=title,
                 detail=f"{res.command}\n{log_detail(res.detail, 1200)}",
+            ))
+
+    # ------------------------------------------------------------------ browser
+
+    def _check_browser(
+        self,
+        report: VerificationReport,
+        browser_report: BrowserReport | None = None,
+    ) -> None:
+        """L94: находки браузерного цикла — с адресом, а не «что-то не так».
+
+        `external:playwright_page` (L53) говорит только «белый экран и
+        `TypeError`». Здесь приходит измерение: какая доля пикселей разошлась
+        с эталоном, на каком экране и в какой полосе. Находки уже
+        сформулированы сервисом (`services.browser_verify`), поэтому
+        `autofix` превращает их в задачи-фиксы без переписывания.
+
+        `skipped` и `error` — не зелёный: о них честно пишем находкой. Но
+        блокировать деплой из-за отсутствия браузера в окружении нельзя —
+        это окружение, а не дефект сгенерированного кода.
+        """
+        if browser_report is None:
+            return
+        report.browser_report = browser_report.model_dump()
+        if not browser_report.has_verdict():
+            report.checks_run.append(f"browser:screenshot:{browser_report.verdict}")
+            report.findings.append(Finding(
+                area="design",
+                severity="warning",
+                title=(
+                    "Браузерная приёмка не состоялась"
+                    if browser_report.verdict == "error"
+                    else "Браузерная приёмка пропущена"
+                ),
+                detail=(browser_report.reason or f"verdict={browser_report.verdict}")[:1000],
+            ))
+            return
+        report.checks_run.append("browser:screenshot")
+        for diff in browser_report.diffs:
+            report.checks_run.append(f"browser:diff:{diff.viewport}")
+        for issue in browser_report.issues:
+            detail = issue.detail
+            if issue.viewport and issue.viewport not in issue.title:
+                detail = f"экран {issue.viewport}: {detail}"
+            report.findings.append(Finding(
+                area=issue.area,
+                severity=issue.severity,
+                title=issue.title,
+                detail=detail[:4000],
+                file=issue.file,
             ))
 
     def _check_task_test_spec(

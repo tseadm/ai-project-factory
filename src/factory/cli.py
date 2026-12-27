@@ -14,6 +14,8 @@
   factory signals     — собрать реальные сигналы трендов (HackerNews/GitHub)
   factory deploy      — деплой проекта на free-tier хостинг (dry-run без токена)
   factory dce-check   — приёмка макета проекта гейтами DCE (ручной прогон)
+  factory browser-check — браузерный визуальный цикл: скриншот → дифф → находка (L94)
+  factory live        — живое окружение продукта: dev-сервер, live reload, git-цикл (L95)
   factory complexity  — сложность продукта: модули, связи между ними, e2e (L54)
   factory promo       — промо-ролик продукта через aicon: канал, рендер, очередь (L55)
   factory product-metrics — продуктовые метрики: TTFV, retention, win rate, оплата (L73)
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,7 @@ from rich.console import Console
 from rich.table import Table
 
 from factory.config import get_settings
+from factory.domain.browser import BrowserReport
 from factory.domain.design_contract import DceReport
 from factory.domain.gate import GateStatus, GateType
 from factory.graph.builder import FactoryGraph, create_factory_graph
@@ -1667,6 +1671,166 @@ def dce_check(
         _print_dce_report(report)
     if report.verdict != "pass":
         raise typer.Exit(code=1)
+
+
+# ------------------------------------------------------------------ browser-check
+
+
+def _print_browser_report(report: BrowserReport) -> None:
+    """Браузерный прогон: вердикт, диффы по экранам, находки с адресом."""
+    from factory.services.browser_verify import issues_as_lines
+
+    styles = {"pass": "green", "fail": "red", "error": "yellow"}
+    verdict = styles.get(report.verdict, "yellow")
+    console.print(f"[bold {verdict}]{report.verdict}[/bold {verdict}] — {report.summary_line()}")
+    if report.page:
+        console.print(f"страница: {report.page}", soft_wrap=True)
+    for diff in report.diffs:
+        state = "эталон снят" if diff.baseline_created else f"{diff.ratio:.1f}% ({diff.band})"
+        console.print(
+            f"[dim]• {diff.viewport} {diff.width}×{diff.height}: {state}[/dim]", soft_wrap=True
+        )
+    for line in issues_as_lines(report, limit=12):
+        console.print(f"[red]•[/red] {line}", soft_wrap=True)
+
+
+@app.command("browser-check")
+def browser_check(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    rebaseline: bool = typer.Option(
+        False, "--rebaseline",
+        help="Переснять эталон скриншотов (после намеренной правки вёрстки)",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Печатать отчёт в JSON"),
+) -> None:
+    """Браузерный визуальный цикл проекта: скриншот → дифф → находка (L94).
+
+    Ручной прогон без графа: открывает стартовую страницу продукта на двух
+    экранах (1280×800 и 390×844), снимает скриншоты, сравнивает с замороженным
+    эталоном и печатает вердикт с адресами расхождений. Код возврата: 0 —
+    `pass`, 1 — `fail`, 2 — прогон не состоялся (нет страницы, браузера или
+    прогон выключен).
+    """
+    _log()
+    from factory.services.browser_verify import BrowserVerifier
+
+    s = get_settings()
+    workdir = Path(s.workdir_root) / project_id
+    if not workdir.is_dir():
+        console.print(f"[red]Нет каталога проекта: {workdir}[/red]")
+        raise typer.Exit(code=2)
+    verifier = BrowserVerifier(
+        enabled=True,
+        timeout_seconds=s.browser_timeout_seconds,
+        diff_threshold_pct=s.browser_diff_threshold_pct,
+        rebaseline=rebaseline or s.browser_rebaseline,
+    )
+    report = verifier.run(workdir, project_id=project_id)
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    else:
+        _print_browser_report(report)
+    if report.verdict == "fail":
+        raise typer.Exit(code=1)
+    if report.verdict != "pass":
+        raise typer.Exit(code=2)
+
+
+# ------------------------------------------------------------------ live
+
+@app.command("live")
+def live_cmd(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    port: int = typer.Option(0, "--port", "-p", help="Порт dev-сервера (0 — свободный)"),
+    serve: bool = typer.Option(False, "--serve", help="Держать сервер запущенным до Ctrl-C"),
+    checkpoint: str = typer.Option(
+        "", "--checkpoint", help="Закоммитить текущее состояние продукта (сообщение)"
+    ),
+    restore: str = typer.Option("", "--restore", help="Вернуть файлы продукта к коммиту sha"),
+    timeline_only: bool = typer.Option(
+        False, "--timeline", help="Показать таймлайн продукта и выйти"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Печатать результат в JSON"),
+) -> None:
+    """Живое окружение продукта: dev-сервер, live reload и git-цикл (L95).
+
+    Без флагов поднимает dev-сервер на loopback и печатает адрес: страница
+    отдаётся как есть, но сама подключает клиента живой перезагрузки (CSS
+    подменяется на месте, остальное — перезагрузкой). `--serve` держит
+    процесс до Ctrl-C, `--checkpoint` и `--restore` двигают git-таймлайн
+    продукта: точка сохраняется коммитом, возврат делается новым коммитом —
+    история не переписывается.
+    """
+    _log()
+    from factory.services import live_dev as ld
+
+    s = get_settings()
+    workdir = Path(s.workdir_root) / project_id
+    if not workdir.is_dir():
+        console.print(f"[red]Нет каталога проекта: {workdir}[/red]")
+        raise typer.Exit(code=2)
+
+    payload: dict[str, Any] = {"project_id": project_id}
+    if restore:
+        result = ld.restore(workdir, restore)
+        if not result.get("restored"):
+            console.print(f"[red]Не вернулись: {result.get('reason') or 'неизвестно'}[/red]")
+            raise typer.Exit(code=2)
+        payload["restore"] = result
+        console.print(
+            f"[green]Продукт возвращён к {result.get('short') or restore}[/green]"
+            f" — {result.get('reason') or ''}".rstrip(" —"),
+            soft_wrap=True,
+        )
+    if checkpoint:
+        saved = ld.checkpoint(workdir, message=checkpoint)
+        payload["checkpoint"] = saved
+        if saved.get("created"):
+            console.print(f"[green]Точка на таймлайне: {saved.get('short')}[/green]")
+        else:
+            console.print("[yellow]Коммитить нечего — рабочая копия чистая[/yellow]")
+
+    if timeline_only:
+        items = ld.timeline(workdir)
+        payload["timeline"] = [item.as_dict() for item in items]
+        if not as_json:
+            _print_timeline(items)
+        else:
+            typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    started = ld.start_server(s.workdir_root, project_id, port=port)
+    payload["server"] = started
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        console.print(f"[bold green]dev-сервер:[/bold green] {started.get('url')}", soft_wrap=True)
+        console.print(f"дашборд: /live/{project_id}  ·  Ctrl-C — остановить", soft_wrap=True)
+    if not serve:
+        return
+    stop = threading.Event()
+    try:
+        while not stop.is_set():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        console.print("[dim]останавливаю dev-сервер…[/dim]")
+    finally:
+        ld.stop_server(project_id)
+
+
+def _print_timeline(items: list[Any]) -> None:
+    """Таймлайн продукта: коммит, когда, сообщение."""
+    if not items:
+        console.print("[yellow]Таймлайн пуст — коммитов пока нет[/yellow]")
+        return
+    table = Table(title="Таймлайн продукта")
+    table.add_column("#", justify="right")
+    table.add_column("Коммит")
+    table.add_column("Когда")
+    table.add_column("Сообщение")
+    for item in items:
+        table.add_row(str(item.revision), item.short, item.when[:19], item.message)
+    console.print(table)
 
 
 # ------------------------------------------------------------------ complexity

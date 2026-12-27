@@ -1579,6 +1579,122 @@ def backend_edit_page(project_id: str, request: Request) -> HTMLResponse:
     return HTMLResponse(be.page(s.workdir_root, project_id))
 
 
+# ---------------------------------------------------------------------------
+# L94: браузерный визуальный цикл — скриншот → дифф → находка
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/browser-check/{project_id}")
+def browser_check_endpoint(
+    project_id: str,
+    request: Request,
+    rebaseline: bool = Query(default=False, description="Переснять эталон скриншотов"),
+) -> dict:
+    """Прогнать браузерный цикл по проекту и вернуть отчёт (L94).
+
+    Тот же судья, что работает в верификаторе: два экрана, попиксельный дифф с
+    замороженным эталоном и находки с адресом. Прогон честный: без playwright
+    или без стартовой страницы вердикт будет `skipped`, а не «всё хорошо».
+    """
+    from factory.services.browser_verify import BrowserVerifier
+
+    s = settings_for(request)
+    verifier = BrowserVerifier(
+        enabled=True,
+        timeout_seconds=s.browser_timeout_seconds,
+        diff_threshold_pct=s.browser_diff_threshold_pct,
+        rebaseline=rebaseline or s.browser_rebaseline,
+    )
+    report = verifier.run(Path(s.workdir_root) / project_id, project_id=project_id)
+    return report.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# L95: живое окружение разработки — dev-сервер, live-reload и git-цикл
+# ---------------------------------------------------------------------------
+
+class LiveCheckpointRequest(BaseModel):
+    """Точка на таймлайне продукта (коммит из живого окружения)."""
+
+    message: str = Field(default="", max_length=200)
+
+
+class LiveRestoreRequest(BaseModel):
+    """Возврат продукта к точке таймлайна."""
+
+    sha: str = Field(min_length=4, max_length=64)
+
+
+@app.get("/live/{project_id}", response_class=HTMLResponse)
+def live_dev_page(project_id: str, request: Request) -> HTMLResponse:
+    """Страница живого окружения: dev-сервер, превью и git-цикл рядом (L95)."""
+    from factory.services import live_dev as ld
+
+    return HTMLResponse(ld.page(project_id))
+
+
+@app.post("/api/live/{project_id}/start")
+def live_start_endpoint(project_id: str, request: Request) -> dict:
+    """Поднять dev-сервер продукта на loopback (идемпотентно, один на проект)."""
+    from factory.services import live_dev as ld
+
+    s = settings_for(request)
+    try:
+        return ld.start_server(s.workdir_root, project_id)
+    except ld.LiveDevError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/live/{project_id}/stop")
+def live_stop_endpoint(project_id: str) -> dict:
+    """Остановить dev-сервер продукта."""
+    from factory.services import live_dev as ld
+
+    return ld.stop_server(project_id)
+
+
+@app.get("/api/live/{project_id}/status")
+def live_status_endpoint(project_id: str) -> dict:
+    """Статус живого сервера: адрес, ревизия, что изменилось, число страниц."""
+    from factory.services import live_dev as ld
+
+    return ld.server_status(project_id)
+
+
+@app.get("/api/live/{project_id}/timeline")
+def live_timeline_endpoint(
+    project_id: str,
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=100),
+) -> dict:
+    """Точки таймлайна продукта (коммиты, новый сверху) — git-цикл L95."""
+    from factory.services import live_dev as ld
+
+    s = settings_for(request)
+    items = ld.timeline(Path(s.workdir_root) / project_id, limit=limit)
+    return {"project_id": project_id, "items": [item.as_dict() for item in items]}
+
+
+@app.post("/api/live/{project_id}/checkpoint")
+def live_checkpoint_endpoint(
+    project_id: str, request: Request, req: LiveCheckpointRequest,
+) -> dict:
+    """Закоммитить текущее состояние продукта — точка на таймлайне (L95)."""
+    from factory.services import live_dev as ld
+
+    s = settings_for(request)
+    return ld.checkpoint(Path(s.workdir_root) / project_id, message=req.message)
+
+
+@app.post("/api/live/{project_id}/restore")
+def live_restore_endpoint(project_id: str, request: Request, req: LiveRestoreRequest) -> dict:
+    """Вернуть файлы продукта к точке таймлайна (история не переписывается)."""
+    from factory.services import live_dev as ld
+
+    s = settings_for(request)
+    return ld.restore(Path(s.workdir_root) / project_id, req.sha)
+
+
 @app.get("/api/metrics")
 def api_metrics_view() -> dict:
     """Латентность и коды ответов по эндпоинтам (in-memory, для диагностики)."""

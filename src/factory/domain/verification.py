@@ -46,6 +46,9 @@ class VerificationReport(FactoryModel):
     checks_run: list[str] = Field(default_factory=list)
     test_log: str = ""
     design_contract: dict | None = None
+    # L94: браузерный визуальный цикл (скриншот → дифф → находка). Лежит рядом
+    # с вердиктом DCE, чтобы «где разошлось» было видно в самом отчёте.
+    browser_report: dict | None = None
     design_conformance_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     attempts: int = Field(default=0, ge=0)
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
