@@ -1394,7 +1394,7 @@ dpl_F5kmigB3NTGZtJCtpQCPRJPimxjA: app.main:app через api/index.py, files=44
   несут `salon_id`;
 - **T33/T36/T38** — `tests/test_integrations.py` создан (контракт `TaskGraph.contracts`).
 
-Проверка продукта: `/Users/aleighdinara/miniforge3/bin/python -m pytest -q` →
+Проверка продукта: `python -m pytest -q` →
 `103 passed`, `ruff check --select "E9,F63,F7,F82,F811,F821,F822,F823"` → «All checks
 passed!». `state.json` продукта: 39/39 задач `done`, прогресс `100.0%`.
 

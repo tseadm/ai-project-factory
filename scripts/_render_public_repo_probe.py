@@ -11,7 +11,7 @@ is invalid or unfetchable`, публичный проходит проверку
 отвечает):
 
     python3 scripts/_render_edge_proxy.py --port 8791 &
-    /Users/aleighdinara/miniforge3/bin/python3.12 scripts/_render_public_repo_probe.py
+    python3.12 scripts/_render_public_repo_probe.py
 """
 
 from __future__ import annotations

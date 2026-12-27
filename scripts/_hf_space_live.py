@@ -5,7 +5,7 @@ TLS рвётся), но в системе есть прокси 127.0.0.1:12450 
 и GitHub отвечают. Поэтому замер идёт с прокси в окружении, чтобы и httpx, и
 `git push` подпроцесса шли одним путём:
 
-    /Users/aleighdinara/miniforge3/bin/python3.12 scripts/_hf_space_live.py
+    python3.12 scripts/_hf_space_live.py
 
 Что проверяем на настоящем аккаунте HF (`FACTORY_HF_TOKEN` из `.env.real`):
 

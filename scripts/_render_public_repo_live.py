@@ -3,7 +3,7 @@
 Сеть до api.render.com в этом окружении закрыта напрямую, поэтому запускать с
 локальным CONNECT-релеем (`scripts/_render_edge_proxy.py`, порт 8791):
 
-    /Users/aleighdinara/miniforge3/bin/python3 scripts/_render_public_repo_live.py
+    python3 scripts/_render_public_repo_live.py
 
 Что проверяем на настоящем GitHub и настоящем Render API (ключ владельца):
 
