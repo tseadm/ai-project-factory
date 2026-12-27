@@ -4384,6 +4384,105 @@ JS и CSS этим ходом не переписываются; перетас�
 источнике (иначе панель просит выбрать блок из списка); модель не вызывается вовсе — «покрасить
 в фирменный цвет» визуальный редактор не угадает.
 
+### Конструктор данных и правил: поле → роут → превью (L93)
+
+L82 правит продукт словами, L92 — мышью по разметке. L93 идёт туда, где у продукта обычно
+и кончается «вау»: в **бэкенд**. Перетащил поле в сущность — в `app/db.py` появилась колонка,
+рядом родился `app/<сущность>_routes.py` (список, создание, удаление), к нему тест и
+подключение роутера в `app/main.py`. Модель не вызывается вовсе: поля, таблицы, роуты и
+правила доступа — детерминированные шаблоны по белым спискам, а дальше тот же путь, что у
+L82 и L92: «до-снимок», `run_checks`, история, откат, деплой по флагу.
+
+- **схема — разбор, а не перезапись** — [`parse_schema()`](src/factory/services/backend_edit.py:230)
+  и [`render_schema()`](src/factory/services/backend_edit.py:255): `SCHEMA` из `app/db.py`
+  разбирается на таблицы и колонки ([`Column`](src/factory/services/backend_edit.py:120) помнит
+  имя, SQL-тип и весь хвост `NOT NULL DEFAULT …`, `Table` — строки-ограничения), а нетронутые
+  куски возвращаются **байт в байт**: результат `render_schema(parse_schema(text))` совпадает с
+  исходником, включая комментарии, отступы и `REFERENCES users(id) ON DELETE CASCADE`;
+- **восемь операций** — [`OPS`](src/factory/services/backend_edit.py:87) и
+  [`apply_one()`](src/factory/services/backend_edit.py:565): `field.add` (тип из
+  [`TYPES`](src/factory/services/backend_edit.py:63) и связь `REFERENCES <таблица>(id)`),
+  `field.drop`, `field.type` (смена типа сохраняет `DEFAULT CURRENT_TIMESTAMP` у штампа),
+  `table.add` (сразу `id INTEGER PRIMARY KEY AUTOINCREMENT` и `created_at`), `table.drop`,
+  `route.add` (правило доступа `public` / `auth` / `owner`), `rule.set` (переключить правило у
+  готовых роутов) и `route.drop`;
+- **белые списки, а не «как получится»** — имя поля `^[a-z][a-z0-9_]{1,30}$` (минимум два
+  символа), типы только из [`TYPES`](src/factory/services/backend_edit.py:63) (алиасы
+  `int`/`varchar`/`datetime` сводятся к делу), не больше 16 операций за ход
+  ([`MAX_OPS`](src/factory/services/backend_edit.py:57)), 40 таблиц и 24 колонок. Каркасные
+  таблицы не удаляются ([`PROTECTED_TABLES`](src/factory/services/backend_edit.py:95)), а `id`,
+  `email`, `password_hash`, `token` не переписываются как поля
+  ([`LOCKED_COLUMNS`](src/factory/services/backend_edit.py:96)). Правило `owner` требует колонку
+  `user_id` — без неё операция честно отказывает, а сам `user_id` при `owner` не приходит от
+  клиента: он берётся из сессии;
+- **роуты — шаблон, а не свободная генерация** — [`routes_source()`](src/factory/services/backend_edit.py:719):
+  `GET`/`POST`/`DELETE /api/<таблица>` с меткой
+  [`ROUTES_MARKER`](src/factory/services/backend_edit.py:98), `_guard()` по правилу доступа (401
+  без сессии, «запись не ваша» — 404 у `owner`), и
+  [`tests_source()`](src/factory/services/backend_edit.py:783) — тест на запись, чтение и отказ
+  чужому в изолированной временной БД. Роутер подключается в `app/main.py` строкой
+  `_l93_<таблица>_router` и развязывается при `route.drop`; чужой файл с тем же именем не
+  перетирается;
+- **ход конструктора** — [`apply_ops()`](src/factory/services/backend_edit.py:928): тот же
+  `apply_edits` / `run_checks` / `append_history` / `deploy_now`, плюс поля `ops`, `tests` и
+  `reverted` в [`BackendResult`](src/factory/services/backend_edit.py:879). Перед правкой и после
+  неё прогоняются **тесты продукта**
+  ([`run_product_tests()`](src/factory/services/backend_edit.py:849): нет тестов или `pytest` —
+  честный `skipped`). Если тесты были зелёными и покраснели после правки, ход отменяется, файлы
+  возвращаются `revert_last`, в ответе `reverted: true` и причина;
+- **сверка «скрипт ↔ API»** — [`src/factory/services/api_wiring.py`](src/factory/services/api_wiring.py)
+  (новый модуль): JS-вызовы (`fetch`, `axios.get`, `XMLHttpRequest.open`) сверяются с роутами
+  FastAPI/Flask через `ast` ([`py_routes()`](src/factory/services/api_wiring.py:228) понимает
+  `APIRouter(prefix=…)`, `app.include_router` и Flask `methods=`), путь нормализуется
+  ([`normalize_path()`](src/factory/services/api_wiring.py:92)), а `{item_id}` матчится любым
+  сегментом ([`paths_match()`](src/factory/services/api_wiring.py:127)). Отчёт
+  [`ApiWiringReport`](src/factory/services/api_wiring.py:287) несёт `missing`/`unused`, а
+  [`as_lines()`](src/factory/services/api_wiring.py:340) печатает «вызов без роута: GET /api/orders»
+  — ровно то, что раньше проскакивало зелёным;
+- **`.py` теперь правятся и в чате** — [`is_editable()`](src/factory/services/chat_edit.py:149)
+  пускает `.py` продукта, а [`run_checks()`](src/factory/services/chat_edit.py:330) для затронутых
+  файлов добавляет `ast.parse`, [`import_audit`](src/factory/services/import_audit.py) (имя,
+  которого нет ни в одном локальном модуле) и сверку `api_wiring`;
+- **страница «Данные и правила»** — [`page()`](src/factory/services/backend_edit.py:1328), маршрут
+  `GET /edit/<project_id>/backend`: дерево сущностей с полями и связями, правило доступа у каждой
+  таблицы, drag&drop поля на сущность (тип из белого списка), кнопка «Применить» и дифф с итогом
+  хода. Рядом API: `GET /api/backend/<project_id>` (снимок: таблицы, доступ, роуты, `missing`) и
+  `POST /api/backend/apply` (пачка операций → правки → проверки → превью → деплой), а в SPA —
+  карточка «Data & rules — drag a field, get a route (L93)».
+
+```bash
+# живой пробник: разбор схемы, восемь операций, ход с откатом и настоящий uvicorn
+.venv/bin/python scripts/_l93_live_probe.py
+```
+
+```json
+{
+  "ok": true,
+  "phases": {
+    "schema": {"tables": ["sessions", "users"], "roundtrip_byte_for_byte": true,
+               "calls": ["GET /api/orders", "GET /api/auth/me"], "missing": ["GET /api/orders"],
+               "routes_known": true, "table_add_on_small_schema": true},
+    "ops": {"columns": ["id", "total", "created_at", "user_id"], "schema_has_link": true,
+            "rules_refused": [true, true, true], "routes_source_ok": true,
+            "tests_source_ok": true, "route_drop_marks_files": true},
+    "turn": {"changed": ["app/db.py", "app/orders_routes.py", "tests/test_orders.py", "app/main.py"],
+             "before_tests": "passed", "after_tests": "passed", "wired": true,
+             "outline_access": "owner",
+             "outline_routes": ["DELETE /api/orders/{item_id}", "GET /api/orders", "POST /api/orders"],
+             "revert_turn": {"reverted": true, "ok": false},
+             "rollback_restores_db": true, "rollback_removes_routes": true},
+    "server": {"outline_tables": ["sessions", "users"], "apply_ok": true,
+               "apply_tests_after": "passed", "panel_status": 200, "product_route_works": true}
+  }
+}
+```
+
+Честные границы: конструктор меняет **схему SQLite-каркаса L83** и роуты по шаблону — своей
+бизнес-логики (расчёт цены, письма, очереди) он не пишет, это по-прежнему чат L82; правятся
+таблицы из `SCHEMA` в `app/db.py` (миграции и ORM не разбираются); `route.add` не перетирает
+чужой файл роутов; правило `owner` работает только с колонкой `user_id`; `skipped` в тестах
+продукта — не «зелёный»; `api_wiring` сверяет пути и методы, но не форму тела запроса.
+
 ## Тесты
 
 ```bash
@@ -4392,7 +4491,7 @@ pytest
 
 Тесты герметичны: [`tests/conftest.py`](tests/conftest.py) на время сессии отключает чтение `.env`, поэтому значения приходят только из `os.environ`, который выставляют сами тесты. Рабочие ключи 2GIS/Yelp и включённый живой поиск в `.env` владельца на прогон не влияют.
 
-Покрыто (3201 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
+Покрыто (3265 тестов): модели (валидация, ранжирование, DAG-проверка), гейты (блокировка protected-действий), Budget Router (исчерпание квот, эскалация), фильтр реальности (дубли, регулируемые сферы), mock-LLM (строгий JSON), веб-слой (health, потоки, гейты, сигналы, деплой, статика), приёмка макета DCE (сборка контракта и спеки, авторские состояния `loading`/`error` из `requiredStates`, замороженный эталон visual-diff — повторное использование, `--rebaseline`, пометка «макет изменился», разбор отчёта, `skipped`/`error` как «нет вердикта», вердикт в верификаторе, команда `factory dce-check` — коды 0/1/2 и `--json`; всё на фейковом бинаре, без node и браузера), проспектинг ([`tests/test_outreach.py`](tests/test_outreach.py): валидация тега OSM против инъекции в Overpass QL, фильтр лидов без канала связи и дублей — включая дубль по одному e-mail, перебор зеркал Overpass при 502 и остановка на пустом 200, подстановка города из района запроса, кэш и изоляция сети, персонализация письма и фолбэк без LLM, отказ `PermissionDenied` для pending-гейта, для чужого лида и для гейта другого типа, `unlocks=[send_to_customer:<id>]` на каждого адресата в `growth_node`, dry-run и запись `denied` в `outreach_log`, отсутствие повторной отправки при resume, список отказов `OptOutStore` — адрес и `*@домен`, идемпотентность, переживание перезапуска, fail-closed на битом файле, блокировка отправки при одобренном гейте, честные статусы `suppressed`/`channel_unsupported`, видимость через `factory leads` и `/api/outreach/{project}`), проспектинг, часть вторая ([`tests/test_outreach_plus.py`](tests/test_outreach_plus.py): шаблоны по категориям — алиасы OSM и справочников, персонализация и лимиты `render()`, разные тексты у разных категорий, шаблон как фолбэк и как рамка промпта, дозаполнение «половины» JSON от LLM; отписка в один клик — roundtrip подписи и отказ подделанному токену, `List-Unsubscribe-Post` только при заданном URL, `apply_token()` гасит адрес, идемпотентен и не отдаёт 500 при сбое стора, `GET` показывает подтверждение и ничего не меняет, `POST` отписывает, эндпоинт работает при `FACTORY_REQUIRE_API_KEY=true`; пул ящиков — чтение реестра и терпимость к битому файлу, дедупликация отправителей, выбор наименее загруженного за сутки, `count_today_sender` без dry-run, ротация двух ящиков с `sender` в журнале, `MailPool.from_settings`, `mail-test --all`, `--login-only` и пропуск ящика с `enabled: false`; справочники — 2GIS-контакты и атрибуция, пропуск записей без названия, Yelp только телефонные лиды, без ключей сеть не трогается, сетевая/HTTP-ошибка → пустой список, `enrich()` только пустых полей и пропуск чужого бизнеса, слияние с OSM и дедупликация, живучесть при сломанном справочнике, юнит-экономика LLM — цена модели по приоритету конфиг → публичный прайс → free → unknown, деньги за вход И выход токенов, привязка расхода к потоку через `bind_project`, накопитель `llm_spend.json`, строка расхода в отчёте и `factory cost`), последняя миля публикации ([`tests/test_publish_lastmile.py`](tests/test_publish_lastmile.py): одобренный гейт `public_comm` доводит черновик до записи публикации, pending — отказ без внешних вызовов, повторный вызов идемпотентен (`already: true`), гейт без потока/без черновика — внятная ошибка, `factory resume` после публикации не дублирует отправку, `factory publish --gate/--json` и пакетный обход одобренных гейтов, `gate decide --approve` публикует сам, `--no-publish` оставляет решение без публикации, `POST /api/gates/{id}/decide` возвращает блок `publication` и не трогает гейты других типов).
 
 Изоляция арендаторов — не только файловая (L29): [`tests/test_tenant_isolation.py`](tests/test_tenant_isolation.py) — у гейта и у потока теперь есть владелец, чужой гейт не читается, не решается и не разблокирует действие, чужой поток не читается и не запускается (`PermissionDenied` + `tenant.access_denied` в аудите), глобальный процесс не читает записи тенанта, а `Settings(tenant_id=…)` уводит в `data/tenants/<slug>/` ещё и журнал отправок, каталог деплоя и снапшоты Notion.
 
@@ -5164,6 +5263,27 @@ GitHub sync и свой домен (L90): [`tests/test_github_sync.py`](tests/te
 через API, лимит операций в схеме — 422, `/edit/<id>`, карточка SPA). Живой пробник —
 [`scripts/_l92_live_probe.py`](scripts/_l92_live_probe.py) (`"ok": true`, включая настоящий
 `uvicorn`). Вместе с L92 полный набор — `3201 passed`.
+
+Конструктор данных и правил (L93): [`tests/test_backend_edit.py`](tests/test_backend_edit.py) —
+сверка «скрипт ↔ API» (`normalize_path`, посегментный `paths_match` с плейсхолдером,
+`js_api_calls` по `fetch`/`axios`/`XHR`, `py_routes` с `prefix` и Flask `methods`,
+`check_api_wiring`: `missing`/`unused`, вендоры и `node_modules` не читаются), разбор схемы с
+roundtrip байт в байт (ограничения с запятыми внутри, `Column.kind` для всех типов, честный
+`None` без `SCHEMA`), все восемь операций (`table.add` с `id` и `created_at`, `field.add` со
+связью `REFERENCES`, `field.type`, `field.drop`, отказы на кривые имена и типы, каркасные
+таблицы и `id`/`email`/`password_hash`/`token` под замком, `route.add` по трём правилам
+доступа, `owner` без `user_id` отказывает, `rule.set`, `route.drop`), генераторы
+(`routes_source` компилируется, у `owner` `user_id` не в форме, а из сессии, `public` без
+охранника, `tests_source`, `wire_main`/`unwire_main`, `run_product_tests` даёт `skipped` без
+`pytest`), полный ход (дифф, «до-снимок», история, два хода, `route.drop` удаляет файлы и
+развязывает `main`, чужой роут не перетирается, лимит `MAX_OPS`, пустой ход, отсутствие
+проекта/схемы/`main.py`, откат при регрессе тестов, настоящий каркас `app_scaffold.ensure` с
+`before`/`after` `passed`), снимок `outline_payload`, страница `/edit/<id>/backend` и
+веб-маршруты (`GET /api/backend/<id>`, `POST /api/backend/apply`, 422 на длинную пачку), а
+также правки `.py` в чат-петле L82 (`is_editable`, битый `.py` — ошибка формата, `fetch` без
+роута — замечание связности, пропавший импорт). Живой пробник —
+[`scripts/_l93_live_probe.py`](scripts/_l93_live_probe.py) (`"ok": true`, включая настоящий
+`uvicorn` фабрики и продукта). Вместе с L93 полный набор — `3265 passed`.
 
 ## Дорожная карта (из спецификации)
 
@@ -6184,6 +6304,31 @@ v0, Base44), но их взлёт сделан не глубиной кода, �
   Честные границы: правится только HTML продукта; перетаскивание — внутри одного родителя;
   `text` теряет вложенные теги; `duplicate` не переносит обработчики; модель не вызывается.
   [Раздел](#визуальный-редактор-перетащить-блок-вместо-написать-в-чат-l92)
+
+- [x] **L93 (P0) — конструктор данных и правил: перетащить поле → роут → превью.**
+  Запрос владельца: «можно ли сделать так, чтобы через дизайн (то есть перетаскивание) юзер
+  мог сам менять бизнес-логику и бэкенд? это же ещё один вау-эффект».
+  Сделано: [`src/factory/services/api_wiring.py`](src/factory/services/api_wiring.py) — сверка
+  «скрипт ↔ API» (JS-вызовы против роутов FastAPI/Flask через `ast`, плейсхолдер матчится любым
+  сегментом, `missing`/`unused`);
+  [`src/factory/services/backend_edit.py`](src/factory/services/backend_edit.py) — разбор `SCHEMA`
+  из `app/db.py` с roundtrip байт в байт, восемь операций (`field.add`/`drop`/`type`,
+  `table.add`/`drop`, `route.add`/`drop`, `rule.set`) по белым спискам, генерация
+  `app/<таблица>_routes.py`, `tests/test_<таблица>.py` и подключения в `app/main.py`, ход
+  `apply_ops` с прогоном тестов продукта до и после и откатом при регрессе, снимок
+  `outline_payload`, страница `/edit/<id>/backend`; в `chat_edit` `.py` открыт для правок, а
+  `run_checks` добавил `ast.parse`, `import_audit` и `api_wiring`. Веб: `GET /api/backend/<id>`,
+  `POST /api/backend/apply`, `GET /edit/<id>/backend`; SPA-карточка «Data & rules — drag a field,
+  get a route (L93)».
+  Живой пробник: разбор схемы каркаса L83 байт в байт, восемь операций с отказами на каркасные
+  таблицы, ход пишет схему, роуты, тест и подключение, тесты продукта остаются зелёными, регресс
+  откатывает файлы, живой uvicorn фабрики отдаёт снимок, принимает пачку операций и панель, а
+  затем сам продукт отвечает на созданный роут (`POST /api/orders` → 201).
+  Честные границы: меняется схема SQLite-каркаса L83 и роуты по шаблону — своей бизнес-логики
+  (расчёт, письма, очереди) конструктор не пишет, это по-прежнему чат L82; чужие файлы роутов не
+  перетираются; `owner` требует колонку `user_id`; `api_wiring` сверяет пути и методы, но не тело
+  запроса.
+  [Раздел](#конструктор-данных-и-правил-поле--роут--превью-l93)
 
 ## API для разработчиков
 
