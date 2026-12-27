@@ -19,6 +19,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -62,7 +64,29 @@ class TestVercelConfig:
         cfg = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
         fn = cfg["functions"]["api/index.py"]
         assert fn["includeFiles"] == "src/**"
-        assert fn["runtime"].startswith("python3")
+        # Рантайм НЕ задаётся здесь: Vercel ждёт `name@version`, а голый
+        # `python3.12` валит сборку («Function Runtimes must have a valid
+        # version» — проверено живым деплоем). Версию Python берут из
+        # `.python-version`, и он обязан уехать в сборку.
+        assert "runtime" not in fn
+        version = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
+        assert version.startswith("3.12")
+
+    def test_the_upload_keeps_what_the_build_needs(self):
+        """`.python-version` задаёт Python, `README.md` читает hatchling.
+
+        Оба были в `.vercelignore` — и сборка падала: сначала «Using Python
+        3.12 from .python-version» не срабатывало, потом `hatchling.build.build_wheel`
+        ругался `OSError: Readme file does not exist: README.md`.
+        """
+        ignore = (ROOT / ".vercelignore").read_text(encoding="utf-8").splitlines()
+        excluded = {
+            line.strip()
+            for line in ignore
+            if line.strip() and not line.strip().startswith("#")
+        }
+        assert ".python-version" not in excluded
+        assert "README.md" not in excluded
 
     def test_secrets_are_excluded_from_the_bundle(self):
         ignore = (ROOT / ".vercelignore").read_text(encoding="utf-8").splitlines()
@@ -129,7 +153,7 @@ class TestLanding:
         html = self._index()
         for node in ("ideation", "pitch", "design", "execution", "release", "strategy"):
             assert node in html
-        assert "3678" in html
+        assert "3705" in html
 
     def test_the_real_design_preview_is_shipped(self):
         demo = ROOT / "landing" / "demo" / "design-preview.html"
@@ -234,3 +258,79 @@ class TestLocalCi:
         doc = (ROOT / "docs" / "DEPLOY.md").read_text(encoding="utf-8")
         assert ".githooks" in doc or "core.hooksPath" in doc
         assert "spending limit" in doc
+
+
+@pytest.fixture()
+def demo_env(tmp_path, monkeypatch):
+    """Герметичный mock-режим забега: свои каталоги, БД чекпоинтов и гейты."""
+    monkeypatch.setenv("FACTORY_ENV", "test")
+    monkeypatch.setenv("FACTORY_LLM_BACKEND", "mock")
+    monkeypatch.setenv("FACTORY_AUTO_APPROVE_GATES", "true")
+    monkeypatch.setenv("FACTORY_CHECKPOINT_DB_PATH", str(tmp_path / "ckpt.sqlite3"))
+    monkeypatch.setenv("FACTORY_WORKDIR_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setenv("FACTORY_GATES_DIR", str(tmp_path / "gates"))
+    from factory.config import clear_settings_cache
+
+    clear_settings_cache()
+    yield tmp_path
+    clear_settings_cache()
+
+
+class TestGitLessServerless:
+    """Vercel-рантайм без бинарника git: забег обязан идти, версионирование — нет.
+
+    Инцидент: `POST /api/threads/run` на Vercel отвечал 500 — `git.init()` в узле
+    execution падал `FileNotFoundError: [Errno 2] No such file or directory: 'git'`.
+    Поток оставался не-терминальным и занимал слот параллельных проектов, поэтому
+    следующий запуск получал 429 «потолок параллельных проектов процесса: 1/1».
+    """
+
+    @staticmethod
+    def _service(workdir: Path, monkeypatch):
+        from factory.services import git_service
+
+        monkeypatch.setattr(git_service, "git_available", lambda: False)
+        return git_service.GitService(workdir)
+
+    def test_the_service_sees_that_git_is_gone(self, tmp_path, monkeypatch):
+        svc = self._service(tmp_path, monkeypatch)
+        assert svc.available is False
+        assert svc.is_repo() is False
+
+    def test_scaffold_commit_and_rollback_are_quiet_no_ops(self, tmp_path, monkeypatch):
+        svc = self._service(tmp_path, monkeypatch)
+        svc.init()
+        assert svc.commit_all("chore: initial scaffold") == ""
+        assert svc.changed_paths() == []
+        svc.rollback()
+        assert not (tmp_path / ".git").exists()
+
+    def test_files_are_still_written_whole(self, tmp_path, monkeypatch):
+        """Продукт собирается записью файлов — без git она работает как раньше."""
+        svc = self._service(tmp_path, monkeypatch)
+        assert svc.write_files({"index.html": "<h1>ok</h1>"}) == ["index.html"]
+        assert (tmp_path / "index.html").read_text(encoding="utf-8") == "<h1>ok</h1>"
+
+    def test_patch_asks_for_git_loudly(self, tmp_path, monkeypatch):
+        """Патч применить нечем — это GitError, а не тихая «зелень»."""
+        from factory.services.git_service import GitError
+
+        svc = self._service(tmp_path, monkeypatch)
+        with pytest.raises(GitError, match="git недоступен"):
+            svc.apply_patch("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n")
+
+    def test_a_full_run_finishes_without_git(self, demo_env, monkeypatch):
+        """Тот самый 500: забег целиком, но без единого вызова git."""
+        from factory.graph.builder import create_factory_graph
+        from factory.services import git_service
+
+        monkeypatch.setattr(git_service, "git_available", lambda: False)
+        g = create_factory_graph()
+        try:
+            out = g.run("no-git", initial={"project_id": "no-git", "thread_id": "no-git"})
+        finally:
+            g.close()
+        assert out["phase"] == "awaiting_release"
+        project = Path(demo_env) / "projects" / "no-git"
+        assert not (project / ".git").exists(), "git init всё-таки случился"
+        assert list(project.iterdir()), "продукт пуст: файлы не записались"

@@ -17,7 +17,9 @@ __pycache__
 .pytest_cache
 .ruff_cache
 
-# Тесты, пробники, отчёты и метаданные репозитория — не нужны в рантайме
+# Тесты, пробники, отчёты и метаданные репозитория — не нужны в рантайме.
+# README.md и .python-version исключать нельзя: первый нужен hatchling
+# (`pyproject.toml → readme`), второй задаёт версию Python в сборке Vercel.
 tests
 scripts
 .vercel
@@ -26,6 +28,4 @@ Makefile
 compose.yaml
 Dockerfile
 .dockerignore
-.python-version
-README.md
 SPEC.md

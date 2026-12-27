@@ -40,7 +40,9 @@ curl -s https://<выданный-адрес>/api/health
 - уводит рабочий каталог в `/tmp/factory-demo`, иначе `Settings` прочитал бы `.env` из
   репозитория;
 - включает демо-профиль: `FACTORY_ENV=dev`, `FACTORY_LLM_BACKEND=mock`,
-  `FACTORY_AUTO_APPROVE_GATES=true`, `FACTORY_MAX_PARALLEL_PROJECTS=1`.
+  `FACTORY_AUTO_APPROVE_GATES=true`, `FACTORY_MAX_PARALLEL_PROJECTS=16`
+  (потолок 1/1 делал стенд одноразовым: демо-поток встаёт на `awaiting_release`
+  и слот не отдаёт, второй запуск получал 429).
 
 Ожидаемый ответ `/api/health`:
 
@@ -52,34 +54,74 @@ curl -s https://<выданный-адрес>/api/health
 строит (mock-LLM), данных владельца не видит и живёт, пока запущен процесс и туннель.
 Бесплатный ngrok для браузера показывает заглушку «Visit Site» — это его норма, не ошибка.
 
-## 3. Vercel (serverless, нужен доступ к `api.vercel.com`)
+## 3. Vercel: живой демо-стенд (работает)
 
-Обвязка готова и проверена локально; упирается только в сеть.
+**<https://ai-project-factory-zeta.vercel.app>** — проект `gafuradms-projects/ai-project-factory`,
+привязан к репозиторию, деплой продакшена на каждый `vercel --prod`.
 
 ```bash
 sh scripts/deploy_vercel.sh            # берёт FACTORY_VERCEL_TOKEN из .env.real
 vercel ls --token "$FACTORY_VERCEL_TOKEN"   # что уже задеплоено
 ```
 
-Диагностика сети (до деплоя):
+### Сеть: сама машина наружу не ходит
+
+Прямой `curl` к `api.vercel.com`, `api.render.com`, `huggingface.co` отдаёт `000` даже при
+поднятом VPN: трафик идёт только через локальный прокси Sakura VPN (`scutil --proxy` →
+`HTTPProxy/HTTPSProxy 127.0.0.1:12450`). Поэтому деплой — через него:
 
 ```bash
-curl -s -o /dev/null -m 8 -w 'api.vercel.com: %{http_code}\n' https://api.vercel.com/
-curl -s -o /dev/null -m 8 -w 'api.render.com: %{http_code}\n' https://api.render.com/
-curl -s -o /dev/null -m 8 -w 'huggingface.co: %{http_code}\n' https://huggingface.co/
+HTTPS_PROXY=http://127.0.0.1:12450 HTTP_PROXY=http://127.0.0.1:12450 \
+  sh scripts/deploy_vercel.sh
 ```
 
-`000` = соединение не устанавливается (так ведёт себя эта машина без рабочего VPN).
-`308/200/401` = доступ есть, можно деплоить.
+`curl -x http://127.0.0.1:12450 …` — то же для проверок. `000` без `-x` — не поломка стенда,
+а отсутствие прокси в конкретной команде.
 
-После `vercel --prod` проверить три адреса: `/api/health` (`llm_backend: mock`), `/` (SPA
-дашборда), `/gallery`. Если стенд не нужен публично — удалить: `vercel rm ai-project-factory`.
+### Что пришлось починить в сборке (каждая правка — из живого лога)
+
+| Симптом в логе Vercel | Причина | Правка |
+|---|---|---|
+| `Error: Function Runtimes must have a valid version, for example now-php@1.0.0` | `"runtime": "python3.12"` в `vercel.json` — платформа ждёт `name@version` | поле `runtime` убрано; версию Python задаёт `.python-version` |
+| `uv sync` → `hatchling.build.build_wheel` → `OSError: Readme file does not exist: README.md` | `README.md` и `.python-version` были в `.vercelignore`, а `pyproject.toml → readme` и сборке они нужны | оба файла из `.vercelignore` убраны (с комментарием, чтобы не вернули) |
+| `POST /api/threads/run` → **500**, в логах функции `FileNotFoundError: 'git'` в `git_service.py` | в serverless-рантайме нет бинарника `git`, а узел execution делает `git init` | [`GitService`](../src/factory/services/git_service.py) проверяет `git_available()`: без git `init/commit/rollback` — тихие no-op, `apply_patch` → `GitError`, исполнитель просит полные файлы вместо диффа |
+| второй запуск → **429** «потолок параллельных проектов процесса: 1/1» | демо-поток встаёт на `awaiting_release` (гейт `public_comm` — только человеку) и слот не отдаёт | `FACTORY_MAX_PARALLEL_PROJECTS=16` в [`api/index.py`](../api/index.py) (обнулить нельзя: `ge=1`) |
+
+Проверено живьём после этих правок:
+
+```bash
+curl -x http://127.0.0.1:12450 -s https://ai-project-factory-zeta.vercel.app/api/health
+# {"status":"ok","env":"dev","llm_backend":"mock","auto_approve_gates":true,"providers_enabled":[]}
+curl -x http://127.0.0.1:12450 -s -o /dev/null -w '%{http_code}\n' \
+  https://ai-project-factory-zeta.vercel.app/            # 200 (SPA дашборда)
+# /gallery → 200, /api/config → 200, /api/threads → 200
+curl -x http://127.0.0.1:12450 -s -X POST https://ai-project-factory-zeta.vercel.app/api/threads/run \
+  -H 'Content-Type: application/json' \
+  -d '{"thread_id":"smoke-1","idea":"Сервис бронирования переговорок для коворкингов"}'
+# 200, {"phase":"awaiting_release", …} за ~2 с — и так три раза подряд
+```
+
+### Честные границы живого стенда
+
+- **git в рантайме нет** — истории коммитов, `git apply` и git-панели на стенде не будет;
+  файлы продукта пишутся целиком, забег от этого не падает;
+- **поток встаёт на `awaiting_release`** — публикацию в свет подтверждает человек, поэтому
+  `/api/showcase/<id>` (витрина релиза) отдаёт `404`, и это правильное поведение, а не баг;
+- **диск эфемерный**: `/tmp/factory-demo` живёт, пока жив контейнер; данные прогонов
+  исчезают вместе с ним, между инстансами ничего не переносится;
+- `memory` в `vercel.json` игнорируется на Active CPU billing (предупреждение сборки);
+- на стенде нет ни одного ключа владельца: `mock`-LLM, деплой в dry-run, почта/публикации
+  выключены (гейты `spend_approval`/`public_comm`/`hosting_upgrade` авто-одобрение не пробивает).
+
+Если стенд не нужен публично — удалить: `vercel rm ai-project-factory`.
 
 ## 4. Render / Hugging Face
 
 Токены уже в `.env.real` (`FACTORY_RENDER_API_KEY`, `FACTORY_HF_TOKEN`), код фабрики умеет
 и то и другое (`factory deploy`, [`src/factory/services/backend_hosting.py`](../src/factory/services/backend_hosting.py)).
-Ограничение то же: `api.render.com` и `huggingface.co` с этой машины не отвечают.
+Через прокси `api.render.com` и `huggingface.co` теперь отвечают (`200`), но **деплой туда
+не выполнялся**: это площадки под продукты фабрики, а публичный демо-стенд (раздел 3) живёт
+на Vercel. Чтобы поднять продукт: `factory deploy <project_id>` с `HTTPS_PROXY` из окружения.
 
 ## 5. CI: почему в приватном репозитории джобы не стартуют
 
@@ -112,4 +154,4 @@ GitHub-hosted раннеров в приватном репозитории пл
    python3 -m pytest -q
    ```
 
-Локально набор зелёный всегда: `3699 passed`, `ruff` чистый.
+Локально набор зелёный всегда: `3705 passed`, `ruff` чистый.

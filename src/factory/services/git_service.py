@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
 
 logger = logging.getLogger("factory.git")
+
+_warned_no_git = False
 
 _CREDENTIALS_IN_URL = re.compile(r"(https?://)([^/@\s]+)@")
 
@@ -40,6 +43,17 @@ def mask_credentials(text: str) -> str:
     return _CREDENTIALS_IN_URL.sub(r"\1***@", text)
 
 
+def git_available() -> bool:
+    """Есть ли в этом окружении бинарник git.
+
+    Serverless-рантайм (Vercel) его не содержит: без этой проверки первый же
+    `git init` в узле execution ронял забег FileNotFoundError, поток оставался
+    не-терминальным и занимал слот параллельных проектов. Здесь git — удобство,
+    а не суть: продукт собирается, версионирование просто отключается.
+    """
+    return shutil.which("git") is not None
+
+
 class GitError(Exception):
     pass
 
@@ -47,8 +61,19 @@ class GitError(Exception):
 class GitService:
     def __init__(self, workdir: Path):
         self.workdir = workdir
+        self.available = git_available()
+        if not self.available:
+            global _warned_no_git
+            if not _warned_no_git:
+                _warned_no_git = True
+                logger.warning(
+                    "git не найден в PATH — версионирование продукта отключено "
+                    "(забег идёт без коммитов)"
+                )
 
     def _run(self, *args: str, check: bool = True) -> str:
+        if not self.available:
+            return ""
         try:
             r = subprocess.run(
                 ["git", *args],
@@ -70,6 +95,8 @@ class GitService:
         return mask_credentials(r.stdout).strip()
 
     def init(self) -> None:
+        if not self.available:
+            return
         if not (self.workdir / ".git").exists():
             self._run("init")
             # Локальная идентичность (не зависит от глобального git config)
@@ -80,6 +107,8 @@ class GitService:
 
     def _commit_if_changes(self, message: str) -> str:
         """Коммит только если есть staged-изменения (иначе git commit упадёт)."""
+        if not self.available:
+            return ""
         r = subprocess.run(
             ["git", "diff", "--cached", "--quiet"],
             cwd=self.workdir,
@@ -118,7 +147,12 @@ class GitService:
         Без `paths` используется `git add -A`, который затягивает в коммит любой
         мусор в каталоге (случайные файлы, кэши, вывод чужих команд). Вызывающий
         код, который знает свои файлы (исполнитель, QA), обязан передать `paths`.
+
+        Без git (serverless) коммита нет и возвращается пустой sha: файлы уже
+        записаны на диск, продукт собран, терять из-за этого забег нельзя.
         """
+        if not self.available:
+            return ""
         if paths:
             existing = [p for p in dict.fromkeys(paths) if (self.workdir / p).exists()]
             if existing:
@@ -135,7 +169,7 @@ class GitService:
 
     def has_remote(self, name: str = "origin") -> bool:
         """Есть ли настроенный remote (без сетевого вызова)."""
-        if not self.is_repo():
+        if not self.available or not self.is_repo():
             return False
         r = subprocess.run(
             ["git", "remote", "get-url", name],
@@ -271,6 +305,8 @@ class GitService:
 
     def _path_in_git(self, path: str) -> bool:
         """Есть ли файл в HEAD (закоммичен ранее)."""
+        if not self.available:
+            return False
         r = subprocess.run(
             ["git", "cat-file", "-e", f"HEAD:{path}"],
             cwd=self.workdir,
@@ -281,6 +317,8 @@ class GitService:
 
     def _read_head(self, path: str) -> str | None:
         """Содержимое файла из HEAD (raw-строка) или None, если файла нет."""
+        if not self.available:
+            return None
         r = subprocess.run(
             ["git", "show", f"HEAD:{path}"],
             cwd=self.workdir,
@@ -371,6 +409,8 @@ class GitService:
         Поэтому генерируем патч САМИМ git (diff --no-index) между содержимым HEAD
         и желаемым содержимым — git сам выставит корректный hunk-заголовок.
         """
+        if not self.available:
+            raise GitError("git недоступен в этом окружении: патч собрать нечем")
         new_content = "\n".join(new_lines) + "\n" if new_lines else ""
         # абсолютные пути: git diff --no-index резолвит относительно cwd (= workdir),
         # относительные пути .factory_old.tmp задваивались бы относительно workdir
@@ -433,6 +473,11 @@ class GitService:
             --recount ('patch does not apply') — их счётчики уже верные от git.
         Поэтому каждая секция пробует сначала --recount, а при неудаче — plain.
         """
+        if not self.available:
+            raise GitError(
+                "git недоступен в этом окружении: применить патч нечем "
+                "(используйте полную запись файлов)"
+            )
         clean = self._sanitize_patch(patch_text)
         clean = self._fix_existing_new_files(clean)
         sections = self._split_sections(clean)

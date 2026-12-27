@@ -298,6 +298,11 @@ class TaskExecutor(Agent):
             return ExecutorResult(task, ok=False, run_state=run, message=run.notes)
 
         write_mode = getattr(settings, "executor_write_mode", "files")
+        if write_mode == "diff" and not getattr(self.git, "available", True):
+            # Serverless-рантайм без git: применить патч нечем (git apply),
+            # поэтому просим полные файлы — их пишем сами через write_files.
+            write_mode = "files"
+            self.log(f"{task.task_id}: git недоступен — режим files вместо diff")
 
         # L50: в пофайловом режиме общий промпт задачи не нужен — каждый файл
         # получает свой короткий промпт (см. `_write_per_file`).
