@@ -1,0 +1,49 @@
+#!/bin/sh
+# Локальный CI вместо GitHub Actions (L102).
+#
+# В приватном репозитории минуты Actions платные, и джобы не стартуют, пока не поднят
+# spending limit. Хук гоняет те же шаги, что и `.github/workflows/ci.yml`, до пуша —
+# ровно там, где ошибка ещё дёшева.
+#
+# Включить один раз:
+#     git config core.hooksPath .githooks
+# Выключить:
+#     git config --unset core.hooksPath
+#
+# Интерпретатор: $PYTHON, иначе первый из PATH/домашних, у кого есть ruff.
+# Если такого нет — хук честно пропускает проверки и не блокирует пуш.
+
+set -eu
+
+cd "$(dirname "$0")/.."
+
+PY="${PYTHON:-}"
+if [ -z "$PY" ]; then
+    for cand in python3 python /usr/local/bin/python3 /opt/homebrew/bin/python3 \
+                "$HOME/miniforge3/bin/python" "$HOME/.local/bin/python3"; do
+        if command -v "$cand" >/dev/null 2>&1 && "$cand" -m ruff --version >/dev/null 2>&1; then
+            PY="$cand"
+            break
+        fi
+    done
+fi
+
+if [ -z "$PY" ]; then
+    echo "pre-push: нет интерпретатора с ruff — проверки пропущены (задайте PYTHON=...)" >&2
+    exit 0
+fi
+
+if ! "$PY" -m pytest --version >/dev/null 2>&1; then
+    echo "pre-push: у $PY нет pytest — проверки пропущены (задайте PYTHON=...)" >&2
+    exit 0
+fi
+
+# Набор тот же, что в CI (`src tests`), плюс новые чистые файлы витрины.
+# Старые пробники `scripts/_*.py` в CI не проверяются: у них свой долг по линту.
+echo "pre-push: $PY — ruff"
+"$PY" -m ruff check src tests api scripts/demo_stand.py
+
+echo "pre-push: $PY — pytest"
+"$PY" -m pytest -q
+
+echo "pre-push: зелено, пушу"

@@ -148,3 +148,89 @@ class TestLaunchKit:
         assert "Позиционирование" in doc
         assert "Чего не обещаем" in doc
         assert "Product Hunt" in doc
+
+
+def _stand_module():
+    """Загрузить `scripts/demo_stand.py` как модуль — он не часть пакета."""
+    import importlib.util
+
+    path = ROOT / "scripts" / "demo_stand.py"
+    spec = importlib.util.spec_from_file_location("demo_stand", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestDemoStand:
+    """Стенд на этой машине (и туннель) — та же гигиена, что у serverless-точки."""
+
+    def test_the_stand_script_exists(self):
+        assert (ROOT / "scripts" / "demo_stand.py").is_file()
+
+    def test_owner_keys_are_stripped_not_overridden(self):
+        """`FACTORY_*` владельца не просто перебиваются — их в окружении не остаётся."""
+        module = _stand_module()
+        clean = module.demo_env(
+            {
+                "FACTORY_OPENROUTER__API_KEY": "sk-or-not-a-real-key",
+                "FACTORY_VERCEL_TOKEN": "tok",
+                "FACTORY_LLM_BACKEND": "openrouter",
+                "PATH": "/usr/bin",
+            }
+        )
+        assert clean == {"PATH": "/usr/bin"}
+
+    def test_the_stand_leaves_the_repo_so_dotenv_is_not_read(self):
+        """`Settings` читает `.env` из cwd — стенд уходит в /tmp, иначе ключи владельца рядом."""
+        src = (ROOT / "scripts" / "demo_stand.py").read_text(encoding="utf-8")
+        assert "os.chdir(DEMO_ROOT)" in src
+        assert 'DEMO_ROOT = Path("/tmp/factory-demo")' in src
+
+    def test_check_reports_the_demo_profile_even_with_owner_keys(self):
+        """Загрязнённое окружение не должно попадать на стенд: профиль остаётся mock/dev."""
+        polluted = {
+            "FACTORY_LLM_BACKEND": "openrouter",
+            "FACTORY_ENV": "prod",
+            "FACTORY_AUTO_APPROVE_GATES": "false",
+            "FACTORY_OPENROUTER__API_KEY": "sk-or-not-a-real-key",
+        }
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), **polluted}
+        out = subprocess.run(  # noqa: S603 — свой же интерпретатор, аргументы фиксированы
+            [sys.executable, str(ROOT / "scripts" / "demo_stand.py"), "--check"],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert out.returncode == 0, out.stderr[-2000:]
+        line = out.stdout.strip().splitlines()[-1]
+        assert "backend=mock" in line
+        assert "env=dev" in line
+        assert "auto_approve=True" in line
+        assert "/tmp/factory-demo" in line
+
+
+class TestLocalCi:
+    """Локальный CI: в приватном репозитории минуты Actions платные, проверки нужны всё равно."""
+
+    def test_the_pre_push_hook_runs_the_same_checks_as_ci(self):
+        hook = ROOT / ".githooks" / "pre-push"
+        assert hook.is_file()
+        body = hook.read_text(encoding="utf-8")
+        assert "-m ruff check" in body
+        assert "-m pytest" in body
+        # git зовёт хук из корня репозитория, а $0 — путь к самому файлу: поднимаемся
+        # ровно на один уровень, иначе ruff ищет src/ и tests/ в родительском каталоге.
+        assert 'cd "$(dirname "$0")/.."' in body
+
+    def test_the_hook_is_executable(self):
+        """Без бита исполнения git молча пропустит хук."""
+        hook = ROOT / ".githooks" / "pre-push"
+        assert hook.stat().st_mode & 0o111
+
+    def test_the_deploy_map_explains_the_ci_block(self):
+        doc = (ROOT / "docs" / "DEPLOY.md").read_text(encoding="utf-8")
+        assert ".githooks" in doc or "core.hooksPath" in doc
+        assert "spending limit" in doc
