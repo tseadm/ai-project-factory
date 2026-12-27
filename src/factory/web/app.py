@@ -1193,6 +1193,56 @@ def job_events(job_id: str, request: Request) -> StreamingResponse:
 
 
 # ---------------------------------------------------------------------------
+# L96: набросок за секунды — суть и выгоды человеческим языком
+# ---------------------------------------------------------------------------
+
+class SketchRequest(BaseModel):
+    """Запрос наброска: идея, куда его положить и звать ли модель (L96)."""
+
+    idea: str = Field(min_length=1, max_length=2000)
+    project_id: str = Field(default="", max_length=120)
+    enrich: bool = False
+    provider: str = Field(default="", max_length=40)
+
+
+@app.post("/api/sketch")
+def sketch_endpoint(req: SketchRequest, request: Request) -> dict:
+    """Набросок проекта: суть и выгоды за миллисекунды (L96).
+
+    Черновик отдаётся всегда и сразу — он детерминированный и без сети.
+    `enrich=true` добавляет уточнение моделью: не успела за `SKETCH_TIMEOUT` —
+    ответ всё равно есть, а в `note` написано, почему он черновой.
+    Если передан `project_id` с живым черновиком, набросок встаёт на страницу
+    превью (`first_paint.set_sketch`) — человек увидит уточнённую суть.
+    """
+    from factory.services import first_paint
+    from factory.services import sketch as sk
+
+    idea = " ".join((req.idea or "").split())
+    if not idea:
+        raise HTTPException(status_code=400, detail="Нужна идея: что строим?")
+    s = settings_for(request)
+    llm = None
+    if req.enrich:
+        from factory.llm import LLMClient
+
+        llm = LLMClient(s)
+    result = sk.sketch_of(
+        idea, llm=llm, provider=(req.provider or None), timeout_seconds=sk.LLM_TIMEOUT_SECONDS
+    )
+    stored = False
+    if req.project_id:
+        stored = first_paint.set_sketch(s.workdir_root, req.project_id, result) is not None
+    payload = result.as_dict()
+    payload["stored"] = stored
+    payload["preview_url"] = (
+        f"/preview/{req.project_id}/" if req.project_id else ""
+    )
+    payload["enrich_timeout_s"] = sk.LLM_TIMEOUT_SECONDS
+    return payload
+
+
+# ---------------------------------------------------------------------------
 # L69: быстрый старт — один ввод, живой превью, авто-деплой
 # ---------------------------------------------------------------------------
 
@@ -1693,6 +1743,217 @@ def live_restore_endpoint(project_id: str, request: Request, req: LiveRestoreReq
 
     s = settings_for(request)
     return ld.restore(Path(s.workdir_root) / project_id, req.sha)
+
+
+# ---------------------------------------------------------------------------
+# L97: IDE в браузере — дерево, редактор, проверки, git и превью
+# ---------------------------------------------------------------------------
+
+class IdeSaveRequest(BaseModel):
+    """Сохранение файла из редактора IDE (L97)."""
+
+    path: str = Field(min_length=1, max_length=400)
+    text: str = Field(default="", max_length=600_000)
+
+
+class IdeCheckRequest(BaseModel):
+    """Проверки из IDE: какие файлы и звать ли проектный CI (L97)."""
+
+    paths: list[str] = Field(default_factory=list)
+    deep: bool = False
+
+
+class IdeCommitRequest(BaseModel):
+    """Точка на таймлайне из IDE — только по явному нажатию (L97)."""
+
+    message: str = Field(default="", max_length=200)
+    paths: list[str] = Field(default_factory=list)
+
+
+class IdeRestoreRequest(BaseModel):
+    """Возврат к точке таймлайна из IDE (L97)."""
+
+    sha: str = Field(min_length=4, max_length=64)
+
+
+@app.get("/ide/{project_id}", response_class=HTMLResponse)
+def ide_page(project_id: str, request: Request) -> HTMLResponse:
+    """Страница IDE: дерево, редактор, проверки, git-панель, превью (L97)."""
+    from factory.services import ide
+
+    s = settings_for(request)
+    return HTMLResponse(ide.page(s.workdir_root, project_id))
+
+
+@app.get("/api/ide/{project_id}/tree")
+def ide_tree_endpoint(project_id: str, request: Request) -> dict:
+    """Дерево файлов продукта: путь, размер, язык (L97)."""
+    from factory.services import ide
+
+    return ide.tree(settings_for(request).workdir_root, project_id)
+
+
+@app.get("/api/ide/{project_id}/file")
+def ide_file_endpoint(project_id: str, request: Request, path: str = "") -> dict:
+    """Текст файла для редактора; путь вне продукта — честная ошибка (L97)."""
+    from factory.services import ide
+
+    return ide.open_file(settings_for(request).workdir_root, project_id, path)
+
+
+@app.post("/api/ide/{project_id}/file")
+def ide_save_endpoint(project_id: str, req: IdeSaveRequest, request: Request) -> dict:
+    """Сохранить файл и сразу прогнать быстрые проверки (L97)."""
+    from factory.services import ide
+
+    return ide.save_file(
+        settings_for(request).workdir_root, project_id, req.path, req.text,
+    )
+
+
+@app.post("/api/ide/{project_id}/check")
+def ide_check_endpoint(project_id: str, req: IdeCheckRequest, request: Request) -> dict:
+    """Проверки продукта: быстрые всегда, проектный CI — при `deep=true` (L97)."""
+    from factory.services import ide
+
+    return ide.check(
+        settings_for(request).workdir_root, project_id,
+        paths=req.paths, deep=req.deep,
+    )
+
+
+@app.get("/api/ide/{project_id}/git")
+def ide_git_endpoint(project_id: str, request: Request) -> dict:
+    """Git-панель: ветка, голова, изменённые файлы, точки истории (L97)."""
+    from factory.services import ide
+
+    return ide.git_state(settings_for(request).workdir_root, project_id)
+
+
+@app.post("/api/ide/{project_id}/git/commit")
+def ide_commit_endpoint(project_id: str, req: IdeCommitRequest, request: Request) -> dict:
+    """Коммит из IDE — только по явному действию человека (L97)."""
+    from factory.services import ide
+
+    return ide.git_commit(
+        settings_for(request).workdir_root, project_id, req.message,
+        paths=req.paths or None,
+    )
+
+
+@app.post("/api/ide/{project_id}/git/restore")
+def ide_restore_endpoint(project_id: str, req: IdeRestoreRequest, request: Request) -> dict:
+    """Возврат к точке таймлайна (история не переписывается) (L97)."""
+    from factory.services import ide
+
+    return ide.git_restore(settings_for(request).workdir_root, project_id, req.sha)
+
+
+@app.get("/api/ide/{project_id}/preview")
+def ide_preview_endpoint(project_id: str, request: Request) -> dict:
+    """Что показывать в панели превью: продукт, черновик или ничего (L97)."""
+    from factory.services import ide
+
+    return ide.preview_of(settings_for(request).workdir_root, project_id)
+
+
+# ---------------------------------------------------------------------------
+# L98: один клик — всё включено, по-русски и без инженерных слов
+# ---------------------------------------------------------------------------
+
+class OneClickRequest(BaseModel):
+    """Один клик: одна фраза человека (L98)."""
+
+    idea: str = Field(min_length=1, max_length=2000)
+    thread_id: str = Field(default="", max_length=120)
+    remix_of: str = Field(default="", max_length=120)
+    enrich: bool = False
+    provider: str = Field(default="", max_length=40)
+
+
+def _oneclick_panel(request: Request, s: Any, project_id: str, idea: str = "") -> dict:
+    """Панель «всё включено» с учётом домена и адреса фабрики (L98)."""
+    from factory.services import custom_domain
+    from factory.services import one_click as oc
+
+    return oc.checklist(
+        s.workdir_root, project_id, idea=idea, base_url=_share_base(request),
+        custom_url=custom_domain.url(s, project_id),
+    )
+
+
+@app.post("/api/oneclick", status_code=202)
+def oneclick(req: OneClickRequest, request: Request) -> dict:
+    """Один клик: набросок, сборка, превью и все ссылки разом (L98).
+
+    Вся сборка — это тот же быстрый старт (`/api/quickstart`): доверенный
+    профиль гейтов, черновик превью, забег в фоне и авто-деплой. L98 добавляет
+    к ответу то, что нужно человеку без инженерии: суть и выгоды словами,
+    «что включено» и панель «что осталось» со ссылками. Ничего не публикует
+    сам: публикация и свой домен — по-прежнему человек.
+    """
+    from factory.services import first_paint
+    from factory.services import one_click as oc
+
+    idea = " ".join((req.idea or "").split())
+    if not idea:
+        raise HTTPException(status_code=400, detail="Нужна идея: что строим?")
+    started = quickstart(
+        QuickStartRequest(
+            idea=idea, thread_id=req.thread_id, remix_of=req.remix_of,
+        ),
+        request,
+    )
+    s = settings_for(request)
+    thread_id = str(started.get("thread_id") or "")
+    sheet: dict = {}
+    if req.enrich:
+        from factory.llm import LLMClient
+        from factory.services import sketch as sk
+
+        sheet = sk.sketch_of(
+            idea, llm=LLMClient(s), provider=(req.provider or None),
+            timeout_seconds=sk.LLM_TIMEOUT_SECONDS,
+        ).as_dict()
+        first_paint.set_sketch(s.workdir_root, thread_id, sheet)
+    panel = _oneclick_panel(request, s, thread_id)
+    plan = oc.plan(idea)
+    return {
+        **started,
+        "one_click": True,
+        "sketch": sheet or plan["sketch"],
+        "promise": plan["promise"],
+        "steps": panel["steps"],
+        "panel": panel,
+        "included": oc.included(s),
+        "ide_url": f"/ide/{thread_id}",
+        "done_url": f"/done/{thread_id}",
+        "summary": panel["summary"],
+    }
+
+
+@app.get("/api/oneclick/{project_id}")
+def oneclick_panel_endpoint(project_id: str, request: Request) -> dict:
+    """Панель «всё включено»: пять шагов, ссылки, «что включено» (L98)."""
+    from factory.services import one_click as oc
+
+    s = settings_for(request)
+    panel = _oneclick_panel(request, s, project_id)
+    panel["included"] = oc.included(s)
+    return panel
+
+
+@app.get("/done/{project_id}", response_class=HTMLResponse)
+def oneclick_page(project_id: str, request: Request) -> HTMLResponse:
+    """Человеческая страница «всё готово» — для того, кто не пишет код (L98)."""
+    from factory.services import custom_domain
+    from factory.services import one_click as oc
+
+    s = settings_for(request)
+    return HTMLResponse(oc.page(
+        s.workdir_root, project_id, settings=s, base_url=_share_base(request),
+        custom_url=custom_domain.url(s, project_id),
+    ))
 
 
 @app.get("/api/metrics")

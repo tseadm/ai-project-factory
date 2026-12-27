@@ -444,6 +444,25 @@
         </div>
 
         <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>Sketch in seconds — the point, in plain words (L96)</h3>
+          <label class="field">Your idea, in your own words
+            <textarea id="sk-idea" rows="2" placeholder="A booking page for a barbershop with WhatsApp reminders"></textarea>
+          </label>
+          <div class="row" style="margin-top:12px;gap:12px;flex-wrap:wrap;align-items:center">
+            <button class="primary" data-action="sk-run">Sketch it</button>
+            <label class="switch" title="POST /api/sketch with enrich=true (model, 8 s cap)">
+              <input type="checkbox" id="sk-enrich">
+              <span class="track"></span>
+              <span>Sharpen with the model</span>
+            </label>
+            <span class="muted">What it is, who it is for and what you get — answered before the run starts.</span>
+          </div>
+          <div class="banner" id="sk-note" style="display:none;margin-top:12px">
+            <span>ⓘ</span><span id="sk-note-text"></span>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
           <h3><span class="dot"></span>Quick start — one idea, one field</h3>
           <div class="banner" id="qs-remix" style="display:none;margin-bottom:12px" data-remix="">
             <span>ⓘ</span><span id="qs-remix-text"></span>
@@ -458,6 +477,55 @@
           <div class="banner" id="qs-preview" style="display:none;margin-top:12px">
             <span>▶</span><span id="qs-preview-text"></span>
           </div>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>IDE — the real project, file by file (L97)</h3>
+          <div class="form-grid">
+            <label class="field">Project
+              <input id="ide-project" placeholder="qs-5e19fb9f">
+            </label>
+            <label class="field">What to do
+              <span class="muted">Files, editor, checks, git history and the live preview — in one tab.</span>
+            </label>
+            <div class="row" style="grid-column:1/-1;gap:12px;flex-wrap:wrap;align-items:center">
+              <button class="primary" data-action="ide-open">Open IDE</button>
+              <button data-action="ide-files">Show files</button>
+              <button data-action="ide-check">Run checks</button>
+              <label class="switch" title="POST /api/ide/<id>/check with deep=true (pytest/ruff/npm)">
+                <input type="checkbox" id="ide-deep">
+                <span class="track"></span>
+                <span>With project CI</span>
+              </label>
+            </div>
+          </div>
+          <pre id="ide-out" class="muted" style="display:none;margin-top:12px;white-space:pre-wrap"></pre>
+        </div>
+
+        <div class="card" style="margin-bottom:18px">
+          <h3><span class="dot"></span>One click — everything included (L98)</h3>
+          <div class="form-grid">
+            <label class="field" style="grid-column:1/-1">Your idea, in your own words
+              <textarea id="oc-idea" rows="2" placeholder="A booking page for a barbershop with WhatsApp reminders"></textarea>
+            </label>
+            <label class="field">Project (to see what is left)
+              <input id="oc-project" placeholder="qs-5e19fb9f">
+            </label>
+            <label class="field">What to do
+              <span class="muted">Sketch, build, preview, link and the "what is left" panel — one button.</span>
+            </label>
+            <div class="row" style="grid-column:1/-1;gap:12px;flex-wrap:wrap;align-items:center">
+              <button class="primary" data-action="oc-start">One click</button>
+              <button data-action="oc-panel">What is left</button>
+              <button data-action="oc-page">Open the page</button>
+              <label class="switch" title="POST /api/oneclick with enrich=true (model, 8 s cap)">
+                <input type="checkbox" id="oc-enrich">
+                <span class="track"></span>
+                <span>Sharpen the sketch with the model</span>
+              </label>
+            </div>
+          </div>
+          <pre id="oc-out" class="muted" style="display:none;margin-top:12px;white-space:pre-wrap"></pre>
         </div>
 
         <div class="card" style="margin-bottom:18px">
@@ -1779,6 +1847,161 @@ async function runThread() {
   }
 }
 
+/* Sketch in seconds (L96): the first answer a person gets is not "it is
+   building" but what the product is, who it is for and what they get. The
+   draft is deterministic and instant; `enrich` asks the model and waits at
+   most 8 seconds — no answer is still an answer, with the reason spelled out. */
+function skNote(msg) {
+  const box = document.getElementById("sk-note");
+  const text = document.getElementById("sk-note-text");
+  box.style.display = "";
+  text.textContent = msg || "";
+}
+
+async function runSketch() {
+  const idea = (document.getElementById("sk-idea").value || "").trim();
+  if (!idea) { toast("Describe the idea in a few words", "error"); return; }
+  const enrich = document.getElementById("sk-enrich").checked;
+  const btn = document.querySelector('[data-action="sk-run"]');
+  const old = btn.textContent;
+  btn.disabled = true;
+  skNote("Sketching…");
+  try {
+    const res = await api("/api/sketch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idea, enrich }),
+    });
+    const benefits = (res.benefits || []).map(b => "• " + b.title).join(" ");
+    skNote((res.title || "") + " — " + (res.essence || res.one_liner || "") +
+      (benefits ? " " + benefits : "") +
+      " (" + (res.source === "llm" ? "model" : "draft") + ", " +
+      (res.elapsed_ms || 0) + " ms)" + (res.note ? " · " + res.note : ""));
+    toast("Sketch: " + (res.title || "ok"), "ok");
+  } catch (e) {
+    skNote("Sketch failed: " + e.message);
+    toast("Sketch: " + e.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
+/* L97: the IDE card — open the real project tab, list its files, run its checks.
+   Nothing here writes or commits: editing and committing are done in the IDE
+   page, by the owner, on purpose. */
+function ideProject() {
+  return (document.getElementById("ide-project").value || "").trim();
+}
+
+function ideOut(msg) {
+  const box = document.getElementById("ide-out");
+  box.style.display = "";
+  box.textContent = msg || "";
+}
+
+function openIde() {
+  const project = ideProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  window.open("/ide/" + encodeURIComponent(project), "_blank", "noopener");
+}
+
+async function runIdeFiles() {
+  const project = ideProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  try {
+    const res = await api("/api/ide/" + encodeURIComponent(project) + "/tree");
+    if (!res.exists) {
+      ideOut("No such project: " + project);
+      toast("IDE: no such project", "error");
+      return;
+    }
+    const lines = (res.files || []).map(f => f.path + "  ·  " + f.size + " B  ·  " + f.lang);
+    ideOut(lines.join("\n") || "No text files in the product yet");
+    toast("IDE: " + (res.count || 0) + " files", "ok");
+  } catch (e) {
+    ideOut("Files failed: " + e.message);
+    toast("IDE: " + e.message, "error");
+  }
+}
+
+async function runIdeCheck() {
+  const project = ideProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  const deep = document.getElementById("ide-deep").checked;
+  ideOut("Checking " + project + "…");
+  try {
+    const res = await api("/api/ide/" + encodeURIComponent(project) + "/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deep }),
+    });
+    const lines = (res.errors || []).concat(res.wiring || []);
+    const ci = res.deep && res.deep.detail ? "\nCI: " + res.deep.detail : "";
+    ideOut(lines.length ? lines.join("\n") + ci
+      : "Checks are green (" + (res.files || 0) + " files)" + ci);
+    toast("IDE checks: " + (res.ok ? "green" : "red"), res.ok ? "ok" : "error");
+  } catch (e) {
+    ideOut("Checks failed: " + e.message);
+    toast("IDE: " + e.message, "error");
+  }
+}
+
+function ocProject() { return (document.getElementById("oc-project").value || "").trim(); }
+function ocOut(msg) {
+  const box = document.getElementById("oc-out");
+  box.style.display = "";
+  box.textContent = msg || "";
+}
+function ocText(res) {
+  const panel = res.panel || res;
+  const steps = panel.steps || [];
+  const lines = steps.map(s => (s.done ? "[x] " : "[ ] ") + s.title
+    + (s.note ? " — " + s.note : "") + (s.hint ? "  > " + s.hint : ""));
+  const head = (panel.summary || "") + (panel.percent ? "  (" + panel.percent + "%)" : "");
+  const links = panel.links || {};
+  const tail = Object.keys(links).filter(k => typeof links[k] === "string" && links[k])
+    .map(k => k + ": " + links[k]);
+  const off = (res.included || []).filter(i => !i.on).map(i => "- " + i.title + ": " + i.note);
+  return [head].concat(lines, tail, off).filter(Boolean).join("\n");
+}
+async function runOneClick() {
+  const idea = (document.getElementById("oc-idea").value || "").trim();
+  if (!idea) { toast("Describe the idea in a few words", "error"); return; }
+  const enrich = document.getElementById("oc-enrich").checked;
+  ocOut("One click: sketch, draft, run...");
+  try {
+    const res = await api("/api/oneclick", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idea, enrich }),
+    });
+    if (res.thread_id) document.getElementById("oc-project").value = res.thread_id;
+    ocOut(ocText(res));
+    toast("One click: " + (res.summary || "started"), "ok");
+  } catch (e) {
+    ocOut("One click failed: " + e.message);
+    toast("One click: " + e.message, "error");
+  }
+}
+async function runOneClickPanel() {
+  const project = ocProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  try {
+    const res = await api("/api/oneclick/" + encodeURIComponent(project));
+    ocOut(ocText(res));
+    toast("One click: " + (res.percent || 0) + "% done", "ok");
+  } catch (e) {
+    ocOut("Panel failed: " + e.message);
+    toast("One click: " + e.message, "error");
+  }
+}
+function openOneClickPage() {
+  const project = ocProject();
+  if (!project) { toast("Which project? Fill in the project id", "error"); return; }
+  window.open("/done/" + encodeURIComponent(project), "_blank", "noopener");
+}
+
 async function runQuickStart() {
   const idea = (document.getElementById("qs-idea").value || "").trim();
   if (!idea) { toast("Describe the idea in a few words", "error"); return; }
@@ -2200,6 +2423,13 @@ document.addEventListener("click", (ev) => {
   else if (a === "be-open") openBackendEditor();
   else if (a === "lv-open") openLiveDev();
   else if (a === "bc-run") runBrowserCheck();
+  else if (a === "sk-run") runSketch();
+  else if (a === "ide-open") openIde();
+  else if (a === "ide-files") runIdeFiles();
+  else if (a === "ide-check") runIdeCheck();
+  else if (a === "oc-start") runOneClick();
+  else if (a === "oc-panel") runOneClickPanel();
+  else if (a === "oc-page") openOneClickPage();
   else if (a === "github-sync") runGithubSync();
   else if (a === "domain-attach") runDomainAttach();
   else if (a === "run-thread") runThread();

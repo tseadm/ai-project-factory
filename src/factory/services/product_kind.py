@@ -190,7 +190,17 @@ def idea_text(idea: Idea | None) -> str:
 
 def classify(idea: Idea | None) -> ProductKind:
     """Классифицировать идею: мобильное приложение, приложение или лендинг."""
-    text = _normalized(idea_text(idea))
+    return classify_text(idea_text(idea))
+
+
+def classify_text(raw: str) -> ProductKind:
+    """Тип продукта по свободному тексту идеи (L96: набросок до планирования).
+
+    Набросок показывается за секунды, когда `Idea` ещё не собрана: у него на
+    руках только строка владельца. Правила те же, что у `classify`, — один
+    источник правды о том, что считать приложением.
+    """
+    text = _normalized(raw)
     if not text.strip():
         return ProductKind()
     app = [name for name, pattern in APP_SIGNALS if re.search(pattern, text)]

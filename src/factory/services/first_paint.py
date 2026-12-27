@@ -29,6 +29,12 @@ LLM, без сети, за миллисекунды) собирается стр
 журнал продуктовых метрик отдельным видом события `first_paint` (L73, L86) —
 рядом с TTFV, а не вместо него. TTFV по-прежнему считает время до настоящего
 продукта.
+
+L96: страница перестала быть пересказом идеи. В первые секунды человек видит
+**набросок** — суть (что это и для кого), выгоды, шаги «как это работает» и
+призыв к действию (`services.sketch`). Набросок детерминированный (без сети),
+а модель может его уточнить; уточнённый набросок хранится в мете черновика и
+переживает перерисовку ленты «Ход работы».
 """
 
 from __future__ import annotations
@@ -183,19 +189,64 @@ def has_draft(workdir_root: Path | str, project_id: str) -> bool:
     return bool(read_draft(workdir_root, project_id))
 
 
-def write_draft(workdir_root: Path | str, project_id: str, idea: str) -> Path | None:
-    """Записать черновик превью. `None` — не записалось (не ломает забег)."""
+def write_draft(
+    workdir_root: Path | str,
+    project_id: str,
+    idea: str,
+    *,
+    sketch: Any = None,
+) -> Path | None:
+    """Записать черновик превью. `None` — не записалось (не ломает забег).
+
+    L96: `sketch` — набросок (`Sketch` или словарь). Его можно не передавать:
+    тогда страница собирает детерминированный набросок сама, за миллисекунды.
+    """
     path = draft_path(workdir_root, project_id)
     if path is None:
         return None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(draft_html(idea, project_id), encoding="utf-8")
+        path.write_text(draft_html(idea, project_id, sketch=sketch), encoding="utf-8")
     except OSError as exc:
         logger.warning("Черновик первого пикселя не записан (%s): %s", project_id, exc)
         return None
-    _write_meta(workdir_root, project_id, {"idea": idea, "steps": []})
+    meta: dict[str, Any] = {"idea": idea, "steps": []}
+    data = _sketch_dict(sketch, idea)
+    if data:
+        meta["sketch"] = data
+    _write_meta(workdir_root, project_id, meta)
     logger.info("Первый пиксель %s: черновик превью записан", project_id)
+    return path
+
+
+def set_sketch(workdir_root: Path | str, project_id: str, sketch: Any) -> Path | None:
+    """Уточнить набросок черновика (L96): модель переписала суть — страница обновится.
+
+    Черновика нет (продукт уже собран или забег не наш) — молча `None`:
+    страницу-обещание после сборки продукта никто не воскрешает.
+    """
+    path = draft_path(workdir_root, project_id)
+    if path is None or not path.is_file():
+        return None
+    meta = _read_meta(workdir_root, project_id)
+    idea = str(meta.get("idea") or "")
+    data = _sketch_dict(sketch, idea)
+    if not data:
+        return None
+    steps = [step for step in (meta.get("steps") or []) if isinstance(step, dict)]
+    if not _write_meta(
+        workdir_root,
+        project_id,
+        {"idea": idea, "steps": steps, "sketch": data},
+    ):
+        return None
+    try:
+        path.write_text(
+            draft_html(idea, project_id, steps=steps, sketch=data), encoding="utf-8"
+        )
+    except OSError as exc:
+        logger.warning("Набросок не перерисован (%s): %s", project_id, exc)
+        return None
     return path
 
 
@@ -288,10 +339,18 @@ def record_step(
         "at": round(time.time(), 1),
     })
     steps = steps[-MAX_LIVE_STEPS:]
-    if not _write_meta(workdir_root, project_id, {"idea": idea, "steps": steps}):
+    # Набросок (L96) переживает шаг: иначе лента «Ход работы» стирала бы
+    # уточнённую моделью суть и возвращала человеку черновую формулировку.
+    sketch = meta.get("sketch")
+    saved: dict[str, Any] = {"idea": idea, "steps": steps}
+    if isinstance(sketch, dict) and sketch:
+        saved["sketch"] = sketch
+    if not _write_meta(workdir_root, project_id, saved):
         return None
     try:
-        path.write_text(draft_html(idea, project_id, steps=steps), encoding="utf-8")
+        path.write_text(
+            draft_html(idea, project_id, steps=steps, sketch=sketch), encoding="utf-8"
+        )
     except OSError as exc:
         logger.warning("Живой черновик не перерисован (%s): %s", project_id, exc)
         return None
@@ -349,6 +408,21 @@ h1 { margin: 0 0 16px; font-size: clamp(24px, 6vw, 40px); line-height: 1.15; }
   box-shadow: 0 0 0 3px rgba(122, 167, 255, 0.15); }
 .hint { margin: 0; font-size: 14px; color: #5b6675; }
 h2 { margin: 24px 0 10px; font-size: 18px; }
+.essence { margin: 0 0 28px; font-size: 16px; color: #33404f; }
+.benefits { display: grid; gap: 10px; margin: 0 0 28px; padding: 0; list-style: none; }
+.benefits li { padding: 14px 16px; background: #fff; border: 1px solid #dfe5ee;
+  border-radius: 12px; }
+.benefits li .b-title { display: block; margin-bottom: 4px; font-weight: 600; }
+.benefits li .b-detail { font-size: 14px; color: #5b6675; }
+.how { display: grid; gap: 8px; margin: 0 0 28px; padding: 0; list-style: none;
+  counter-reset: how; font-size: 15px; }
+.how li { display: flex; gap: 10px; align-items: flex-start; counter-increment: how; }
+.how li::before { content: counter(how); display: grid; place-items: center;
+  flex: 0 0 auto; width: 22px; height: 22px; border-radius: 50%; background: #e8eef8;
+  color: #33404f; font-size: 12px; }
+.cta { display: inline-block; margin: 0 0 8px; padding: 12px 22px; border-radius: 10px;
+  border: 2px solid #7aa7ff; background: #fff; font-weight: 600; }
+.stamp { margin: 0 0 28px; font-size: 12px; color: #5b6675; }
 .live { display: grid; gap: 6px; margin: 0 0 24px; padding: 0; list-style: none;
   font-size: 14px; }
 .live li { display: flex; gap: 10px; padding: 8px 12px; background: #fff;
@@ -366,6 +440,9 @@ code { padding: 1px 6px; border-radius: 6px; background: #eef2f8; font-size: 13p
   .steps li.now { border-color: #4c7dff; }
   .live li { background: #161b22; border-color: #2a323d; border-left-color: #4c7dff; }
   code { background: #1c2430; }
+  .essence, .benefits li .b-detail, .stamp { color: #9aa7b8; }
+  .benefits li, .cta { background: #161b22; border-color: #2a323d; }
+  .how li::before { background: #1c2430; color: #c8d3e0; }
 }
 """
 
@@ -379,16 +456,107 @@ _DRAFT_STEPS = (
 )
 
 
+#: Цвет наброска в вёрстке: только такой, а не что попало из данных.
+_ACCENT = re.compile(r"#[0-9a-fA-F]{3,8}")
+
+_DEFAULT_ACCENT = "#4c7dff"
+
+
+def _sketch_dict(sketch: Any, idea: str) -> dict[str, Any]:
+    """Набросок словарём: переданный, а нет — детерминированный из слов идеи (L96)."""
+    if isinstance(sketch, dict) and sketch:
+        return dict(sketch)
+    to_dict = getattr(sketch, "as_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+        except Exception:  # noqa: BLE001 — чужой объект не повод ломать страницу
+            data = None
+        if isinstance(data, dict) and data:
+            return data
+    try:
+        # Локальный импорт: `sketch.py` сам берёт заголовок из этого модуля.
+        from factory.services.sketch import draft_sketch
+
+        return draft_sketch(idea).as_dict()
+    except Exception:  # noqa: BLE001 — черновик важнее наброска
+        logger.warning("Набросок для черновика не собран")
+        return {}
+
+
+def _stamp_of(data: dict[str, Any]) -> str:
+    """Честная отметка, откуда набросок и сколько он собирался."""
+    source = str(data.get("source") or "")
+    ms = data.get("elapsed_ms")
+    took = f" за {ms} мс" if isinstance(ms, int) and ms >= 0 else ""
+    if source == "llm":
+        return f"Набросок уточнён моделью{took}."
+    if source == "draft":
+        return f"Набросок собран без модели{took} — модель может переписать его точнее."
+    return ""
+
+
+def _sketch_sections(data: dict[str, Any]) -> str:
+    """Блоки наброска: суть, выгоды, как это работает, призыв (L96)."""
+    if not data:
+        return ""
+    blocks: list[str] = []
+    essence = str(data.get("essence") or "").strip()
+    if essence:
+        blocks.append(f'<p class="essence">{html.escape(essence)}</p>')
+    benefits = [
+        item for item in (data.get("benefits") or []) if isinstance(item, dict)
+    ]
+    rows = []
+    for item in benefits:
+        b_title = str(item.get("title") or "").strip()
+        b_detail = str(item.get("detail") or "").strip()
+        if not b_title and not b_detail:
+            continue
+        rows.append(
+            f'<li><span class="b-title">{html.escape(b_title)}</span>'
+            f'<span class="b-detail">{html.escape(b_detail)}</span></li>'
+        )
+    if rows:
+        blocks.append(
+            '<h2>Что вы получите</h2>\n<ul class="benefits">' + "".join(rows) + "</ul>"
+        )
+    how = [str(step).strip() for step in (data.get("how") or []) if str(step or "").strip()]
+    if how:
+        steps_html = "".join(f"<li>{html.escape(step)}</li>" for step in how)
+        blocks.append(f'<h2>Как это работает</h2>\n<ol class="how">{steps_html}</ol>')
+    cta = str(data.get("cta") or "").strip()
+    if cta:
+        accent = str(data.get("accent") or "")
+        if not _ACCENT.fullmatch(accent):
+            accent = _DEFAULT_ACCENT
+        blocks.append(
+            f'<p class="cta" style="border-color:{accent}">{html.escape(cta)}</p>\n'
+            '<p class="hint">Кнопка заработает, когда продукт соберётся.</p>'
+        )
+    stamp = _stamp_of(data)
+    if stamp:
+        blocks.append(f'<p class="stamp">{html.escape(stamp)}</p>')
+    return "\n".join(blocks) + "\n" if blocks else ""
+
+
 def draft_html(
     idea: str,
     project_id: str,
     steps: list[dict[str, Any]] | None = None,
+    *,
+    sketch: Any = None,
 ) -> str:
-    """Страница-обещание: слова идеи, лестница шагов и ход работы (L87)."""
+    """Страница-обещание: набросок (L96), лестница шагов и ход работы (L87).
+
+    `sketch` — набросок (`Sketch` или словарь). Не передан — страница собирает
+    детерминированный набросок из слов идеи сама: за миллисекунды и без сети.
+    """
     text = " ".join((idea or "").split())
     title = html.escape(headline(text))
     lead = html.escape(text or "Идея отправлена в работу.")
     pid = html.escape(str(project_id or ""))
+    sketch_html = _sketch_sections(_sketch_dict(sketch, text))
     ladder = "".join(
         f'<li class="{cls}">{html.escape(label)}</li>' if cls
         else f"<li>{html.escape(label)}</li>"
@@ -422,6 +590,8 @@ def draft_html(
         '<p class="kicker">Идея в работе</p>\n'
         f"<h1>{title}</h1>\n"
         f'<p class="lead">{lead}</p>\n'
+        f"{sketch_html}"
+        '<h2>Идёт сборка</h2>\n'
         f'<ol class="steps">{ladder}</ol>\n'
         f"{live}"
         '<p class="hint">Проект <code>'
@@ -430,14 +600,33 @@ def draft_html(
     )
 
 
+def idea_of(workdir_root: Path | str, project_id: str) -> str:
+    """Идея, из которой вырос черновик (пусто — черновика нет или он без слов)."""
+    return " ".join(str(_read_meta(workdir_root, project_id).get("idea") or "").split())
+
+
+def sketch_of_draft(workdir_root: Path | str, project_id: str) -> dict[str, Any]:
+    """Набросок из меты черновика (пусто — его там нет или он не словарь).
+
+    Публичный читатель: мета — служебный файл фабрики, но L98 нужен сам
+    набросок (суть и выгоды), а не только признак «набросок есть».
+    """
+    data = _read_meta(workdir_root, project_id).get("sketch")
+    return dict(data) if isinstance(data, dict) else {}
+
+
 def as_dict(workdir_root: Path | str, project_id: str) -> dict[str, Any]:
     """Короткая сводка для API и логов: есть ли черновик и где он лежит."""
     path = draft_path(workdir_root, project_id)
     fresh = has_draft(workdir_root, project_id)
+    meta = _read_meta(workdir_root, project_id)
+    sketch = meta.get("sketch")
     return {
         "draft": fresh,
         "path": str(path) if path is not None else "",
         "stale_s": STALE_SECONDS,
         "refresh_s": REFRESH_SECONDS,
         "steps": len(steps_of(workdir_root, project_id)),
+        "sketch": isinstance(sketch, dict) and bool(sketch),
+        "sketch_source": str(sketch.get("source") or "") if isinstance(sketch, dict) else "",
     }

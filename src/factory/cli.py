@@ -1736,6 +1736,84 @@ def browser_check(
         raise typer.Exit(code=2)
 
 
+# ------------------------------------------------------------------ sketch
+
+
+def _print_sketch(sketch: Any) -> None:
+    """Набросок для человека: суть, выгоды, шаги и призыв (L96)."""
+    console.print(f"[bold]{sketch.title}[/bold]")
+    if sketch.one_liner and sketch.one_liner != sketch.title:
+        console.print(f"[dim]{sketch.one_liner}[/dim]", soft_wrap=True)
+    if sketch.essence:
+        console.print(sketch.essence, soft_wrap=True)
+    if sketch.benefits:
+        console.print("\n[bold]Что вы получите[/bold]")
+        for item in sketch.benefits:
+            console.print(f"  • [bold]{item.title}[/bold] — {item.detail}", soft_wrap=True)
+    if sketch.how:
+        console.print("\n[bold]Как это работает[/bold]")
+        for number, step in enumerate(sketch.how, start=1):
+            console.print(f"  {number}. {step}", soft_wrap=True)
+    if sketch.cta:
+        console.print(f"\n[green]Кнопка:[/green] {sketch.cta}")
+    source = "уточнено моделью" if sketch.source == "llm" else "черновик без модели"
+    note = f" · {sketch.note}" if sketch.note else ""
+    console.print(f"[dim]{source}, {sketch.elapsed_ms} мс{note}[/dim]", soft_wrap=True)
+
+
+@app.command("sketch")
+def sketch_cmd(
+    idea: str = typer.Argument("", help="Идея своими словами (или --idea-file)"),
+    idea_file: str = typer.Option("", "--idea-file", help="Файл с идеей"),
+    enrich: bool = typer.Option(
+        False, "--enrich", help="Уточнить набросок моделью (ждём не дольше таймаута)"
+    ),
+    project_id: str = typer.Option(
+        "", "--project", "-p", help="Положить набросок на черновик превью проекта"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Печатать набросок в JSON"),
+) -> None:
+    """Набросок за секунды: суть проекта и выгоды человеческими словами (L96).
+
+    Детерминированно и без сети: из слов идеи собирается ответ — что это, кому,
+    какие три выгоды, как это работает и с чего начать. `--enrich` просит
+    модель переписать набросок живее, но ждёт не дольше таймаута: не успела —
+    печатается черновик с причиной в `note`. `--project` кладёт набросок на
+    живой черновик превью (если черновик есть).
+    """
+    _log()
+    from factory.services import first_paint
+    from factory.services import sketch as sk
+
+    text = _user_idea_from(idea, idea_file)
+    if not text.strip():
+        console.print("[red]Нужна идея: что строим?[/red]")
+        raise typer.Exit(code=2)
+    s = get_settings()
+    llm = None
+    if enrich:
+        from factory.llm import LLMClient
+
+        llm = LLMClient(s)
+    result = sk.sketch_of(text, llm=llm)
+    payload = result.as_dict()
+    if project_id:
+        stored = first_paint.set_sketch(s.workdir_root, project_id, result)
+        payload["stored"] = stored is not None
+        payload["preview_url"] = f"/preview/{project_id}/"
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    _print_sketch(result)
+    if project_id:
+        if payload.get("stored"):
+            console.print(f"[dim]набросок встал на черновик: /preview/{project_id}/[/dim]")
+        else:
+            console.print(
+                "[yellow]Черновика превью нет — набросок только показан[/yellow]", soft_wrap=True
+            )
+
+
 # ------------------------------------------------------------------ live
 
 @app.command("live")
@@ -1816,6 +1894,210 @@ def live_cmd(
         console.print("[dim]останавливаю dev-сервер…[/dim]")
     finally:
         ld.stop_server(project_id)
+
+
+@app.command("ide")
+def ide_cmd(
+    project_id: str = typer.Argument(..., help="ID проекта (папка в workdir_root)"),
+    check: bool = typer.Option(False, "--check", help="Прогнать проверки продукта"),
+    deep: bool = typer.Option(
+        False, "--deep", help="Вместе с --check: ещё и проектный CI (pytest/ruff/npm)"
+    ),
+    commit: str = typer.Option("", "--commit", help="Закоммитить изменения с сообщением"),
+    as_json: bool = typer.Option(False, "--json", help="Печатать всё в JSON"),
+) -> None:
+    """IDE продукта из консоли: дерево, git, проверки и коммит (L97).
+
+    Та же IDE, что открывается в браузере по `/ide/<project_id>`, но без
+    браузера: какие файлы есть в продукте, что изменилось в git, что говорят
+    проверки. Коммит — только по явному `--commit`: сама команда ничего не
+    коммитит и не пушит.
+    """
+    _log()
+    from factory.services import ide
+
+    s = get_settings()
+    tree = ide.tree(s.workdir_root, project_id)
+    payload: dict[str, Any] = {
+        "project_id": project_id,
+        "tree": tree,
+        "git": ide.git_state(s.workdir_root, project_id),
+        "preview": ide.preview_of(s.workdir_root, project_id),
+        "page_url": f"/ide/{project_id}",
+    }
+    if check:
+        payload["checks"] = ide.check(s.workdir_root, project_id, deep=deep)
+    if commit:
+        payload["commit"] = ide.git_commit(s.workdir_root, project_id, commit)
+        payload["git"] = ide.git_state(s.workdir_root, project_id)
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    _print_ide(payload)
+    return
+
+
+def _print_ide(payload: dict[str, Any]) -> None:
+    """IDE в консоли: файлы, git-состояние, проверки и результат коммита (L97)."""
+    tree = payload.get("tree") or {}
+    files = tree.get("files") or []
+    if files:
+        table = Table(title=f"Файлы продукта: {payload.get('project_id', '')}")
+        table.add_column("Путь")
+        table.add_column("Язык")
+        table.add_column("Байт", justify="right")
+        for item in files[:40]:
+            table.add_row(str(item.get("path", "")), str(item.get("lang", "")),
+                          str(item.get("size", 0)))
+        console.print(table)
+        if tree.get("truncated"):
+            console.print("[yellow]Список обрезан — файлов больше[/yellow]")
+    else:
+        console.print("[yellow]В продукте нет текстовых файлов[/yellow]")
+    git = payload.get("git") or {}
+    if git.get("is_repo"):
+        console.print(
+            f"[bold]git:[/bold] ветка {git.get('branch') or '—'} · голова "
+            f"{git.get('head') or '—'} · изменено {len(git.get('changed') or [])}",
+            soft_wrap=True,
+        )
+        for path in (git.get("changed") or [])[:10]:
+            console.print(f"  [yellow]M[/yellow] {path}", soft_wrap=True)
+        for item in (git.get("commits") or [])[:5]:
+            console.print(f"  [dim]{item.get('short', '')}[/dim] {item.get('message', '')}",
+                          soft_wrap=True)
+    else:
+        console.print("[dim]git: проекта ещё нет под git — первый коммит его создаст[/dim]")
+    checks = payload.get("checks")
+    if checks:
+        lines = list(checks.get("errors") or []) + list(checks.get("wiring") or [])
+        deep = checks.get("deep") or {}
+        if lines:
+            console.print(f"[red]Проверки: {len(lines)} замечаний[/red]")
+            for line in lines[:10]:
+                console.print(f"  [red]•[/red] {line}", soft_wrap=True)
+        else:
+            console.print(f"[green]Проверки зелёные ({checks.get('files', 0)} файлов)[/green]")
+        if deep:
+            mark = "зелёный" if deep.get("ok") else "красный"
+            console.print(f"[dim]CI ({deep.get('kind', '?')}): {mark} — "
+                          f"{str(deep.get('detail', ''))[:120]}[/dim]", soft_wrap=True)
+    commit = payload.get("commit")
+    if commit:
+        if commit.get("created"):
+            console.print(f"[green]Точка таймлайна:[/green] {commit.get('short', '')} "
+                          f"{commit.get('message', '')}", soft_wrap=True)
+        else:
+            note = str(commit.get("detail", ""))
+            console.print(f"[dim]Коммит не создан: {note}[/dim]", soft_wrap=True)
+    preview = payload.get("preview") or {}
+    if preview.get("url"):
+        console.print(f"превью: {preview.get('url')}  ·  IDE: {payload.get('page_url')}",
+                      soft_wrap=True)
+
+
+@app.command("oneclick")
+def oneclick_cmd(
+    idea: str = typer.Argument("", help="Идея одной фразой — что строим"),
+    idea_file: str = typer.Option("", "--idea-file", help="Файл с идеей"),
+    project_id: str = typer.Option(
+        "", "--project", "-p", help="Проект, по которому показать панель"
+    ),
+    enrich: bool = typer.Option(
+        False, "--enrich", help="Уточнить набросок моделью (ждём не дольше таймаута)"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Печатать всё в JSON"),
+) -> None:
+    """Один клик: суть, выгоды, черновик и панель «что осталось» (L98).
+
+    Без инженерии: одна фраза — и видно, что человек получит, что уже готово и
+    что осталось. Команда пишет черновик превью и набросок (как `sketch`), но
+    сама забег не запускает: сборку начинает кнопка «Один клик» в кабинете
+    (`POST /api/oneclick`). Без идеи печатает панель уже собранного проекта.
+    """
+    _log()
+    from factory.services import first_paint, quickstart
+    from factory.services import one_click as oc
+    from factory.services import sketch as sk
+
+    text = _user_idea_from(idea, idea_file).strip()
+    pid = project_id or (quickstart.new_thread_id() if text else "")
+    if not pid:
+        console.print("[red]Нужна идея или --project: что показать?[/red]")
+        raise typer.Exit(code=2)
+    s = get_settings()
+    sheet = None
+    stored = False
+    if text:
+        llm = None
+        if enrich:
+            from factory.llm import LLMClient
+
+            llm = LLMClient(s)
+        sheet = sk.sketch_of(text, llm=llm)
+        stored = first_paint.write_draft(s.workdir_root, pid, text, sketch=sheet) is not None
+    panel = oc.checklist(s.workdir_root, pid, idea=text)
+    payload: dict[str, Any] = {
+        "project_id": pid,
+        "idea": text,
+        "sketch": sheet.as_dict() if sheet is not None else panel.get("sketch") or {},
+        "draft": stored,
+        "panel": panel,
+        "included": oc.included(s),
+        "preview_url": f"/preview/{pid}/",
+        "ide_url": f"/ide/{pid}",
+        "page_url": f"/done/{pid}",
+        "note": (
+            "сборку запускает кнопка «Один клик» в кабинете (POST /api/oneclick)"
+            if text
+            else ""
+        ),
+    }
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if sheet is not None:
+        _print_sketch(sheet)
+        console.print()
+    _print_oneclick(payload)
+
+
+def _print_oneclick(payload: dict[str, Any]) -> None:
+    """Панель «всё включено» в консоли: шаги, ссылки и «что включено» (L98)."""
+    panel = payload.get("panel") or {}
+    if panel.get("error"):
+        console.print(f"[red]{panel['error']}[/red]", soft_wrap=True)
+        return
+    console.print(f"[bold]{panel.get('summary') or ''}[/bold]", soft_wrap=True)
+    console.print(
+        f"[dim]{panel.get('percent', 0)}% пути · сделано "
+        f"{len(panel.get('done') or [])} из {len(panel.get('steps') or [])}[/dim]"
+    )
+    for step in panel.get("steps") or []:
+        mark = "[green]✓[/green]" if step.get("done") else "[yellow]→[/yellow]"
+        console.print(f"  {mark} {step.get('title', '')}", soft_wrap=True)
+        if step.get("note"):
+            console.print(f"      [dim]{step['note']}[/dim]", soft_wrap=True)
+        if step.get("hint"):
+            console.print(f"      [cyan]{step['hint']}[/cyan]", soft_wrap=True)
+    links = panel.get("links") or {}
+    if links.get("preview"):
+        console.print(f"\nпревью: {links['preview']}", soft_wrap=True)
+    if links.get("ide"):
+        console.print(f"IDE: {links['ide']}  ·  страница «готово»: "
+                      f"{payload.get('page_url', '')}", soft_wrap=True)
+    public = str(links.get("public") or "")
+    if public:
+        console.print(f"ссылка для людей: {public}", soft_wrap=True)
+    items = payload.get("included") or []
+    if items:
+        console.print("\n[bold]Что включено[/bold]")
+        for item in items:
+            mark = "[green]✓[/green]" if item.get("on") else "[dim]—[/dim]"
+            console.print(f"  {mark} {item.get('title', '')}", soft_wrap=True)
+            console.print(f"      [dim]{item.get('note', '')}[/dim]", soft_wrap=True)
+    if payload.get("note"):
+        console.print(f"\n[dim]{payload['note']}[/dim]", soft_wrap=True)
 
 
 def _print_timeline(items: list[Any]) -> None:
