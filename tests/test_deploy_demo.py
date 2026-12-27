@@ -153,7 +153,7 @@ class TestLanding:
         html = self._index()
         for node in ("ideation", "pitch", "design", "execution", "release", "strategy"):
             assert node in html
-        assert "3705" in html
+        assert "3710" in html
 
     def test_the_real_design_preview_is_shipped(self):
         demo = ROOT / "landing" / "demo" / "design-preview.html"
@@ -258,6 +258,57 @@ class TestLocalCi:
         doc = (ROOT / "docs" / "DEPLOY.md").read_text(encoding="utf-8")
         assert ".githooks" in doc or "core.hooksPath" in doc
         assert "spending limit" in doc
+
+
+class TestPublicRepoPublish:
+    """Публичный репозиторий под своим аккаунтом: CI там бесплатный (L102).
+
+    В приватном репозитории Actions не стартуют из-за биллинга, поэтому фабрика
+    умеет выложить себя в публичное зеркало. Проверяем то, что можно проверить
+    без сети: синтаксис скрипта, гигиену токена и текст ошибок.
+    """
+
+    SCRIPT = ROOT / "scripts" / "publish_public_repo.sh"
+
+    def _body(self) -> str:
+        return self.SCRIPT.read_text(encoding="utf-8")
+
+    def test_the_script_is_there_and_executable(self):
+        assert self.SCRIPT.is_file()
+        assert self.SCRIPT.stat().st_mode & 0o111
+
+    def test_the_script_parses_as_shell(self):
+        """`sh -n` ловит опечатку в шелле раньше, чем её увидит владелец."""
+        result = subprocess.run(
+            ["sh", "-n", str(self.SCRIPT)], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+
+    def test_the_token_never_lands_in_argv_or_git_config(self):
+        body = self._body()
+        # Пароль отдаёт временный askpass-хелпер, а не URL с токеном.
+        assert "GIT_ASKPASS" in body
+        assert "@{upstream}" not in body
+        assert "x-access-token:" not in body
+        assert "oauth2:" not in body
+        assert '$TOKEN@github.com' not in body
+        # Заголовок с токеном читается из файла, а не подставляется в аргументы curl.
+        assert '-H @"$AUTH_HDR"' in body
+        assert '-H "Authorization: Bearer $TOKEN"' not in body
+
+    def test_a_foreign_token_is_refused_before_anything_is_created(self):
+        """Токен gafuradm не должен молча создать репозиторий в чужом аккаунте."""
+        body = self._body()
+        assert 'LOGIN=$(printf' in body
+        assert '[ "$LOGIN" = "$OWNER" ]' in body
+        assert "токен от $LOGIN" in body
+
+    def test_the_repository_is_created_public_and_shows_actions_url(self):
+        body = self._body()
+        assert "POST /user/repos" in body
+        assert '"private": false' in body
+        assert "/actions" in body
+        assert "GIT_TERMINAL_PROMPT=0" in body
 
 
 @pytest.fixture()
