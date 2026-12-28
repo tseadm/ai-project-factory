@@ -5144,12 +5144,22 @@ HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_DATABASE
 Честные границы этого шага: **60 секунд на функцию** (тариф Hobby) — демо-забег на `mock`
 укладывается в ~2 с, а полный прогон владельца с настоящей моделью в окно не встанет, такие
 забеги идут с машины; **постоянного хранилища пока нет** — `/tmp/factory-demo` эфемерный, а
-свободный Postgres на Render требует карту (`402 Payment information is required`), поэтому
-`FACTORY_DATABASE_URL` не заведён и шаги (Neon/Supabase → `set_vercel_env.sh` →
-`/api/config → journal.configured/connected`) остаются за владельцем; на стенде нет `git`;
-анонимный тенант общий, поэтому чужой демо-забег виден в `/api/threads` и `/api/gates`
-(там только `mock`-тексты). Разбор — в [`docs/DEPLOY.md`](docs/DEPLOY.md), раздел «Публичный
-демо-режим и ключ владельца».
+свободный Postgres на Render требует карту (`402 Payment information is required`); на стенде
+нет `git`; анонимный тенант общий, поэтому чужой демо-забег виден в `/api/threads` и
+`/api/gates` (там только `mock`-тексты).
+
+**Postgres без денег** (`docs/DEPLOY.md`, «Postgres без денег: три пути»): платить не нужно
+ни в одном из вариантов. `FACTORY_DATABASE_URL` пуст — это штатный режим, журналы лежат
+файлами (`journal: {"backend": "file", "configured": false}`). Нужны постоянные журналы у
+стенда — бесплатный тариф **Neon** или **Supabase** (карту не просят, Render просит):
+DSN из пулера → `HTTPS_PROXY=… sh scripts/set_vercel_env.sh FACTORY_DATABASE_URL` →
+`sh scripts/deploy_vercel.sh` → `/api/config` показывает `postgres, connected=true`; схема
+создаётся сама, `psycopg[binary]>=3.1` уже в [`requirements.txt`](requirements.txt). Нужен
+постоянный Postgres целиком и без облака — `FACTORY_DB_PASSWORD=… docker compose up -d`
+на этой машине. Важно: в базу уезжают **журналы** (аккаунты, оплаты, приглашения, клики,
+отписки, метрики и очередь), а чекпоинты и файлы продуктов остаются в `/tmp` — постоянных
+забегов на serverless не будет ни с какой базой. Разбор — в
+[`docs/DEPLOY.md`](docs/DEPLOY.md), раздел «Публичный демо-режим и ключ владельца».
 
 ## Тесты
 

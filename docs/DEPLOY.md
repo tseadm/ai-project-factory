@@ -188,13 +188,65 @@ Vercel закрыт «Vercel Authentication» и отвечал `302` на ст�
 - **диск эфемерный**: `/tmp/factory-demo` живёт, пока жив контейнер; данные прогонов
   исчезают вместе с ним, между инстансами ничего не переносится. Поэтому «сделать → гейт →
   деплой» на стенде надёжно проходит в пределах одного инстанса; для постоянного хранилища
-  нужен Postgres (`FACTORY_DATABASE_URL`, L74) — свободный инстанс Render требует карту
-  (`402 Payment information is required`), так что база пока не заведена: шаги —
-  `scripts/set_vercel_env.sh FACTORY_DATABASE_URL` + `sh scripts/deploy_vercel.sh`,
-  проверка — `/api/config` → `journal.configured/connected`;
+  нужен Postgres (`FACTORY_DATABASE_URL`, L74) — но **не обязательно платный**, см.
+  следующий раздел;
 - `memory` в `vercel.json` игнорируется на Active CPU billing (предупреждение сборки);
 - анонимный тенант общий на всех прохожих: чужой демо-забег виден в `/api/threads` и
   `/api/gates` (там только `mock`-тексты, ключей и переписки владельца нет).
+
+### Postgres без денег: три пути
+
+`FACTORY_DATABASE_URL` пуст — журналы лежат файлами (L74), и это **штатный режим**, а не
+поломка: `/api/config` отвечает `journal: {"backend": "file", "configured": false}`. Платить
+не за что: фабрика сама выбирает носитель по одной переменной. Вопрос только в том, что
+именно вы хотите помнить.
+
+| путь | денег | что получаете | чего не получаете |
+|---|---|---|---|
+| **A. ничего не заводить** | 0 ₽ | стенд работает как сейчас, `journal.backend=file`, `/tmp/factory-demo/{accounts,billing,…}.json` | аккаунты, кредиты, приглашения, клики, отписки, продуктовые события и очередь живут до конца контейнера |
+| **B. Postgres на этой машине** (`docker compose`) | 0 ₽ | настоящий Postgres 16 с volume, всё постоянно | Mac должен быть включён; наружу — через туннель (раздел 2) |
+| **C. бесплатный облачный Postgres** (Neon / Supabase) | 0 ₽ | постоянные журналы у serverless-стенда, `configured=true, connected=true` | забеги всё равно не постоянные (см. ниже) |
+
+Render отпадает: его «free» Postgres требует платёжные данные —
+`POST /v1/postgres` с `plan: "free"` отвечает `402 Payment information is required`
+(проверено на `FACTORY_RENDER_API_KEY`). Бесплатные тарифы **Neon** и **Supabase** карту не
+просят (вход через GitHub), и фабрике всё равно, чей это Postgres — нужна только строка
+подключения.
+
+**Путь B — одна команда, ключей не надо:**
+
+```bash
+FACTORY_DB_PASSWORD=<пароль> docker compose up -d --build
+# Postgres 16 + фабрика, volumes factory-data/factory-pg, база поднимается раньше веб-слоя
+curl -s http://127.0.0.1:8000/api/config | grep -A6 journal   # backend=postgres, connected=true
+```
+
+**Путь C — бесплатный DSN в секреты стенда (≈10 минут):**
+
+1. Neon (или Supabase) → вход через GitHub → создать проект → скопировать строку
+   подключения. Для serverless берите **пулер**: у Neon в хосте есть `-pooler`
+   (`…@ep-xxx-pooler.eu-central-1.aws.neon.tech/neondb?sslmode=require`), у Supabase — порт
+   `6543`. Без пулера каждая функция открывает своё соединение, и бесплатный лимит
+   соединений кончается на первых же запросах.
+2. Положить DSN в секреты (значение читается со stdin, в аргументы и логи не попадает):
+
+   ```bash
+   HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_DATABASE_URL
+   ```
+3. Перевыложить стенд: `sh scripts/deploy_vercel.sh`. Драйвер `psycopg[binary]>=3.1` уже в
+   [`requirements.txt`](../requirements.txt), поэтому сборка его поставит.
+4. Проверить: `GET /api/config` с ключом владельца → `journal: {backend: "postgres",
+   configured: true, connected: true}`. Схема (`factory_journals`, `factory_events`,
+   `factory_runs`) создаётся сама при первом подключении, а файлы журналов, если они есть,
+   переезжают в базу один раз ([`_migrate_from_file`](../src/factory/services/journal.py)).
+
+**Честно про границы пути C.** В Postgres уезжают **журналы**, а не весь забег: чекпоинты
+LangGraph (`checkpoints.sqlite3`) и файлы продуктов остаются в `/tmp/factory-demo`, а очередь
+`factory_runs` без воркера не работает — воркер это `factory worker` на машине, не функция
+на Vercel. То есть база даёт постоянные аккаунты, оплаты, приглашения, клики и метрики, но
+**не** постоянные забеги. Если через стенд планируется продавать кредиты — нужен путь C;
+если стенд остаётся демо — путь A честнее и дешевле: `FACTORY_DATABASE_URL` можно не
+заводить вовсе.
 
 Если стенд не нужен публично — удалить: `vercel rm ai-project-factory`.
 
