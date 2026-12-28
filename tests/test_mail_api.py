@@ -516,3 +516,39 @@ def test_cli_mail_test_json_shows_api_transport(mail_env, monkeypatch):
     payload = json.loads(result.stdout[result.stdout.index("{"):])
     assert payload["probe"]["transport"] == "brevo"
     assert payload["send"]["transport"] == "brevo"
+
+
+# ------------------------------------- политика конфиденциальности (L104)
+
+
+def test_privacy_page_is_public_and_honest(tmp_path, monkeypatch):
+    """Политика конфиденциальности отдаётся без ключа и говорит правду.
+
+    Почтовые провайдеры (Mailjet, Brevo, Resend) не пропускают аккаунт к
+    отправке, пока у бизнеса нет публичного URL политики — поэтому страница
+    обязана открываться анониму и содержать то, что фабрика делает на самом
+    деле: одноразовые ссылки входа, отсутствие рассылок, отписка в один клик.
+    """
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("FACTORY_ENV", "test")
+    monkeypatch.setenv("FACTORY_LLM_BACKEND", "mock")
+    monkeypatch.setenv("FACTORY_WORKDIR_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setenv("FACTORY_CHECKPOINT_DB_PATH", str(tmp_path / "ckpt.sqlite3"))
+    monkeypatch.setenv("FACTORY_GATES_DIR", str(tmp_path / "gates"))
+    monkeypatch.chdir(tmp_path)
+
+    from factory.config import clear_settings_cache
+
+    clear_settings_cache()
+    from factory.web.app import app
+
+    with TestClient(app) as client:
+        resp = client.get("/privacy")
+
+    assert resp.status_code == 200, resp.text
+    page = resp.text
+    assert "Политика конфиденциальности" in page
+    assert "транзакционные" in page, "политика не скрывает: рассылок нет"
+    assert "/api/unsubscribe" in page, "отписка в один клик названа адресом"
+    assert "<form" not in page, "страница ничего не собирает и не отправляет"

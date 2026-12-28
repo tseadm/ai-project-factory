@@ -2962,6 +2962,67 @@ async def pricing_page(request: Request) -> HTMLResponse:
     )
 
 
+# ------------------------------------- политика конфиденциальности (L104)
+
+#: Публичная политика конфиденциальности стенда. Текст — то, что фабрика делает
+#: на самом деле: адрес человек вводит сам ради ссылки входа, рассылок нет,
+#: данные не продаются. Страница нужна почтовым провайдерам (Mailjet и др.):
+#: без публичного URL политики они не пропускают аккаунт к отправке.
+PRIVACY_HTML = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Политика конфиденциальности · AI Project Factory</title>
+<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:760px;margin:48px auto;
+padding:0 16px;line-height:1.6;color:#111}h1{font-size:26px}h2{font-size:18px;margin-top:28px}
+small{color:#555}hr{border:0;border-top:1px solid #e3e3e3;margin:28px 0}</style></head><body>
+<h1>Политика конфиденциальности</h1>
+<p><small>AI Project Factory — демонстрационный стенд генератора веб-приложений.
+Документ действует с 28 декабря 2025 года.</small></p>
+
+<h2>Какие данные мы собираем</h2>
+<p>Только то, что человек сам вводит в форму входа: адрес электронной почты.
+Он нужен для одного — отправить одноразовую ссылку для входа в кабинет.</p>
+
+<h2>Зачем мы отправляем письма</h2>
+<p>Исключительно транзакционные письма: ссылка для входа, подтверждение действий
+и служебные уведомления о запуске собственного забега. Мы не рассылаем
+маркетинговые письма, не покупаем и не арендуем списки адресов, не добавляем
+адреса из чужих баз: адрес появляется только тогда, когда его ввёл сам владелец.</p>
+
+<h2>Кому передаём</h2>
+<p>Никому не продаём и не передаём данные для рекламы. Технические
+подрядчики — только инфраструктура: хостинг приложения и почтовый провайдер,
+который доставляет письмо. Каждый из них получает минимум: адрес и текст письма.</p>
+
+<h2>Как отписаться</h2>
+<p>Любое письмо содержит ссылку на отписку в один клик
+(<code>/api/unsubscribe</code>); после неё адрес попадает в список исключений и
+больше не получает писем. Удалить адрес целиком можно, написав на контакт из
+репозитория проекта.</p>
+
+<h2>Сколько храним</h2>
+<p>Адрес и одноразовые ссылки входа — до отзыва согласия или до удаления по
+просьбе. Журналы отправки — не дольше, чем нужно для разбора сбоя доставки.</p>
+
+<hr>
+<h1>Privacy Policy (English)</h1>
+<p><small>AI Project Factory is a demo web-app generator. Effective 28 December 2025.</small></p>
+<p>We collect only the email address you type in the sign-in form, and use it for
+one purpose: sending a one-time sign-in link. All messages are transactional
+(sign-in links and service notifications). We never send marketing campaigns and
+never use purchased, rented or scraped address lists — an address exists here
+only because its owner entered it. We do not sell or share data for advertising;
+our sub-processors are limited to hosting and the mail provider that delivers the
+message. Every email carries a one-click unsubscribe link. To request deletion,
+contact the maintainer through the project repository.</p>
+</body></html>"""
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+async def privacy_page() -> HTMLResponse:
+    """Публичная политика конфиденциальности (L104): нужна почтовым провайдерам."""
+    return HTMLResponse(PRIVACY_HTML)
+
+
 # ------------------------------------------------------- аккаунты и вход (L63)
 
 
