@@ -59,25 +59,31 @@ esac
 
 # curl с токеном в заголовке из файла-описания: значение не печатаем и не кладём в argv.
 AUTH_HDR=$(mktemp)
-trap 'rm -f "$AUTH_HDR"; [ -n "${ASKPASS:-}" ] && rm -f "$ASKPASS"; [ -n "${ASKPASS_DIR:-}" ] && rm -rf "$ASKPASS_DIR"' EXIT INT TERM
+trap 'rm -f "$AUTH_HDR" "${API_OUT:-}" "${API_CODE_FILE:-}"; [ -n "${ASKPASS:-}" ] && rm -f "$ASKPASS"; [ -n "${ASKPASS_DIR:-}" ] && rm -rf "$ASKPASS_DIR"' EXIT INT TERM
 chmod 600 "$AUTH_HDR"
 printf 'Authorization: Bearer %s\n' "$TOKEN" > "$AUTH_HDR"
 
-api() {  # api METHOD PATH [JSON] -> печатает тело, код в $API_CODE
+# Код ответа кладём в файл: функция часто вызывается внутри $(…), а переменная
+# из подоболочки в родителя не вернётся (ровно на этом скрипт и падал).
+api() {  # api METHOD PATH [JSON] -> печатает тело, код в $API_CODE_FILE
   method="$1"; path="$2"; body="${3:-}"
   if [ -n "$body" ]; then
-    API_CODE=$(curl -sS -m 30 -o "$API_OUT" -w '%{http_code}' -X "$method" \
+    code=$(curl -sS -m 30 -o "$API_OUT" -w '%{http_code}' -X "$method" \
       -H @"$AUTH_HDR" -H 'Accept: application/vnd.github+json' \
       -H 'Content-Type: application/json' -d "$body" "$API$path")
   else
-    API_CODE=$(curl -sS -m 30 -o "$API_OUT" -w '%{http_code}' -X "$method" \
+    code=$(curl -sS -m 30 -o "$API_OUT" -w '%{http_code}' -X "$method" \
       -H @"$AUTH_HDR" -H 'Accept: application/vnd.github+json' "$API$path")
   fi
+  printf '%s' "$code" > "$API_CODE_FILE"
   cat "$API_OUT"
 }
 
+api_code() { cat "$API_CODE_FILE"; }
+
 # --- 2. чей токен ---------------------------------------------------------
 API_OUT=$(mktemp)
+API_CODE_FILE=$(mktemp)
 WHO=$(api GET /user)
 LOGIN=$(printf '%s' "$WHO" | sed -n 's/.*"login": *"\([^"]*\)".*/\1/p' | head -1)
 if [ -z "$LOGIN" ]; then
@@ -94,16 +100,16 @@ CREATED=$(api POST /user/repos "$(cat <<EOF
  "has_issues": true, "has_wiki": false}
 EOF
 )")
-if [ "$API_CODE" = "201" ]; then
+if [ "$(api_code)" = "201" ]; then
   echo "создан публичный репозиторий $OWNER/$REPO"
-elif [ "$API_CODE" = "422" ]; then
+elif [ "$(api_code)" = "422" ]; then
   echo "репозиторий уже есть (или имя занято) — проверяю доступ"
   api GET "/repos/$OWNER/$REPO" >/dev/null
-  [ "$API_CODE" = "200" ] || die "репозиторий $OWNER/$REPO недоступен этим токеном (http $API_CODE)"
+  [ "$(api_code)" = "200" ] || die "репозиторий $OWNER/$REPO недоступен этим токеном (http $(api_code))"
   echo "доступ к $OWNER/$REPO подтверждён"
 else
   echo "$CREATED" >&2
-  die "не удалось создать репозиторий (http $API_CODE)"
+  die "не удалось создать репозиторий (http $(api_code))"
 fi
 
 # --- 4. remote и push -----------------------------------------------------
@@ -133,8 +139,11 @@ esac
 EOF
 chmod 700 "$ASKPASS"
 
+# `-c credential.helper=` гасит системный helper (osxkeychain/gh): без него git
+# подставил бы сохранённые логины чужого аккаунта и получил 403.
 echo "пушу $BRANCH → public"
-GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 git push --no-verify public "$BRANCH"
+GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0 \
+  git -c credential.helper= push --no-verify public "$BRANCH"
 
 echo
 echo "готово:"
