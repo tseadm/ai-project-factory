@@ -38,14 +38,16 @@ PROJECT=$(python3 -c 'import json;print(json.load(open(".vercel/project.json"))[
 TEAM=$(python3 -c 'import json;print(json.load(open(".vercel/project.json"))["orgId"])')
 
 # Значение — со stdin: так оно не окажется ни в argv, ни в истории.
+# `|| true` — потому что `read` возвращает 1 на последней строке без перевода
+# строки (частый случай: `pbpaste > file`), а `set -e` молча ронял установку.
 if [ -t 0 ]; then
     printf '%s: ' "$NAME" >&2
     stty -echo
-    IFS= read -r VALUE
+    IFS= read -r VALUE || true
     stty echo
     printf '\n' >&2
 else
-    IFS= read -r VALUE
+    IFS= read -r VALUE || true
 fi
 VALUE=${VALUE%"${VALUE##*[![:space:]]}"}
 if [ -z "$VALUE" ]; then

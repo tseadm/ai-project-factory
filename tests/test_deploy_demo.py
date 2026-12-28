@@ -342,6 +342,10 @@ class TestVercelEnvScript:
         )
         assert result.returncode == 0, result.stderr
         assert "stty -echo" in body and "IFS= read -r VALUE" in body
+        # `read` возвращает 1 на строке без перевода строки (`pbpaste > file`),
+        # а `set -e` из-за этого молча ронял установку переменной — поймано живьём
+        # на FACTORY_MAIL_API_KEY: rc=1 и ни одного сообщения.
+        assert "IFS= read -r VALUE || true" in body
         assert "python3 - <<'PY'" in body
         assert "from __future__ import annotations" in body
 
