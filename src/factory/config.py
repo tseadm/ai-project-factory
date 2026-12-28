@@ -287,6 +287,15 @@ class Settings(BaseSettings):
     # Режим TLS: auto (465 -> implicit TLS, остальное -> STARTTLS), ssl/implicit,
     # starttls, none. `auto` — правильный выбор для Gmail/Яндекс/корпоративных relay.
     publish_email_smtp_tls: str = "auto"
+    # Почтовый API по HTTPS (L104): Resend / Brevo / Mailjet. Нужен там, где
+    # исходящий SMTP закрыт хостингом (serverless, Render, Vercel) — письмо
+    # уходит POST-запросом на 443 и не зависит от портов 25/465/587.
+    # Порядок один для всей фабрики: задан ключ -> транспорт API, иначе SMTP.
+    # Провайдер: resend | brevo | mailjet. Пусто -> по префиксу ключа
+    # (`re_` — Resend, `xkeysib-` — Brevo, задан секрет — Mailjet).
+    mail_api_key: str = ""
+    mail_api_secret: str = ""      # только Mailjet: пара API key + secret
+    mail_api_provider: str = ""
     # Пул ящиков-отправителей (JSON): ротация писем между несколькими ящиками,
     # чтобы один адрес не упирался в суточный лимит провайдера и в спам-фильтры.
     # В файле лежат пароли приложений, поэтому он в data/ (каталог в .gitignore).
@@ -323,7 +332,8 @@ class Settings(BaseSettings):
     # Сколько забегов даётся новому аккаунту (каждый новый поток списывает один).
     auth_credits: int = Field(default=3, ge=0, le=1000)
     # Ссылка входа письмом (L67): true -> /auth/<токен> уходит на e-mail тем же
-    # SMTP, что и письма проспектинга (publish_email_*), и в ответе API её нет.
+    # почтовым путём, что и письма проспектинга (SMTP publish_email_* либо
+    # почтовый API по HTTPS, L104), и в ответе API её нет.
     # false -> ссылка печатается прямо на /login (удобно локально, но кто угодно
     # получил бы ключ по чужому адресу — поэтому так нельзя в проде).
     auth_email_link: bool = False
@@ -578,16 +588,17 @@ class Settings(BaseSettings):
 
         Явный `FACTORY_ACCOUNTS_ENABLED` всегда главнее: true/false уважаются
         как раньше. Без него вход открывается только когда ссылка входа уходит
-        письмом (`FACTORY_AUTH_EMAIL_LINK=true` + настроенный SMTP) — тогда
-        чужой e-mail не даёт ключ, и `FACTORY_REQUIRE_API_KEY` не обнуляется.
-        Нет почты -> аккаунты выключены, как и было.
+        письмом (`FACTORY_AUTH_EMAIL_LINK=true` + настроенная почта: SMTP или
+        почтовый API по HTTPS, L104) — тогда чужой e-mail не даёт ключ, и
+        `FACTORY_REQUIRE_API_KEY` не обнуляется. Нет почты -> аккаунты
+        выключены, как и было.
         """
         if "accounts_enabled" in self.model_fields_set:
             return self
         from factory.services.mail import MailConfig
 
-        smtp_ready = MailConfig.from_settings(self).configured
-        self.accounts_enabled = bool(self.auth_email_link and smtp_ready)
+        mail_ready = MailConfig.from_settings(self).configured
+        self.accounts_enabled = bool(self.auth_email_link and mail_ready)
         return self
 
     @model_validator(mode="after")

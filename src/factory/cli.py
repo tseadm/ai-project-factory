@@ -2702,10 +2702,15 @@ def mail_test(
 def _mail_test_one(
     cfg, *, target: str, probe_only: bool, login_only: bool = False,
 ) -> tuple[dict, int]:
-    """Проверка одного ящика: порт, логин, затем (если можно) письмо."""
-    from factory.services.mail import check_login, probe_smtp, send_message
+    """Проверка одного ящика: порт, логин, затем (если можно) письмо.
 
-    probe = probe_smtp(cfg, timeout_seconds=min(5.0, cfg.timeout_seconds))
+    Пробу берём у `probe_transport`, а не у `probe_smtp`: у ящика с ключом
+    почтового API (HTTPS) хост и порт пустые, и `probe_smtp` честно сказал бы
+    «SMTP не настроен» про полностью рабочий ящик.
+    """
+    from factory.services.mail import check_login, probe_transport, send_message
+
+    probe = probe_transport(cfg, timeout_seconds=min(5.0, cfg.timeout_seconds))
     result: dict = {"from": cfg.sender, "probe": probe}
     code = 0 if probe.get("reachable") else 1
     if probe.get("reachable") and login_only:
@@ -2763,7 +2768,10 @@ def _mail_test_all(
 
 def _print_mail_test(result: dict) -> None:
     """Вывод `factory mail-test`: что именно проверили и что из этого вышло."""
+    from factory.services.mail import API_PROVIDERS
+
     probe = result.get("probe") or {}
+    transport = str(probe.get("transport") or "")
     console.print("\n[bold]Проверка почтового ящика[/bold]")
     if result.get("from"):
         console.print(f"[dim]Отправитель: {result['from']}[/dim]")
@@ -2773,6 +2781,15 @@ def _print_mail_test(result: dict) -> None:
             "[dim]Нужны FACTORY_PUBLISH_EMAIL_SMTP_HOST и FACTORY_PUBLISH_EMAIL_FROM "
             "(обычно ещё USER/PASSWORD и PORT).[/dim]"
         )
+        console.print(
+            "[dim]Либо ключ почтового API по HTTPS (443 вместо 587): "
+            "FACTORY_MAIL_API_KEY (+ FACTORY_MAIL_API_SECRET для Mailjet).[/dim]"
+        )
+    elif transport in API_PROVIDERS:
+        mark = "[green]доступен[/green]" if probe.get("reachable") else "[red]недоступен[/red]"
+        console.print(f"Почтовый API {transport} (HTTPS) — {mark}")
+        if probe.get("detail"):
+            console.print(f"[dim]{probe['detail']}[/dim]")
     else:
         mark = "[green]доступен[/green]" if probe.get("reachable") else "[red]недоступен[/red]"
         console.print(f"Порт {probe.get('host')}:{probe.get('port')} — {mark}")
@@ -2780,7 +2797,12 @@ def _print_mail_test(result: dict) -> None:
             console.print(f"[yellow]{probe.get('detail', '')}[/yellow]")
     logged = result.get("login")
     if logged:
-        if logged.get("ok"):
+        if logged.get("ok") and logged.get("kind") == "api":
+            console.print(
+                f"[green]Ключ принят[/green] ({logged.get('transport')}, HTTPS) — "
+                "отдельного логина у почтового API нет, письмо не отправлялось"
+            )
+        elif logged.get("ok"):
             console.print(
                 f"[green]Логин принят[/green] (порт {logged.get('port')}, "
                 f"режим {logged.get('mode')}) — письмо не отправлялось"
@@ -2789,7 +2811,13 @@ def _print_mail_test(result: dict) -> None:
             console.print(f"[red]Логин отклонён:[/red] {logged.get('error', '')}")
     sent = result.get("send")
     if sent:
-        if sent.get("ok"):
+        if sent.get("ok") and sent.get("transport") in API_PROVIDERS:
+            console.print(
+                f"[green]Письмо отправлено[/green] на {result.get('to', '')} "
+                f"(через {sent.get('transport')} по HTTPS, попыток {sent.get('attempts')})"
+            )
+            console.print(f"[dim]Message-ID: {sent.get('message_id', '')}[/dim]")
+        elif sent.get("ok"):
             console.print(
                 f"[green]Письмо отправлено[/green] на {result.get('to', '')} "
                 f"(порт {sent.get('port')}, режим {sent.get('mode')}, "

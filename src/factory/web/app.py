@@ -592,6 +592,7 @@ _DEMO_SECRET_FIELDS = (
     "publish_telegram_token", "publish_telegram_chat_id",
     "publish_email_smtp_host", "publish_email_user", "publish_email_password",
     "publish_email_from", "publish_email_to",
+    "mail_api_key", "mail_api_secret",
     "unsubscribe_secret", "admin_token", "tenant_api_keys",
     "plausible_api_key", "umami_api_key", "goatcounter_token",
     "outreach_twogis_api_key", "outreach_yelp_api_key",
@@ -2544,7 +2545,7 @@ def marketing_kit(project_id: str, request: Request) -> dict:
 @app.get("/api/outreach/{project_id}")
 def outreach_view(project_id: str, request: Request) -> dict:
     """Проспектинг проекта: лиды, письма, журнал отправок, отказы и троттлинг."""
-    from factory.services.mail import MailConfig
+    from factory.services.mail import MailConfig, transport_of
     from factory.services.optout import OptOutStore
     from factory.services.sentlog import LedgerError, SentLedger
 
@@ -2566,6 +2567,7 @@ def outreach_view(project_id: str, request: Request) -> dict:
         statuses = [str(item.get("status", "")) for item in log]
         # Общий журнал отправок: кому уже писали (связывает проекты) + лимиты
         # троттлинга. Битый журнал не роняет ответ — показываем причину.
+        mail_cfg = MailConfig.from_settings(s)
         sent_log: dict = {
             "path": str(s.outreach_sent_path),
             "entries": [],
@@ -2576,7 +2578,11 @@ def outreach_view(project_id: str, request: Request) -> dict:
                 "domain": int(s.outreach_domain_limit),
                 "cooldown_days": int(s.outreach_cooldown_days),
                 "delay_seconds": float(s.outreach_send_delay_seconds),
-                "smtp_configured": bool(MailConfig.from_settings(s).configured),
+                # Чем письмо реально уйдёт: `resend`/`brevo`/`mailjet` по HTTPS,
+                # `smtp` или `none`. Ключ API делает `smtp_configured` правдой
+                # даже без хоста — раньше такой ящик выглядел ненастроенным.
+                "smtp_configured": bool(mail_cfg.configured),
+                "mail_transport": transport_of(mail_cfg),
             },
         }
         try:

@@ -1249,12 +1249,16 @@ function renderOutreach() {
     '</div>'
   );
 
+  // How the letter really leaves: SMTP or the HTTPS mail API (L104).
+  const mailTransport = String(limits.mail_transport || (limits.smtp_configured ? "smtp" : "none"));
+  const mailLabel = mailTransport === "none"
+    ? "dry-run: without a mail account a letter only lands in the audit trail"
+    : (mailTransport === "smtp" ? "SMTP" : "HTTPS API — " + mailTransport) +
+      " — letters go out after an approve";
   parts.push(
     '<div class="card" style="margin-bottom:16px"><h3><span class="dot"></span>Mail and guardrails</h3>' +
       '<dl class="kv">' +
-        '<dt>SMTP</dt><dd>' + (limits.smtp_configured
-          ? "configured — letters go out after an approve"
-          : "dry-run: without SMTP a letter only lands in the audit trail") + '</dd>' +
+        '<dt>Mail transport</dt><dd>' + esc(mailLabel) + '</dd>' +
         '<dt>Delay between letters</dt><dd>' + esc(limits.delay_seconds) + ' s</dd>' +
         '<dt>Recipient cooldown</dt><dd>' + esc(limits.cooldown_days) + ' days</dd>' +
         '<dt>Send log</dt><dd class="mono">' + esc(sentLog.path || "") + '</dd>' +
