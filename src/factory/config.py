@@ -85,6 +85,10 @@ class Settings(BaseSettings):
     # Задано -> checkpoint_db_path/workdir_root/gates_dir сдвигаются внутрь
     # data/tenants/<slug>/, чтобы проекты разных владельцев не пересекались.
     tenant_id: str = ""
+    # Корень тенантов. По умолчанию `data/tenants` (L29), но на serverless
+    # каталог функции только для чтения — стенд уводит его в /tmp через
+    # `FACTORY_TENANTS_ROOT`, иначе `ensure_dirs()` падал бы на mkdir.
+    tenants_root: Path = Path("data/tenants")
     # API-ключи тенантов: "slug:key,slug2:key2". Пусто -> auth выключена
     # (single-tenant / локальная разработка). Задано -> X-Tenant-Id требует
     # совпадающий Authorization: Bearer <key>.
@@ -96,6 +100,12 @@ class Settings(BaseSettings):
     # true -> каждый /api/* (кроме /api/health) требует X-Tenant-Id + Bearer-ключ.
     # Fail-closed: без настроенных FACTORY_TENANT_API_KEYS запросы отклоняются.
     require_api_key: bool = False
+    # Публичный стенд (L102): анонимному посетителю запросы разрешены, но модель
+    # для него принудительно `mock` — стенд не тратит деньги владельца, пока
+    # настоящие ключи провайдеров лежат в секретах хостинга. Владелец ключа
+    # (X-Tenant-Id + Bearer) получает настоящую модель. Анонимы считаются
+    # сторожа отдельным ведром лимита (`api_rate_limit_rps`/`api_daily_quota`).
+    public_demo: bool = False
     # Rate limit на API-ключ: запросов в секунду и в сутки (0 -> без лимита).
     api_rate_limit_rps: float = Field(default=5.0, ge=0.0)
     api_daily_quota: int = Field(default=1000, ge=0)
@@ -506,7 +516,7 @@ class Settings(BaseSettings):
         "outreach_sent_path", "publish_email_accounts_path", "deploy_dir",
         "notion_snapshot_dir", "backup_dir", "clicks_path", "accounts_path",
         "referrals_path", "billing_path", "product_events_path", "run_events_path",
-        mode="before",
+        "tenants_root", mode="before",
     )
     @classmethod
     def _expand(cls, v: object) -> object:
@@ -540,7 +550,7 @@ class Settings(BaseSettings):
         """
         if not self.tenant_id:
             return self
-        base = Path("data/tenants") / self.tenant_id
+        base = self.tenants_root / self.tenant_id
         if base not in self.workdir_root.parents and self.workdir_root != base / "projects":
             self.workdir_root = base / "projects"
         if base not in self.gates_dir.parents and self.gates_dir != base / "gates":

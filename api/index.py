@@ -2,17 +2,26 @@
 
 Vercel запускает ASGI-приложение из `api/index.py` как serverless-функцию:
 объект `app` отсюда импортирует рантайм. Здесь же задаётся **демо-профиль**
-окружения — до импорта приложения, через `os.environ.setdefault(...)`, чтобы
-стенд не зависел от панели настроек проекта и не тащил секреты:
+окружения — до импорта приложения, через `os.environ.setdefault(...)`. Это
+именно `setdefault`: любой `FACTORY_*`, положенный в секреты проекта Vercel,
+сильнее значения по умолчанию, и в коде ключей провайдеров нет.
 
-* `FACTORY_LLM_BACKEND=mock` — стенд не тратит деньги и не требует ключей
-  провайдеров (модель-заглушка детерминирована, забег воспроизводим);
+* `FACTORY_LLM_BACKEND=mock` по умолчанию — без ключей провайдеров стенд не
+  тратит деньги и воспроизводим (модель-заглушка детерминирована). Настоящие
+  ключи (deepseek/openrouter) кладутся секретами Vercel и включают `real`;
+* `FACTORY_PUBLIC_DEMO=true` — анонимному посетителю стенда запросы разрешены,
+  но модель для него принудительно `mock` (см. `public_demo_settings` в
+  `factory/web/app.py`): прохожий не жжёт деньги владельца. Ключ тенанта
+  (`X-Tenant-Id` + `Authorization: Bearer`) возвращает настоящую модель, и
+  `FACTORY_REQUIRE_API_KEY=true` + `FACTORY_TENANT_API_KEYS` его проверяют;
 * `FACTORY_ENV=dev` + `FACTORY_AUTO_APPROVE_GATES=true` — забег проходит
   целиком, иначе он честно встал бы на первом же гейте идеи; при этом
   `spend_approval`/`public_comm`/`hosting_upgrade` авто-одобрение не пробивает
-  никогда — их просто некому подтвердить на публичном стенде;
+  никогда — их подтверждает владелец ключом (`POST /api/gates/{id}/decide`);
 * все файлы — в `/tmp/factory-demo`: на serverless диск только для чтения,
-  а каталога `data/` в поставке нет;
+  а каталога `data/` в поставке нет. Оттуда же и `FACTORY_TENANTS_ROOT`:
+  хранилища тенантов по умолчанию уезжают в `data/tenants/<slug>`, что на
+  serverless было бы отказом на `mkdir`;
 * `FACTORY_MAX_PARALLEL_PROJECTS=16` — потолок поднят намеренно. Демо-забег
   останавливается на `awaiting_release` (гейт `public_comm` человеку никто не
   подтвердит) и слот не освобождает, поэтому потолок 1/1 делал стенд
@@ -20,8 +29,8 @@ Vercel запускает ASGI-приложение из `api/index.py` как s
   параллельных проектов процесса» — проверено живым деплоем. Сам потолок
   обнулить нельзя (`max_parallel_projects: ge=1`), а 16 хватает на демо.
 
-Наружу ничего не уходит: почта, деплой продуктов и публикации требуют токенов,
-которых на стенде нет.
+Наружу ничего не уходит само: почта, деплой продуктов и публикации требуют
+токенов (секреты Vercel) и подтверждения гейта `public_comm` человеком.
 """
 
 from __future__ import annotations
@@ -58,6 +67,11 @@ DEMO_PATHS: dict[str, str] = {
 os.environ.setdefault("FACTORY_ENV", "dev")
 os.environ.setdefault("FACTORY_LLM_BACKEND", "mock")
 os.environ.setdefault("FACTORY_AUTO_APPROVE_GATES", "true")
+# Аноним — только mock-LLM (лимит и бесплатно), ключ тенанта — настоящая модель.
+os.environ.setdefault("FACTORY_PUBLIC_DEMO", "true")
+# Хранилища тенантов по умолчанию уезжают в data/tenants/<slug> (L29) — на
+# serverless это read-only каталог функции, поэтому уводим их в тот же /tmp.
+os.environ.setdefault("FACTORY_TENANTS_ROOT", str(DEMO_ROOT / "tenants"))
 # Не 1: демо-поток встаёт на `awaiting_release` и слот не отдаёт, поэтому лимит
 # 1/1 делал стенд одноразовым (второй запуск в контейнере — 429). Обнулить
 # потолок нельзя (`max_parallel_projects: ge=1`), 16 на демо хватает.

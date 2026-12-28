@@ -553,13 +553,95 @@ def _cors_error(request: Request, payload: dict, status_code: int) -> JSONRespon
 
 logger = logging.getLogger("factory.api")
 
+# Ведро лимита для анонимных посетителей публичного стенда (`FACTORY_PUBLIC_DEMO`).
+DEMO_RATE_KEY = "public-demo"
+
+
+async def _demo_through(request: Request, call_next: Any, settings: Any) -> Any:
+    """Аноним на публичном стенде: пускаем, но с лимитом и только на mock-LLM.
+
+    Модель для анонима принудительно `mock` (см. `public_demo_settings`), поэтому
+    запрос не стоит денег. Лимит всё равно нужен: без него один посетитель занял
+    бы все слоты процесса и стенд перестал бы отвечать остальным.
+    """
+    allowed, reason, limit_headers = _rate_limiter.check(
+        DEMO_RATE_KEY,
+        rps=settings.api_rate_limit_rps,
+        daily_quota=settings.api_daily_quota,
+    )
+    if not allowed:
+        response = _cors_error(request, {"detail": f"API limit: {reason}"}, 429)
+        for key, value in limit_headers.items():
+            response.headers[key] = value
+        return response
+    response = await call_next(request)
+    for key, value in limit_headers.items():
+        response.headers.setdefault(key, value)
+    return response
+
+
+# Секреты владельца: анониму на публичном стенде они не нужны и опасны. С
+# настоящим `FACTORY_VERCEL_TOKEN` анонимный `POST /api/deploy` разворачивал бы
+# продукты в его аккаунте, с почтовым — рассылал бы письма, со Stripe — выписывал
+# счёт. Пустое значение читается кодом как «ключа нет».
+_DEMO_SECRET_FIELDS = (
+    "github_token", "figma_token", "producthunt_token",
+    "vercel_token", "netlify_token", "render_api_key", "render_public_repo_token",
+    "hf_token", "supabase_access_token",
+    "stripe_secret_key", "stripe_api_key", "stripe_webhook_secret",
+    "publish_telegram_token", "publish_telegram_chat_id",
+    "publish_email_smtp_host", "publish_email_user", "publish_email_password",
+    "publish_email_from", "publish_email_to",
+    "unsubscribe_secret", "admin_token", "tenant_api_keys",
+    "plausible_api_key", "umami_api_key", "goatcounter_token",
+    "outreach_twogis_api_key", "outreach_yelp_api_key",
+)
+# Переключатели побочных эффектов: аноним ничего не публикует и никому не пишет.
+_DEMO_OFF_FIELDS = (
+    "producthunt_publish_enabled", "outreach_enabled", "outreach_live_search",
+    "outreach_enrich", "accounts_enabled", "auth_email_link",
+)
+# Провайдеры моделей: пустой ключ и выключенный флаг — даже если какой-то путь
+# забудет про `llm_backend`, платный вызов из анонимного запроса не выйдет.
+_PROVIDER_FIELDS = (
+    "ollama", "openrouter", "gemini", "claude", "gpt", "grok", "deepseek", "kimi", "custom",
+)
+
+
+def public_demo_settings(settings: Any, tenant: str) -> Any:
+    """Публичный стенд: аноним получает демо-профиль, ключ владельца — настоящий.
+
+    Демо-профиль — это не только `mock`-LLM (иначе любой прохожий запускал бы
+    платные вызовы провайдеров, как только в секретах хостинга появились
+    настоящие ключи), но и пустые секреты владельца: аноним не должен уметь
+    развернуть продукт в его аккаунте, отправить письмо или выписать счёт.
+
+    Возвращаем КОПИЮ: владелец с ключом в том же процессе (и кэш `get_settings()`)
+    должны получить настоящую модель и свои токены.
+    """
+    if tenant or not getattr(settings, "public_demo", False):
+        return settings
+    update: dict[str, Any] = {"llm_backend": "mock", "notion": {}, "telegram": {}}
+    for field in _DEMO_SECRET_FIELDS:
+        if hasattr(settings, field):
+            update[field] = ""
+    for field in _DEMO_OFF_FIELDS:
+        if hasattr(settings, field):
+            update[field] = False
+    for field in _PROVIDER_FIELDS:
+        provider = getattr(settings, field, None)
+        if provider is not None and hasattr(provider, "model_copy"):
+            update[field] = provider.model_copy(update={"api_key": "", "enabled": False})
+    return settings.model_copy(update=update)
+
 
 @app.middleware("http")
 async def _api_key_guard(request: Request, call_next):
     """Auth + scopes + rate limit для публичного API (fail-closed)."""
     settings = get_settings()
     path = request.url.path
-    if not settings.require_api_key:
+    public_demo = bool(getattr(settings, "public_demo", False))
+    if not settings.require_api_key and not public_demo:
         return await call_next(request)
     if (
         not path.startswith("/api")
@@ -573,6 +655,8 @@ async def _api_key_guard(request: Request, call_next):
     if not raw_tenant:
         raw_tenant = _tenant_from_key(settings, _bearer_token(request))
     if not raw_tenant:
+        if public_demo:
+            return await _demo_through(request, call_next, settings)
         return _cors_error(
             request,
             {"detail": f"{TENANT_HEADER} обязателен при включённых API-ключах"},
@@ -665,14 +749,15 @@ async def _cors_guard(request: Request, call_next):
 
 
 def settings_for(request: Request):
-    """Настройки запроса: тенант из заголовка или глобальные."""
+    """Настройки запроса: тенант из заголовка или глобальные (+ демо-режим стенда)."""
     tenant = resolve_tenant(request)
-    return get_tenant_settings(tenant) if tenant else get_settings()
+    base = get_tenant_settings(tenant) if tenant else get_settings()
+    return public_demo_settings(base, tenant)
 
 
 def graph_for(request: Request) -> FactoryGraph:
-    """Граф запроса: на настройках тенанта или глобальных."""
-    return create_factory_graph(resolve_tenant(request))
+    """Граф запроса: на настройках тенанта, глобальных или демо-стенда."""
+    return create_factory_graph(resolve_tenant(request), settings_for(request))
 
 
 def _enforce_global_parallelism(settings: Any, thread_id: str) -> None:
@@ -709,11 +794,12 @@ def _enforce_global_parallelism(settings: Any, thread_id: str) -> None:
 def _count_active_threads_all_tenants(settings: Any) -> int:
     """Активные потоки по глобальной БД и по всем тенантам.
 
-    Корень тенантов — `data/tenants` относительно CWD: `ensure_tenant_paths`
-    всегда сдвигает хранилища именно туда, независимо от `FACTORY_WORKDIR_ROOT`.
+    Корень тенантов — `FACTORY_TENANTS_ROOT` (`data/tenants` по умолчанию):
+    `ensure_tenant_paths` всегда сдвигает хранилища именно туда, независимо от
+    `FACTORY_WORKDIR_ROOT`.
     """
     total = _count_active_threads(get_settings())
-    tenants_root = Path("data/tenants")
+    tenants_root = Path(get_settings().tenants_root)
     if not tenants_root.exists():
         return total
     for db in tenants_root.glob("*/checkpoints.sqlite3"):
@@ -1117,7 +1203,8 @@ def run_thread_async(req: AsyncRunRequest, request: Request) -> dict:
     job = _jobs.create(req.thread_id)
 
     def _work() -> dict:
-        g = create_factory_graph(tenant) if tenant else create_factory_graph()
+        # `s` уже учитывает демо-режим стенда: аноним получает mock, ключ — настоящую модель.
+        g = create_factory_graph(tenant, s)
         # L76: «театр шагов» — каждый узел графа становится строкой ленты, а не
         # тишиной на минуту: человек видит, что происходит, пока забег идёт.
         with run_trace.watch(s, run_id=job.job_id, thread_id=req.thread_id) as on_step:

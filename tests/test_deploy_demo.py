@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -385,3 +386,175 @@ class TestGitLessServerless:
         project = Path(demo_env) / "projects" / "no-git"
         assert not (project / ".git").exists(), "git init всё-таки случился"
         assert list(project.iterdir()), "продукт пуст: файлы не записались"
+
+
+class TestPublicDemoMode:
+    """Публичный стенд: аноним — только mock-LLM и с лимитом, ключ — настоящая модель.
+
+    Раньше `FACTORY_REQUIRE_API_KEY` был единственным способом не пустить прохожих
+    к `/api/*`, а без него открытый стенд пускал всех. Как только в секретах
+    хостинга появляются настоящие ключи провайдеров, это превращает стенд в
+    бесплатный шлюз к платным моделям владельца. `FACTORY_PUBLIC_DEMO` разводит
+    два случая: аноним получает `mock` и отдельное ведро лимита, владелец
+    (X-Tenant-Id + Bearer) — те настройки, что заданы в секретах.
+    """
+
+    @staticmethod
+    @contextmanager
+    def _client(tmp_path, monkeypatch, **env: str):
+        """TestClient в герметичном окружении: свои каталоги, свой корень тенантов."""
+        monkeypatch.setenv("FACTORY_ENV", "test")
+        monkeypatch.setenv("FACTORY_AUTO_APPROVE_GATES", "true")
+        monkeypatch.setenv("FACTORY_CHECKPOINT_DB_PATH", str(tmp_path / "ckpt.sqlite3"))
+        monkeypatch.setenv("FACTORY_WORKDIR_ROOT", str(tmp_path / "projects"))
+        monkeypatch.setenv("FACTORY_GATES_DIR", str(tmp_path / "gates"))
+        monkeypatch.setenv("FACTORY_TENANTS_ROOT", str(tmp_path / "tenants"))
+        monkeypatch.chdir(tmp_path)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+
+        from factory.config import clear_settings_cache
+        from factory.web.app import _rate_limiter
+
+        clear_settings_cache()
+        _rate_limiter.reset()
+
+        from fastapi.testclient import TestClient
+
+        from factory.web.app import app
+
+        try:
+            with TestClient(app) as tc:
+                yield tc
+        finally:
+            _rate_limiter.reset()
+            clear_settings_cache()
+
+    OWNER = {"X-Tenant-Id": "acme", "Authorization": "Bearer secret"}
+
+    def test_entrypoint_enables_the_demo_and_moves_tenants_to_tmp(self):
+        """Стенд включает демо-режим и уводит тенантов из read-only каталога."""
+        src = (ROOT / "api" / "index.py").read_text(encoding="utf-8")
+        assert 'setdefault("FACTORY_PUBLIC_DEMO", "true")' in src
+        assert 'setdefault("FACTORY_TENANTS_ROOT"' in src
+        assert "DEMO_ROOT" in src
+
+    def test_the_demo_copy_is_not_a_mutation(self):
+        """Аноним получает КОПИЮ настроек: владелец в том же процессе — настоящую."""
+        from factory.config import Settings
+        from factory.web.app import public_demo_settings
+
+        s = Settings(_env_file=None, env="test", llm_backend="real", public_demo=True)
+        demo = public_demo_settings(s, "")
+        assert demo.llm_backend == "mock"
+        assert s.llm_backend == "real", "кэш настроек владельца испорчен"
+        assert public_demo_settings(s, "acme") is s, "ключу тенанта урезана модель"
+        off = Settings(_env_file=None, env="test", llm_backend="real", public_demo=False)
+        assert public_demo_settings(off, "") is off, "вне демо-режима настройки не трогаем"
+
+    def test_anonymous_is_welcome_but_only_on_the_mock_model(self, tmp_path, monkeypatch):
+        """Прохожий получает работающий стенд, но не платные вызовы провайдеров."""
+        env = {
+            "FACTORY_LLM_BACKEND": "real",
+            "FACTORY_PUBLIC_DEMO": "true",
+            "FACTORY_REQUIRE_API_KEY": "true",
+            "FACTORY_TENANT_API_KEYS": "acme:secret",
+        }
+        with self._client(tmp_path, monkeypatch, **env) as tc:
+            anon = tc.get("/api/health")
+            assert anon.status_code == 200
+            assert anon.json()["llm_backend"] == "mock"
+
+            assert tc.get("/api/threads").status_code == 200, "аноним должен видеть стенд"
+
+            owner = tc.get("/api/health", headers=self.OWNER)
+            assert owner.status_code == 200
+            assert owner.json()["llm_backend"] == "real", "ключ владельца теряет модель"
+
+    def test_anonymous_never_receives_owner_secrets(self, tmp_path, monkeypatch):
+        """Демо-профиль анонима: ни токена хостинга, ни провайдеров моделей.
+
+        Иначе `POST /api/deploy` от прохожего разворачивал бы продукт в аккаунте
+        владельца, а «настоящая модель» тратила бы его ключ.
+        """
+        env = {
+            "FACTORY_LLM_BACKEND": "real",
+            "FACTORY_PUBLIC_DEMO": "true",
+            "FACTORY_REQUIRE_API_KEY": "true",
+            "FACTORY_TENANT_API_KEYS": "acme:secret",
+            "FACTORY_VERCEL_TOKEN": "tok-vercel",
+            "FACTORY_NETLIFY_TOKEN": "tok-netlify",
+            "FACTORY_DEEPSEEK__ENABLED": "true",
+            "FACTORY_DEEPSEEK__API_KEY": "sk-deepseek",
+            "FACTORY_DEEPSEEK__MODEL": "deepseek-chat",
+        }
+        with self._client(tmp_path, monkeypatch, **env) as tc:
+            anon = tc.get("/api/config").json()
+            assert anon["llm_backend"] == "mock"
+            assert anon["has_vercel_token"] is False
+            assert anon["has_netlify_token"] is False
+            assert anon["providers_enabled"] == []
+
+            owner = tc.get("/api/config", headers=self.OWNER).json()
+            assert owner["llm_backend"] == "real"
+            assert owner["has_vercel_token"] is True
+            assert "deepseek" in owner["providers_enabled"]
+
+    def test_a_wrong_key_never_gets_the_real_model(self, tmp_path, monkeypatch):
+        """Неверный Bearer не поднимает права: с чужим тенантом — 401."""
+        env = {
+            "FACTORY_LLM_BACKEND": "real",
+            "FACTORY_PUBLIC_DEMO": "true",
+            "FACTORY_REQUIRE_API_KEY": "true",
+            "FACTORY_TENANT_API_KEYS": "acme:secret",
+        }
+        with self._client(tmp_path, monkeypatch, **env) as tc:
+            bad = {"X-Tenant-Id": "acme", "Authorization": "Bearer wrong"}
+            assert tc.get("/api/threads", headers=bad).status_code == 401
+            # Без заголовка тенанта ключ просто не опознан — но модель всё равно mock.
+            only_key = tc.get(
+                "/api/health", headers={"Authorization": "Bearer wrong"},
+            )
+            assert only_key.status_code == 200
+            assert only_key.json()["llm_backend"] == "mock"
+
+    def test_the_anonymous_bucket_has_its_own_quota(self, tmp_path, monkeypatch):
+        """Лимит анонима не сжигает квоту владельца и наоборот."""
+        env = {
+            "FACTORY_LLM_BACKEND": "real",
+            "FACTORY_PUBLIC_DEMO": "true",
+            "FACTORY_REQUIRE_API_KEY": "true",
+            "FACTORY_TENANT_API_KEYS": "acme:secret",
+            "FACTORY_API_DAILY_QUOTA": "2",
+            "FACTORY_API_RATE_LIMIT_RPS": "0",
+        }
+        with self._client(tmp_path, monkeypatch, **env) as tc:
+            assert tc.get("/api/threads").status_code == 200
+            assert tc.get("/api/threads").status_code == 200
+            blocked = tc.get("/api/threads")
+            assert blocked.status_code == 429
+            assert "daily quota exceeded" in blocked.json()["detail"]
+            assert blocked.headers.get("X-RateLimit-Remaining") == "0"
+
+            owner = tc.get("/api/threads", headers=self.OWNER)
+            assert owner.status_code == 200, "квота владельца не должна зависеть от анонима"
+
+    def test_the_guard_is_closed_when_the_demo_is_off(self, tmp_path, monkeypatch):
+        """Без демо-режима поведение прежнее: аноним получает 401."""
+        env = {
+            "FACTORY_LLM_BACKEND": "mock",
+            "FACTORY_REQUIRE_API_KEY": "true",
+            "FACTORY_TENANT_API_KEYS": "acme:secret",
+        }
+        with self._client(tmp_path, monkeypatch, **env) as tc:
+            assert tc.get("/api/threads").status_code == 401
+
+    def test_tenant_storage_follows_the_configured_root(self, tmp_path, monkeypatch):
+        """`FACTORY_TENANTS_ROOT` уводит хранилища тенантов, иначе mkdir падал бы."""
+        from factory.config import Settings
+
+        root = tmp_path / "tenants"
+        s = Settings(_env_file=None, env="test", tenant_id="acme", tenants_root=root)
+        assert s.checkpoint_db_path == root / "acme" / "checkpoints.sqlite3"
+        assert s.workdir_root == root / "acme" / "projects"
+        assert s.gates_dir == root / "acme" / "gates"
