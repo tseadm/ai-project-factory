@@ -482,6 +482,14 @@ class TestDeployerFileCollection:
                 captured["json"] = json
                 return _Resp()
 
+            def patch(self, url, headers=None, json=None):
+                captured["patch"] = (url, json)
+                return _Resp()
+
+            def get(self, url, follow_redirects=True):
+                captured["probe"] = url
+                return _Resp()
+
         monkeypatch.setattr(httpx, "Client", _Client)
 
         d = Deployer(
@@ -501,6 +509,116 @@ class TestDeployerFileCollection:
         sent = {f["file"] for f in captured["json"]["files"]}
         # vercel.json пишется самим Deployer'ом перед отправкой — он тоже уходит
         assert sent == {"package.json", "index.html", "src/app.js", "vercel.json"}
+
+    def test_vercel_deploy_takes_off_the_login_wall(self, tmp_path, monkeypatch):
+        """Свежий проект Vercel закрыт «Vercel Authentication» — снимаем и проверяем.
+
+        Живой прогон `deploy-proof-1` (28.12) дал URL, который отвечал 302 на
+        страницу входа Vercel: `live_url` был, а продукта по нему не было.
+        Поэтому после деплоя ставится тот же PATCH, что и в serverless-ветке
+        (L43), а код ответа прод-адреса честно попадает в лог.
+        """
+        import httpx
+
+        from factory.services.deployer import Deployer
+
+        self._proj(tmp_path)
+        seen: dict = {}
+
+        class _Resp:
+            def __init__(self, status_code: int = 200) -> None:
+                self.status_code = status_code
+
+            @staticmethod
+            def json():
+                return {
+                    "id": "dpl_wall",
+                    "url": "wall.vercel.app",
+                    "alias": ["wall.vercel.app"],
+                }
+
+        class _Client:
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, headers=None, json=None):
+                return _Resp()
+
+            def patch(self, url, headers=None, json=None):
+                seen["patch"] = (url, json)
+                return _Resp()
+
+            def get(self, url, follow_redirects=True):
+                seen["probe"] = (url, follow_redirects)
+                return _Resp(302)
+
+        monkeypatch.setattr(httpx, "Client", _Client)
+
+        res = Deployer(
+            workdir_root=tmp_path / "projects",
+            vercel_token="tok",
+            deploy_dir=tmp_path / "deploy",
+        ).deploy("p1")
+
+        assert res.ok and res.url == "https://wall.vercel.app"
+        url, payload = seen["patch"]
+        assert url == "https://api.vercel.com/v9/projects/p1"
+        assert payload == {"framework": None, "ssoProtection": None}
+        # Пробуем адрес без перехода по редиректу: 302 — это и есть стена логина.
+        assert seen["probe"] == ("https://wall.vercel.app", False)
+        assert "закрыт защитой Vercel Authentication" in res.log
+
+    def test_vercel_deploy_reports_an_open_url(self, tmp_path, monkeypatch):
+        """Адрес открылся (200): так и пишем в лог, без «защиты» на пустом месте."""
+        import httpx
+
+        from factory.services.deployer import Deployer
+
+        self._proj(tmp_path)
+
+        class _Resp:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"id": "dpl_open", "url": "open.vercel.app"}
+
+        class _Client:
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, headers=None, json=None):
+                return _Resp()
+
+            def patch(self, url, headers=None, json=None):
+                return _Resp()
+
+            def get(self, url, follow_redirects=True):
+                return _Resp()
+
+        monkeypatch.setattr(httpx, "Client", _Client)
+
+        res = Deployer(
+            workdir_root=tmp_path / "projects",
+            vercel_token="tok",
+            deploy_dir=tmp_path / "deploy",
+        ).deploy("p1")
+
+        assert res.ok
+        assert "прод-адрес открыт (200)" in res.log
+        assert "защит" not in res.log
 
 
 class TestNotionIdempotency:

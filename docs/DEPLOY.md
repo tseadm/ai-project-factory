@@ -101,17 +101,100 @@ curl -x http://127.0.0.1:12450 -s -X POST https://ai-project-factory-zeta.vercel
 # 200, {"phase":"awaiting_release", …} за ~2 с — и так три раза подряд
 ```
 
+### Публичный демо-режим и ключ владельца (L103)
+
+Раньше стенд был один на всех и без ключей: любой прохожий либо получал `mock`, либо — как
+только в секретах Vercel появились бы настоящие ключи — жёг бы деньги владельца. Теперь
+стенд поделён по ключу (`FACTORY_PUBLIC_DEMO=true` + `FACTORY_REQUIRE_API_KEY=true`):
+
+| кто | что получает | чем ограничен |
+|---|---|---|
+| **прохожий** (без ключа) | `POST /api/threads/run`, `/api/sketch`, `/api/deploy` отвечают `200` | `llm_backend=mock`, все секреты владельца вычищены (`vercel_token`, `netlify_token`, почта, Stripe, Telegram, ключи провайдеров), переключатели публикаций выключены, своё ведро лимита `public-demo` (`FACTORY_API_RATE_LIMIT_RPS`/`FACTORY_API_DAILY_QUOTA`) |
+| **владелец** (`X-Tenant-Id: owner` + `Authorization: Bearer …`) | настоящий `deepseek`, настоящий `FACTORY_VERCEL_TOKEN`, свои каталоги в `/tmp/factory-demo/tenants/owner/` | ключ проверяется (`FACTORY_TENANT_API_KEYS`), чужой/неверный ключ — `401`, незарегистрированный тенант — `403` |
+
+Демо-профиль — это **копия** настроек (`public_demo_settings` в
+[`src/factory/web/app.py`](../src/factory/web/app.py)): владелец с ключом в том же процессе
+получает настоящую модель и свои токены, поэтому один тёплый инстанс обслуживает и демо,
+и владельца.
+
+Переменные, положенные в секреты проекта Vercel (значения — только в панели Vercel,
+в репозитории их нет):
+
+| переменная | зачем |
+|---|---|
+| `FACTORY_PUBLIC_DEMO`, `FACTORY_REQUIRE_API_KEY` | включить деление «прохожий / владелец» |
+| `FACTORY_TENANT_API_KEYS` | `owner:<ключ>` — ключ владельца |
+| `FACTORY_LLM_BACKEND=real`, `FACTORY_DEFAULT_PROVIDER=deepseek`, `FACTORY_EXECUTOR_PROVIDER`, `FACTORY_EXECUTOR_FALLBACK_PROVIDER`, `FACTORY_VERIFIER_PROVIDER` | настоящая модель вместо заглушки |
+| `FACTORY_DEEPSEEK__ENABLED/API_KEY/BASE_URL/MODEL/TIER` | доступ к провайдеру |
+| `FACTORY_VERCEL_TOKEN` | реальный `factory deploy` (`Deployer → REST`, без CLI) |
+| `FACTORY_DEPLOY_PLATFORM=vercel` | статический продукт уезжает в Vercel, а не в Netlify (CLI на стенде нет) |
+| `FACTORY_DAILY_LLM_SPEND_LIMIT_USD=3`, `FACTORY_MAX_PARALLEL_PROJECTS=4`, `FACTORY_API_DAILY_QUOTA=300`, `FACTORY_API_RATE_LIMIT_RPS=5` | потолки: дневной бюджет модели, параллельные проекты, лимиты API |
+
+Добавить или поправить переменную без панели — [`scripts/set_vercel_env.sh`](../scripts/set_vercel_env.sh):
+значение читается со stdin (в терминале без эха), токен берётся из `.env.real`, в аргументы
+процессов ничего не попадает.
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_DATABASE_URL
+# вставить DSN → Enter; затем перевыложить: sh scripts/deploy_vercel.sh
+```
+
+Проверено живьём (28.12):
+
+```bash
+# прохожий: разрешено, но только mock, и без секретов владельца
+curl -x http://127.0.0.1:12450 -s $B/api/health    # llm_backend=mock, providers_enabled []
+curl -x http://127.0.0.1:12450 -s $B/api/config    # has_vercel_token false, has_netlify_token false
+curl -x http://127.0.0.1:12450 -s -X POST $B/api/deploy -d '{"project_id":"pub-proof-9"}'
+# {"ok":true,"dry_run":true,"url":"", "log":"dry-run: манифест деплоя записан (нет токена хостинга)"}
+curl -x http://127.0.0.1:12450 -s -X POST $B/api/gates/<gate>/decide -d '{"approved":true}'
+# publication[0].dry_run == true, external_id "" — ни одного внешнего вызова
+
+# владелец: настоящая модель и настоящие токены, свои каталоги
+curl -x http://127.0.0.1:12450 -s $B/api/health -H 'X-Tenant-Id: owner' -H "Authorization: Bearer $K"
+# llm_backend=real, providers_enabled ["deepseek"]
+curl -x http://127.0.0.1:12450 -s -X POST $B/api/sketch -d '{"idea":"…","enrich":true}' \
+  -H 'X-Tenant-Id: owner' -H "Authorization: Bearer $K"    # source=llm, ~1.5 с
+curl -x http://127.0.0.1:12450 -s -X POST $B/api/deploy -d '{"project_id":"x"}' \
+  -H 'X-Tenant-Id: owner' -H "Authorization: Bearer $K"
+# "папка проекта не найдена: /tmp/factory-demo/tenants/owner/projects/x" — тенант изолирован
+# (у прохожего тот же id лежит в /tmp/factory-demo/projects/x и он видит только свой)
+```
+
+`factory deploy` с настоящим токеном проверен отдельно, на этой машине: `Deployer.deploy`
+(тот же класс, что у стенда и у CLI) опубликовал статический продукт через Vercel REST и
+получил **живой адрес** <https://deploy-proof-2-gafuradms-projects.vercel.app> (`200`,
+страница продукта + бейдж). Первый прогон (`deploy-proof-1`) вскрыл разрыв: свежий проект
+Vercel закрыт «Vercel Authentication» и отвечал `302` на страницу входа — `live_url` был,
+а продукта по нему не было. Поэтому статическая ветка теперь снимает защиту тем же PATCH'ем,
+что и serverless (`framework=None`, `ssoProtection=None`), и **честно смотрит код ответа**:
+`200` → «прод-адрес открыт», `302/401/403` → в логе деплоя написано, что адрес закрыт
+защитой (тесты — `TestDeployerFileCollection.test_vercel_deploy_takes_off_the_login_wall`).
+
+Гейт `public_comm` по-прежнему человеку: авто-одобрение его не пробивает, решение кладёт
+`POST /api/gates/<id>/decide`. На публичном стенде это делает либо владелец своим ключом
+(свой тенант), либо сам посетитель для **своего** демо-забега — внешних вызовов за этим
+не следует: токенов у анонимного тенанта нет, публикация и деплой идут `dry_run`.
+
 ### Честные границы живого стенда
 
 - **git в рантайме нет** — истории коммитов, `git apply` и git-панели на стенде не будет;
   файлы продукта пишутся целиком, забег от этого не падает;
 - **поток встаёт на `awaiting_release`** — публикацию в свет подтверждает человек, поэтому
   `/api/showcase/<id>` (витрина релиза) отдаёт `404`, и это правильное поведение, а не баг;
+- **60 секунд на функцию** (тариф Hobby, `maxDuration: 60`): демо-забег на `mock` укладывается
+  в ~2 с, а полный забег владельца с настоящей моделью в это окно **не уложится** — длинные
+  прогоны идут с машины (`factory run` / `factory web`), стенд для демо и для API;
 - **диск эфемерный**: `/tmp/factory-demo` живёт, пока жив контейнер; данные прогонов
-  исчезают вместе с ним, между инстансами ничего не переносится;
+  исчезают вместе с ним, между инстансами ничего не переносится. Поэтому «сделать → гейт →
+  деплой» на стенде надёжно проходит в пределах одного инстанса; для постоянного хранилища
+  нужен Postgres (`FACTORY_DATABASE_URL`, L74) — свободный инстанс Render требует карту
+  (`402 Payment information is required`), так что база пока не заведена: шаги —
+  `scripts/set_vercel_env.sh FACTORY_DATABASE_URL` + `sh scripts/deploy_vercel.sh`,
+  проверка — `/api/config` → `journal.configured/connected`;
 - `memory` в `vercel.json` игнорируется на Active CPU billing (предупреждение сборки);
-- на стенде нет ни одного ключа владельца: `mock`-LLM, деплой в dry-run, почта/публикации
-  выключены (гейты `spend_approval`/`public_comm`/`hosting_upgrade` авто-одобрение не пробивает).
+- анонимный тенант общий на всех прохожих: чужой демо-забег виден в `/api/threads` и
+  `/api/gates` (там только `mock`-тексты, ключей и переписки владельца нет).
 
 Если стенд не нужен публично — удалить: `vercel rm ai-project-factory`.
 
@@ -177,4 +260,4 @@ GitHub-hosted раннеров в приватном репозитории пл
    python3 -m pytest -q
    ```
 
-Локально набор зелёный всегда: `3710 passed`, `ruff` чистый.
+Локально набор зелёный всегда: `3720 passed`, `ruff` чистый.

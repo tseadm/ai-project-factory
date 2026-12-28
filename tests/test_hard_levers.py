@@ -370,6 +370,12 @@ def test_vercel_deploy_prefers_project_alias(tmp_path, monkeypatch):
         def post(self, url, headers=None, json=None):
             return _Resp()
 
+        def patch(self, url, headers=None, json=None):
+            return _Resp()
+
+        def get(self, url, follow_redirects=True):
+            return _Resp()
+
     monkeypatch.setattr(httpx, "Client", _Client)
 
     res = Deployer(
@@ -410,6 +416,12 @@ def test_vercel_deploy_falls_back_to_deployment_url(tmp_path, monkeypatch):
             return False
 
         def post(self, url, headers=None, json=None):
+            return _Resp()
+
+        def patch(self, url, headers=None, json=None):
+            return _Resp()
+
+        def get(self, url, follow_redirects=True):
             return _Resp()
 
     monkeypatch.setattr(httpx, "Client", _Client)
@@ -457,6 +469,12 @@ def test_vercel_deploy_retries_once_after_network_timeout(tmp_path, monkeypatch)
             calls.append(1)
             if len(calls) == 1:
                 raise httpx.ReadTimeout("timed out")
+            return _Resp()
+
+        def patch(self, url, headers=None, json=None):
+            return _Resp()
+
+        def get(self, url, follow_redirects=True):
             return _Resp()
 
     monkeypatch.setattr(httpx, "Client", _Client)

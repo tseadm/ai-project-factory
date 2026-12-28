@@ -46,8 +46,18 @@ def _requirements_deps() -> set[str]:
 
 class TestRequirements:
     def test_requirements_matches_pyproject(self):
-        """Платформы ставят по requirements.txt — он обязан совпадать с pyproject."""
-        assert _requirements_deps() == _pyproject_deps()
+        """Платформы ставят по requirements.txt — он обязан совпадать с pyproject.
+
+        Исключение ровно одно: драйвер Postgres из `[postgres]`. На платформе его
+        иначе не поставить (она читает только requirements.txt), а без драйвера
+        заданный `FACTORY_DATABASE_URL` не заработал бы — журналы молча остались
+        бы файловыми и терялись вместе с контейнером.
+        """
+        data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        postgres = {
+            _dep_name(s) for s in data["project"]["optional-dependencies"]["postgres"]
+        }
+        assert _requirements_deps() == _pyproject_deps() | postgres
 
     def test_no_dev_tools_in_runtime_requirements(self):
         """pytest/ruff не нужны в рантайме: меньше сборка — быстрее холодный старт."""
@@ -154,7 +164,7 @@ class TestLanding:
         html = self._index()
         for node in ("ideation", "pitch", "design", "execution", "release", "strategy"):
             assert node in html
-        assert "3710" in html
+        assert "3720" in html
 
     def test_the_real_design_preview_is_shipped(self):
         demo = ROOT / "landing" / "demo" / "design-preview.html"

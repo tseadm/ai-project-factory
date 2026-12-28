@@ -1823,16 +1823,51 @@ class Deployer:
             url = (aliases[0] if aliases else data.get("url", "") or "")
             if url and not url.startswith("http"):
                 url = "https://" + url
+            log = f"deployment {data.get('id', '?')}, files={len(files)}, skipped={len(skipped)}"
+            if url:
+                log += self._vercel_unprotect(project_id, url)
             return DeployResult(
                 ok=True,
                 platform="vercel",
                 url=url,
                 manifest_path=str(manifest),
-                log=f"deployment {data.get('id', '?')}, files={len(files)}, skipped={len(skipped)}",
+                log=log,
                 paid=paid,
             )
         except httpx.HTTPError as exc:
             return DeployResult(ok=False, platform="vercel", log=f"deploy error: {exc}", paid=paid)
+
+    def _vercel_unprotect(self, project_id: str, url: str) -> str:
+        """Снять «Vercel Authentication» и вернуть приписку к логу деплоя.
+
+        Свежий проект Vercel заводит защиту деплоя по умолчанию: прод-адрес
+        отвечает 302 на страницу входа Vercel, а не продуктом. Живой прогон
+        `deploy-proof-1` (28.12) дал именно это — «URL есть, а продукта по нему
+        нет». Поэтому статическая ветка снимает защиту тем же PATCH'ем, что и
+        serverless-ветка (L43: `framework=None`, `ssoProtection=None`), а потом
+        честно смотрит код ответа: 200 — продукт виден снаружи, 302/401/403 —
+        стена логина, и это остаётся в логе деплоя, а не выдаётся за успех.
+        """
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                client.patch(
+                    f"{VERCEL_API}/v9/projects/{project_id}",
+                    headers=self._vercel_headers(),
+                    json=VERCEL_PROJECT_SETTINGS,
+                )
+                probe = client.get(url, follow_redirects=False)
+        except httpx.HTTPError as exc:
+            logger.warning("Vercel: снятие защиты %s: %s", project_id, exc)
+            return "; защиту снять не удалось — проверьте Deployment Protection"
+        code = int(getattr(probe, "status_code", 0) or 0)
+        if code == 200:
+            return "; прод-адрес открыт (200)"
+        if code in (301, 302, 307, 308, 401, 403):
+            return (
+                f"; прод-адрес отвечает {code} — деплой закрыт защитой Vercel "
+                "Authentication: снимите Deployment Protection в настройках проекта"
+            )
+        return f"; прод-адрес отвечает {code}" if code else ""
 
     # ------------------------------------------------------------------
 
