@@ -244,9 +244,13 @@ curl -s http://127.0.0.1:8000/api/config | grep -A6 journal   # backend=postgres
    required dependencies from pyproject.toml…» в логе сборки), про `extra` `[postgres]` он
    не знает.
 4. Проверить: `GET /api/config` с ключом владельца → `journal: {backend: "postgres",
-   configured: true, connected: true}`. Схема (`factory_journals`, `factory_events`,
-   `factory_runs`) создаётся сама при первом подключении, а файлы журналов, если они есть,
-   переезжают в базу один раз ([`_migrate_from_file`](../src/factory/services/journal.py)).
+   configured: true, connected: true}`. Ключу из `FACTORY_TENANT_API_KEYS` нужен **и**
+   заголовок `X-Tenant-Id: owner` — без него запрос считается анонимным и отвечает
+   `llm_backend: mock` (это не поломка ключа, а [`resolve_tenant`](../src/factory/web/app.py):
+   slug берётся из заголовка, ключ аккаунта из UI — отдельный случай). Схема
+   (`factory_journals`, `factory_events`, `factory_runs`) создаётся сама при первом
+   подключении, а файлы журналов, если они есть, переезжают в базу один раз
+   ([`_migrate_from_file`](../src/factory/services/journal.py)).
 
 **Путь C пройден живьём (28.12).** Бесплатный проект Neon (вход через GitHub, карту не
 спрашивали), регион `aws-us-east-1` под `iad1`, DSN из пулера
