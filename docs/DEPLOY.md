@@ -265,6 +265,21 @@ curl -s http://127.0.0.1:8000/api/config | grep -A6 journal   # backend=postgres
   аннотациях не работает; в heredoc добавлен `from __future__ import annotations`, тест
   `TestVercelEnvScript` проверяет и `sh -n`, и переносимость.
 
+**Доказательство постоянства** (не «должно работать», а видно из базы): два анонимных
+демо-забега `POST /api/threads/run` (mock, бесплатно) легли в `factory_events` строками
+`product_events/run_started` с `project_id` `neon-probe-a` и `neon-probe-b`; их читает
+машина владельца, то есть записи пережили два разных вызова функции. Документ
+`factory_journals` пока пуст честно: аккаунты на стенде выключены
+(`FACTORY_ACCOUNTS_ENABLED` не задан), поэтому `POST /api/auth/login` отвечает
+`403 «Аккаунты выключены»` — включите переменную, если стенд должен продавать кредиты.
+
+**Откат в файлы — одна переменная:** `vercel env rm FACTORY_DATABASE_URL production`
+(или снять её в панели) и перевыложить; без переменной стенд отвечает
+`journal: {"backend": "file", "configured": false}` — тот же путь, что и в тесте
+`test_api_config_shows_the_file_backend_by_default`. Живьём откат не гонялся: он
+потребовал бы снести рабочую переменную и перевыложить стенд ради проверки того, что и
+так закрыто тестом.
+
 **Честно про границы пути C.** В Postgres уезжают **журналы**, а не весь забег: чекпоинты
 LangGraph (`checkpoints.sqlite3`) и файлы продуктов остаются в `/tmp/factory-demo`, а очередь
 `factory_runs` без воркера не работает — воркер это `factory worker` на машине, не функция
