@@ -17,9 +17,9 @@
 # пароль отдаёт временный GIT_ASKPASS-хелпер, который удаляется по выходу.
 #
 # Использование:
-#   sh scripts/publish_public_repo.sh amirkad62
-#   sh scripts/publish_public_repo.sh amirkad62 ai-project-factory
-#   HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/publish_public_repo.sh amirkad62
+#   sh scripts/publish_public_repo.sh tseadm
+#   sh scripts/publish_public_repo.sh tseadm ai-project-factory
+#   HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/publish_public_repo.sh tseadm
 #
 # Токен ищется в таком порядке:
 #   $GITHUB_TOKEN (или $GH_TOKEN) → ~/.config/gh/<owner>.token → ~/.config/gh/token

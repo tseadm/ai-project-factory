@@ -5066,8 +5066,8 @@ ngrok http 8000                             # публичный HTTPS-адре�
 пароль отдаёт временный `GIT_ASKPASS`-хелпер, который удаляется на выходе.
 
 ```bash
-HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/publish_public_repo.sh amirkad62
-# → создан amirkad62/ai-project-factory (public), remote public, пуш master, ссылка на /actions
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/publish_public_repo.sh tseadm
+# → создан tseadm/ai-project-factory (public), remote public, пуш master, ссылка на /actions
 ```
 
 Честные границы: **у фабрики нет управляемого облака** — витрина статическая, дашборд
