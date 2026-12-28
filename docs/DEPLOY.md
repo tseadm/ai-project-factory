@@ -151,7 +151,14 @@ GitHub-hosted раннеров в приватном репозитории пл
    Скрипт [`scripts/publish_public_repo.sh`](../scripts/publish_public_repo.sh) проверяет,
    что токен принадлежит именно этому аккаунту (чужой токен — ошибка до создания
    репозитория), и не пишет токен ни в `.git/config`, ни в аргументы процессов: пароль
-   отдаёт временный `GIT_ASKPASS`-хелпер, который удаляется на выходе.
+   отдаёт временный `GIT_ASKPASS`-хелпер, который удаляется на выходе. Системный
+   credential helper (`osxkeychain`, `gh`) скрипт гасит `-c credential.helper=` — иначе
+   git подставит сохранённый логин другого аккаунта и получит `403`.
+
+   Вариант проверен на живом зеркале: [tseadm/ai-project-factory](https://github.com/tseadm/ai-project-factory)
+   (public), CI зелёный на коммите `a66d1e9` — run `52194934553`, джобы `python 3.11`,
+   `python 3.12` и `docker build`. Дешёвый способ проверить, что push действительно
+   прошёл: `git ls-remote public master` — там должен быть тот же SHA, что и в `master`.
 3. **Оплатить/поднять spending limit** в GitHub Billing — приватность сохранится,
    Actions вернётся.
 4. **Локальный CI** — прогнать то же самое до пуша. Хук уже в репозитории:
