@@ -48,16 +48,19 @@ class TestRequirements:
     def test_requirements_matches_pyproject(self):
         """Платформы ставят по requirements.txt — он обязан совпадать с pyproject.
 
-        Исключение ровно одно: драйвер Postgres из `[postgres]`. На платформе его
-        иначе не поставить (она читает только requirements.txt), а без драйвера
-        заданный `FACTORY_DATABASE_URL` не заработал бы — журналы молча остались
-        бы файловыми и терялись вместе с контейнером.
+        Драйвер Postgres (`psycopg[binary]`) обязан быть в **основных**
+        зависимостях: Vercel читает pyproject.toml и про необязательные extra не
+        знает — с DSN в секретах, но без драйвера в основных, стенд отвечал
+        `connected: false, detail: "нет пакета psycopg"`. Extra `[postgres]`
+        оставлен псевдонимом, чтобы старые команды из документации работали.
         """
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        main = _pyproject_deps()
+        assert "psycopg" in main, "драйвер базы должен ставиться по умолчанию"
         postgres = {
             _dep_name(s) for s in data["project"]["optional-dependencies"]["postgres"]
         }
-        assert _requirements_deps() == _pyproject_deps() | postgres
+        assert _requirements_deps() == main | postgres
 
     def test_no_dev_tools_in_runtime_requirements(self):
         """pytest/ruff не нужны в рантайме: меньше сборка — быстрее холодный старт."""
@@ -164,7 +167,7 @@ class TestLanding:
         html = self._index()
         for node in ("ideation", "pitch", "design", "execution", "release", "strategy"):
             assert node in html
-        assert "3721" in html
+        assert "3722" in html
 
     def test_the_real_design_preview_is_shipped(self):
         demo = ROOT / "landing" / "demo" / "design-preview.html"
@@ -320,6 +323,27 @@ class TestPublicRepoPublish:
         assert '"private": false' in body
         assert "/actions" in body
         assert "GIT_TERMINAL_PROMPT=0" in body
+
+
+class TestVercelEnvScript:
+    """Секрет уезжает в Vercel со stdin — и скрипт обязан жить на системном python3.
+
+    Системный `python3` на macOS — 3.9, а аннотация вида `dict | None` без
+    `from __future__ import annotations` валит скрипт с TypeError: поймано живьём
+    на `FACTORY_DATABASE_URL`, когда база наконец появилась.
+    """
+
+    SCRIPT = ROOT / "scripts" / "set_vercel_env.sh"
+
+    def test_value_goes_through_stdin_and_the_inline_python_is_portable(self):
+        body = self.SCRIPT.read_text(encoding="utf-8")
+        result = subprocess.run(
+            ["sh", "-n", str(self.SCRIPT)], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        assert "stty -echo" in body and "IFS= read -r VALUE" in body
+        assert "python3 - <<'PY'" in body
+        assert "from __future__ import annotations" in body
 
 
 @pytest.fixture()

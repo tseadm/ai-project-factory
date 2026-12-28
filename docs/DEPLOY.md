@@ -238,12 +238,32 @@ curl -s http://127.0.0.1:8000/api/config | grep -A6 journal   # backend=postgres
    ```bash
    HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_DATABASE_URL
    ```
-3. Перевыложить стенд: `sh scripts/deploy_vercel.sh`. Драйвер `psycopg[binary]>=3.1` уже в
-   [`requirements.txt`](../requirements.txt), поэтому сборка его поставит.
+3. Перевыложить стенд: `sh scripts/deploy_vercel.sh`. Драйвер `psycopg[binary]>=3.1` лежит
+   и в [`requirements.txt`](../requirements.txt), и в **основных** зависимостях
+   [`pyproject.toml`](../pyproject.toml) — именно оттуда Vercel ставит пакеты («Installing
+   required dependencies from pyproject.toml…» в логе сборки), про `extra` `[postgres]` он
+   не знает.
 4. Проверить: `GET /api/config` с ключом владельца → `journal: {backend: "postgres",
    configured: true, connected: true}`. Схема (`factory_journals`, `factory_events`,
    `factory_runs`) создаётся сама при первом подключении, а файлы журналов, если они есть,
    переезжают в базу один раз ([`_migrate_from_file`](../src/factory/services/journal.py)).
+
+**Путь C пройден живьём (28.12).** Бесплатный проект Neon (вход через GitHub, карту не
+спрашивали), регион `aws-us-east-1` под `iad1`, DSN из пулера
+(`…@ep-…-pooler.c-17.us-east-1.aws.neon.tech/neondb?sslmode=require`) → строка
+`FACTORY_DATABASE_URL=…` в gitignored `.env.real` → `set_vercel_env.sh` (значение со stdin)
+→ `deploy_vercel.sh`. Стенд отвечает `journal: {"backend": "postgres", "configured": true,
+"connected": true, "tables": ["factory_journals", "factory_events"]}` и владельцу, и
+прохожему; локальная проверка перед деплоем подняла `PostgreSQL 18.7` и создала три таблицы.
+Две поломки по дороге — обе исправлены и закрыты тестами:
+
+- **`connected: false`, `detail: "нет пакета psycopg"`** при заданном DSN: Vercel ставит
+  только `[project].dependencies` из `pyproject.toml`, `[postgres]` он игнорирует —
+  драйвер переехал в основные зависимости (`requirements.txt` и там, и там);
+- **`scripts/set_vercel_env.sh` падал на `TypeError: unsupported operand type(s) for |`** —
+  встроенный python скрипта запускался системным `python3` 3.9, где `dict | None` в
+  аннотациях не работает; в heredoc добавлен `from __future__ import annotations`, тест
+  `TestVercelEnvScript` проверяет и `sh -n`, и переносимость.
 
 **Честно про границы пути C.** В Postgres уезжают **журналы**, а не весь забег: чекпоинты
 LangGraph (`checkpoints.sqlite3`) и файлы продуктов остаются в `/tmp/factory-demo`, а очередь
@@ -317,4 +337,4 @@ GitHub-hosted раннеров в приватном репозитории пл
    python3 -m pytest -q
    ```
 
-Локально набор зелёный всегда: `3721 passed`, `ruff` чистый.
+Локально набор зелёный всегда: `3722 passed`, `ruff` чистый.

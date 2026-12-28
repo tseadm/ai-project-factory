@@ -55,6 +55,10 @@ fi
 
 VERCEL_TOKEN="$TOKEN" VALUE="$VALUE" NAME="$NAME" PROJECT="$PROJECT" TEAM="$TEAM" \
 python3 - <<'PY'
+# from __future__ — чтобы скрипт работал и на системном python3 3.9 (macOS):
+# аннотации вида `dict | None` без него — ошибка TypeError на 3.9.
+from __future__ import annotations
+
 import json
 import os
 import urllib.error
