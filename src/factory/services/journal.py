@@ -201,7 +201,16 @@ def _connect() -> Any | None:
             return None
         try:
             conn = mod.connect(
-                url, autocommit=True, connect_timeout=CONNECT_TIMEOUT_SECONDS,
+                url,
+                autocommit=True,
+                connect_timeout=CONNECT_TIMEOUT_SECONDS,
+                # Серверные prepared statements выключены намеренно: бесплатные
+                # облачные Postgres (Neon `-pooler`, Supabase :6543) — это PgBouncer
+                # в режиме транзакций, а он не держит prepared statement между
+                # транзакциями (psycopg готовит запрос после 5 повторов одного SQL
+                # и получает «prepared statement does not exist»). Одна лишняя
+                # подготовка нам не нужна — цена ошибки выше выгоды.
+                prepare_threshold=None,
             )
         except Exception as exc:  # noqa: BLE001 — сеть, пароль, нет сервера
             _fail(url, f"Postgres недоступен: {exc}")

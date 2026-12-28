@@ -227,7 +227,12 @@ curl -s http://127.0.0.1:8000/api/config | grep -A6 journal   # backend=postgres
    подключения. Для serverless берите **пулер**: у Neon в хосте есть `-pooler`
    (`…@ep-xxx-pooler.eu-central-1.aws.neon.tech/neondb?sslmode=require`), у Supabase — порт
    `6543`. Без пулера каждая функция открывает своё соединение, и бесплатный лимит
-   соединений кончается на первых же запросах.
+   соединений кончается на первых же запросах. Пулер безопасен: журнал подключается с
+   `prepare_threshold=None`, то есть psycopg не заводит серверных prepared statements,
+   которых PgBouncer в режиме транзакций не держит
+   ([`journal._connect`](../src/factory/services/journal.py), тест
+   `test_connections_never_prepare_statements`). Регион берите ближе к функциям стенда:
+   по умолчанию Vercel держит их в Вашингтоне (`iad1`) → у Neon `aws-us-east-1`.
 2. Положить DSN в секреты (значение читается со stdin, в аргументы и логи не попадает):
 
    ```bash
@@ -312,4 +317,4 @@ GitHub-hosted раннеров в приватном репозитории пл
    python3 -m pytest -q
    ```
 
-Локально набор зелёный всегда: `3720 passed`, `ruff` чистый.
+Локально набор зелёный всегда: `3721 passed`, `ruff` чистый.

@@ -39,12 +39,14 @@ class FakeDB:
         self.events: list[tuple[int, str, str]] = []
         self.sql: list[str] = []
         self.connects = 0
+        self.last_kwargs: dict = {}
         self.fail: Exception | None = None
         self._next_id = 1
 
     # --- подключение
     def connect(self, url: str, **kwargs: object) -> _Conn:
         self.connects += 1
+        self.last_kwargs = dict(kwargs)
         if self.fail is not None:
             raise self.fail
         return _Conn(self, url, kwargs)
@@ -264,6 +266,20 @@ def test_schema_is_created_on_connect(fake_pg, tmp_path):
     assert "CREATE TABLE IF NOT EXISTS factory_journals" in joined
     assert "CREATE TABLE IF NOT EXISTS factory_events" in joined
     assert "factory_events_name_id" in joined
+
+
+def test_connections_never_prepare_statements(fake_pg):
+    """Пулер (Neon `-pooler`, Supabase :6543) — PgBouncer в режиме транзакций.
+
+    Он не держит серверный prepared statement между транзакциями, поэтому
+    psycopg не должен их готовить (по умолчанию — после 5 повторов одного SQL,
+    а платить за это «prepared statement does not exist» в бою).
+    """
+    assert journal.ensure_schema() is True
+    assert "prepare_threshold" in fake_pg.last_kwargs
+    assert fake_pg.last_kwargs["prepare_threshold"] is None
+    assert fake_pg.last_kwargs["autocommit"] is True
+    assert fake_pg.last_kwargs["connect_timeout"] == journal.CONNECT_TIMEOUT_SECONDS
 
 
 # ------------------------------------------------- журналы фабрики через новый слой
