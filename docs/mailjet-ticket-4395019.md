@@ -142,61 +142,55 @@ Mailjet просит уже не рассказ о сервисе, а три к�
 
 - Выкат стенда сделан, живой `/login` отдаёт 200 с пустой галочкой `name="consent"`
   — пункт 1 закрыт.
-- Зона `ai-factory.dynv6.net` в dynv6 **есть** (id 6495557), API dynv6 работает
-  через curl с повторами (первый запрос обычно отваливается по таймауту, со
-  2–5-й попытки отвечает 200).
-- **SPF-запись создана** через API: `ai-factory.dynv6.net TXT
-  "v=spf1 include:spf.mailjet.com ?all"` (id 107720714).
-- **Но DNS её не отдаёт.** Все три авторитативных сервера (`ns1/ns2/ns3.dynv6.com`,
-  95.216.144.82 / 2.31.204.27 / 159.69.43.243) на `TXT ai-factory.dynv6.net`
-  отвечают `NOERROR` с **пустым** ответом; SOA зоны — `ns1.dynv6.net.
-  hostmaster.dyvn6.net. 0 …`, то есть зона у них пустая. Так же ведёт себя
-  тестовая TXT-запись на поддомене (создал, проверил, удалил). Страница
-  `https://dynv6.com/status` пишет «everything is fine», `updatedAt` зоны не
-  меняется после PATCH. Вывод: данные, созданные через REST API v2, в DNS-слой
-  dynv6 не доезжают; у dynv6 DNS обновляется отдельным путём — TSIG-ключ +
-  `nsupdate` (по их же документации `https://dynv6.com/docs/apis`).
+- **SPF опубликован в DNS и виден снаружи:**
+  `ai-factory.dynv6.net TXT "v=spf1 include:spf.mailjet.com ?all"` — отвечают
+  `2.31.204.27` и `159.69.43.243` (TTL 60), а также публичный `1.1.1.1`.
+- Как это получилось (важно для дальнейших правок зоны): REST API v2 dynv6
+  запись создаёт (id 107720714), но в DNS-слой она **не доезжает** — все три
+  авторитативных сервера отдавали пустую зону с SOA `ns1.dynv6.net.
+  hostmaster.dyvn6.net. 0 …`. Рабочий путь, штатный по их документации
+  (`https://dynv6.com/docs/apis`), — **RFC 2136 UPDATE с TSIG-ключом** из панели
+  (зона → Keys); ключ лежит в `.env.dynv6.local` как `DYNV6_TSIG=…`, секрет
+  нигде не печатается.
+- `/usr/bin/nsupdate` из состава macOS для этого не годится: UDP-отправка виснет
+  (`Communication … timed out`), TCP падает с `dns_request_createvia3: not
+  implemented`. Поэтому `scripts/dns_nsupdate.py` собирает UPDATE через
+  `dnspython` и отправляет его по TCP (порт 53, серверы 2.31.204.27 /
+  159.69.43.243 / 95.216.144.82 — последний отвечает не всегда, первые два
+  стабильно дают `NOERROR`).
 - `dedyn.io` (deSEC) как запасной вариант закрыт: «Domain registration under
   dedyn.io is currently suspended», а в аккаунте deSEC доменов нет.
 - Ключа Brevo нет (`BREVO_API_KEY` пуст), SMTP-логин Mailjet по email/паролю не
   проходит (535) — Mailjet для SMTP ждёт пару API key/secret.
 
-**Что нужно от пользователя (два входа):**
+**Что нужно от пользователя (один вход — Mailjet):**
 
-1. **dynv6.com** (логин/пароль лежат в `.env.dynv6.local`): открыть зону
-   `ai-factory.dynv6.net` и либо (а) сказать, что показывает панель (видит ли она
-   SPF-запись и есть ли предупреждение о неактивной зоне/неподтверждённой почте),
-   либо (б) сгенерировать в панели **TSIG-ключ** и прислать его — тогда записи
-   пойдут в DNS через `nsupdate`.
-2. **Mailjet** (`app.mailjet.com`, почта/пароль в `.env.mailjet.local`):
-   *Account → Sender domains & addresses → Add domain* `ai-factory.dynv6.net` —
-   и прислать **значение DKIM TXT** (строка вида `k=rsa; p=MIGf…`), а там же в
-   *Account → API Key Management* создать **API key + secret** (они же SMTP-логин).
+**Mailjet** (`app.mailjet.com`, почта/пароль в `.env.mailjet.local`):
+*Account → Sender domains & addresses → Add domain* `ai-factory.dynv6.net` —
+и прислать **значение DKIM TXT** (строка вида `k=rsa; p=MIGf…`), а там же в
+*Account → API Key Management* создать **API key + secret** (они же SMTP-логин).
 
 **Команды, когда значения на руках:**
 
 ```sh
-# список зоны и записей (с повторами: dynv6 рвёт соединения)
-.venv/bin/python scripts/dns_publish.py list
-# SPF (уже создан — команда идемпотентна)
-.venv/bin/python scripts/dns_publish.py spf
-# DKIM со значением из панели Mailjet
-.venv/bin/python scripts/dns_publish.py dkim 'k=rsa; p=MIGf...'
-# что реально видят DNS-серверы
-.venv/bin/python scripts/dns_publish.py verify
-
-# если REST-API dynv6 в DNS не доезжает — то же самое через nsupdate + TSIG-ключ
-# (ключ: панель dynv6 → зона → Keys; положить в .env.dynv6.local как DYNV6_TSIG=...)
-.venv/bin/python scripts/dns_nsupdate.py --spf --dkim '<значение из Mailjet>' --dry-run
-.venv/bin/python scripts/dns_nsupdate.py --spf --dkim '<значение из Mailjet>'
+# DKIM: значение из панели Mailjet (UPDATE с TSIG по TCP, затем проверка dig-ом)
+.venv/bin/python scripts/dns_nsupdate.py --dkim 'k=rsa; p=MIGf...' --dry-run
+.venv/bin/python scripts/dns_nsupdate.py --dkim 'k=rsa; p=MIGf...'
+# что реально видят серверы dynv6 (SPF / DKIM / A)
 .venv/bin/python scripts/dns_nsupdate.py --check
+# A-запись апекса на стенд (когда дойдёт до своего домена)
+.venv/bin/python scripts/dns_nsupdate.py --ipv4 76.76.21.21
+
+# REST-путь dynv6 (для сверки того, что видно в панели/API; в DNS НЕ доезжает)
+.venv/bin/python scripts/dns_publish.py list
+.venv/bin/python scripts/dns_publish.py verify
 
 # письма: адреса отправителей и тестовое письмо (после API-ключей)
 .venv/bin/python scripts/mailjet_check.py
 ```
 
-Отвечать в тикет — только когда `scripts/dns_publish.py verify` покажет обе TXT,
-а Mailjet — `Verified`.
+Отвечать в тикет — только когда `scripts/dns_nsupdate.py --check` покажет обе TXT
+(SPF и DKIM), а Mailjet — `Verified`.
 
 ### Готовый текст ответа в тикет (скопировать целиком)
 
