@@ -193,9 +193,11 @@ Vercel закрыт «Vercel Authentication» и отвечал `302` на ст�
 - `memory` в `vercel.json` игнорируется на Active CPU billing (предупреждение сборки);
 - анонимный тенант общий на всех прохожих: чужой демо-забег виден в `/api/threads` и
   `/api/gates` (там только `mock`-тексты, ключей и переписки владельца нет);
-- **исходящий SMTP закрыт** — порты 25/465/587 на serverless не работают, поэтому вход по
-  ссылке на стенде отвечал `403` «письмо не отправить». Лечится ключом почтового API, см.
-  следующий раздел.
+- **исходящий SMTP на Vercel открыт** — проверено живьём 29.12.2026: `smtp.gmail.com:587`
+  с паролем приложения отвечает, письмо со ссылкой входа доезжает, ссылка открывается
+  (`POST /api/auth/login` → `emailed: true`). Раньше этот раздел утверждал обратное —
+  отсюда и `403` в тексте старых отчётов. Путь через почтовый API (следующий раздел) всё
+  равно нужен: он не зависит от личного ящика и работает там, где SMTP закрыт.
 
 ### Почта по HTTPS на стенде: Resend, Brevo, Mailjet (L104)
 
@@ -238,6 +240,36 @@ curl -s https://<стенд>/api/outreach/<проект> | jq .sent_log.limits.m
 — это его право, а не поломка. И ещё: `set_vercel_env.sh` читает значение через `read`,
 поэтому файл без завершающего перевода строки (`pbpaste > file`) раньше валил установку
 молча с `rc=1` — теперь `read ... || true`.
+
+### Вход письмом на стенде без своего домена: Gmail по SMTP (L107)
+
+Домена и DKIM ещё нет, а вход письмом нужен уже сейчас — годится обычный ящик с паролем
+приложения. Рецепт, проверенный на стенде 29.12.2026:
+
+```bash
+# 1. шесть переменных из data/mail_accounts.json (пароль приложения, не обычный пароль)
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_PUBLISH_EMAIL_SMTP_HOST  # smtp.gmail.com
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_PUBLISH_EMAIL_SMTP_PORT  # 587
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_PUBLISH_EMAIL_USER
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_PUBLISH_EMAIL_PASSWORD
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_PUBLISH_EMAIL_FROM
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_AUTH_EMAIL_LINK  # true
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_AUTH_SHOW_LINK  # false
+sh scripts/deploy_vercel.sh
+```
+
+- **ключ почтового API главнее SMTP**: `send_message()` уходит в HTTPS-API, если он вообще
+  задан (`cfg.api`), — поэтому старый `FACTORY_MAIL_API_KEY` в проекте Vercel **надо убрать**,
+  иначе SMTP не тронется и стенд отвечает `emailed: false` при внешне здоровых настройках;
+- после правки переменных нужен **новый деплой**: окружение фиксируется на деплое;
+- ручка входа открыта людям и пишет с личного ящика владельца, поэтому у неё потолок:
+  `LOGIN_MAIL_PER_IP_DAY = 3` (на адрес посетителя) и `LOGIN_MAIL_PER_DAY = 40` (на стенд),
+  отказ — `429` «Писем со ссылкой входа сегодня больше не отправим»; лимит живёт в памяти
+  процесса (`_rate_limiter`), между инстансами не делится;
+- `FACTORY_AUTH_SHOW_LINK=false` нужен обязательно: иначе ссылка печатается в ответе API и
+  вход по чужому адресу снова становится бесплатным; при `emailed: true` она и так пустая;
+- проверка снаружи — тем же `POST /api/auth/login` (`{"email": ..., "consent": true}`);
+  ждём `202` и `"emailed": true`, а факт доставки удобно смотреть по IMAP того же ящика.
 
 ### Postgres без денег: три пути
 
