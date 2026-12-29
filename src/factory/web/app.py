@@ -556,6 +556,24 @@ logger = logging.getLogger("factory.api")
 # Ведро лимита для анонимных посетителей публичного стенда (`FACTORY_PUBLIC_DEMO`).
 DEMO_RATE_KEY = "public-demo"
 
+# L107: письмо со ссылкой входа шлёт наш ящик, а ручка `/api/auth/login` открыта
+# людям. Без потолка один посетитель рассылал бы письма с нашего адреса чужим
+# людям (и ящик бы заблокировали). Потолок — на посетителя и на весь стенд.
+LOGIN_MAIL_KEY = "login-mail"
+LOGIN_MAIL_PER_IP_DAY = 3
+LOGIN_MAIL_PER_DAY = 40
+
+
+def _client_ip(request: Request) -> str:
+    """Адрес посетителя для лимита: первый хоп `X-Forwarded-For`, иначе сокет."""
+    raw = (request.headers.get("x-forwarded-for") or "").strip()
+    if raw:
+        first = raw.split(",")[0].strip()
+        if first:
+            return first
+    client = getattr(request, "client", None)
+    return str(getattr(client, "host", "") or "unknown")
+
 
 async def _demo_through(request: Request, call_next: Any, settings: Any) -> Any:
     """Аноним на публичном стенде: пускаем, но с лимитом и только на mock-LLM.
@@ -3276,6 +3294,27 @@ async def auth_login(body: LoginRequest, request: Request) -> dict:
                 "в форме на /login"
             ),
         )
+    if bool(getattr(settings, "auth_email_link", False)):
+        # L107: потолок на письма. Ручка открыта людям, а письмо уходит с нашего
+        # ящика: не больше трёх писем в сутки на посетителя и сорока со всего
+        # стенда. Ссылка при отказе не создаётся — её всё равно некому увидеть.
+        ip = _client_ip(request)
+        # `rps=0`: секундный лимит здесь вреден (двойной клик по кнопке входа
+        # получал бы отказ), а суточной квоты на письма хватает с запасом.
+        ok_ip, _, _ = _rate_limiter.check(
+            f"{LOGIN_MAIL_KEY}:ip:{ip}", rps=0, daily_quota=LOGIN_MAIL_PER_IP_DAY,
+        )
+        ok_all, _, _ = _rate_limiter.check(
+            LOGIN_MAIL_KEY, rps=0, daily_quota=LOGIN_MAIL_PER_DAY,
+        )
+        if not (ok_ip and ok_all):
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Писем со ссылкой входа сегодня больше не отправим — "
+                    "попробуйте позже"
+                ),
+            )
     link = store.request_login(mail_to, ref=body.ref)
     if link is None:
         raise HTTPException(status_code=400, detail="Нужен корректный e-mail")

@@ -148,10 +148,14 @@ def client(tmp_path, monkeypatch):
     clear_settings_cache()
     from fastapi.testclient import TestClient
 
-    from factory.web.app import app
+    from factory.web.app import _rate_limiter, app
 
+    # L107: потолок писем живёт в общем лимитере процесса — без сброса один
+    # тест тратил бы суточную квоту другого.
+    _rate_limiter.reset()
     with TestClient(app) as tc:
         yield tc
+    _rate_limiter.reset()
     clear_settings_cache()
 
 
@@ -255,6 +259,53 @@ def test_login_letter_needs_the_consent_checkbox(client, mail_env, monkeypatch):
     assert ok.status_code == 202
     assert ok.json()["emailed"] is True
     assert len(sent) == 1
+
+
+def test_login_letters_have_a_daily_cap_per_visitor(client, mail_env, monkeypatch):
+    """L107: ручка открыта людям, а письмо уходит с нашего ящика — потолок на посетителя."""
+    from factory.services import mail as mail_mod
+    from factory.web.app import LOGIN_MAIL_PER_IP_DAY
+
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        mail_mod, "send_message", lambda *a, **kw: sent.append(kw) or {"ok": True}
+    )
+    mail_env(FACTORY_AUTH_EMAIL_LINK="true", FACTORY_AUTH_SHOW_LINK="false", **SMTP)
+    headers = {"x-forwarded-for": "203.0.113.7"}
+    codes = [
+        client.post(
+            "/api/auth/login",
+            json={"email": GOOD, "consent": True},
+            headers=headers,
+        ).status_code
+        for _ in range(LOGIN_MAIL_PER_IP_DAY + 1)
+    ]
+    assert codes[:-1] == [202] * LOGIN_MAIL_PER_IP_DAY
+    assert codes[-1] == 429
+    assert len(sent) == LOGIN_MAIL_PER_IP_DAY
+
+
+def test_login_letters_cap_is_per_visitor(client, mail_env, monkeypatch):
+    """Исчерпанный потолок одного посетителя не запирает вход остальным."""
+    from factory.services import mail as mail_mod
+    from factory.web.app import LOGIN_MAIL_PER_IP_DAY
+
+    monkeypatch.setattr(mail_mod, "send_message", lambda *a, **kw: {"ok": True})
+    mail_env(FACTORY_AUTH_EMAIL_LINK="true", FACTORY_AUTH_SHOW_LINK="false", **SMTP)
+    noisy = {"x-forwarded-for": "203.0.113.7"}
+    for _ in range(LOGIN_MAIL_PER_IP_DAY + 1):
+        client.post(
+            "/api/auth/login",
+            json={"email": GOOD, "consent": True},
+            headers=noisy,
+        )
+    other = client.post(
+        "/api/auth/login",
+        json={"email": GOOD, "consent": True},
+        headers={"x-forwarded-for": "198.51.100.9"},
+    )
+    assert other.status_code == 202
+    assert other.json()["emailed"] is True
 
 
 def test_login_page_has_an_unchecked_consent_box(client):
