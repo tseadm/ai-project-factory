@@ -9,7 +9,12 @@ HTTP API v2 с Bearer-токеном (`DYNV6_TOKEN` в `.env.dynv6.local`).
     list            — показать зону и её записи
     spf             — создать/оставить SPF TXT на апексе
     dkim <значение> — создать TXT `mailjet._domainkey.<домен>` со значением из панели
+    dedupe          — удалить дубли TXT, оставшиеся от повторных запусков
     verify          — спросить DNS (dig) и показать, что реально видят серверы
+
+Важно: записи, созданные этим REST-путём, авторитативные серверы dynv6 не
+отдают — в DNS их публикует `scripts/dns_nsupdate.py` (RFC 2136 + TSIG по TCP).
+Здесь же удобно смотреть зону и прибирать мусор в панели.
 
 Токен и значения не печатаются. Сеть до dynv6 рвётся (502/reset/таймаут),
 поэтому каждый вызов повторяется несколько раз.
@@ -188,6 +193,38 @@ def _dig(domain: str, kind: str, server: str = "") -> str:
     return out.stdout.strip() or "(пусто)"
 
 
+def cmd_dedupe(domain: str, token: str) -> int:
+    """Убрать дубли TXT, оставшиеся от повторных запусков `spf`/`dkim`.
+
+    Имя в API-зоне dynv6 может быть и полным (`ai-factory.dynv6.net`), и пустым
+    (апекс) — для сравнения оба считаем одним и тем же.
+    """
+    zone_id = _zone_id(domain, token)
+    if zone_id is None:
+        return 1
+    rows = _records(zone_id, token)
+    seen: set[tuple[str, str, str]] = set()
+    removed = 0
+    for row in rows:
+        name = str(row.get("name", "")).lower().strip(".")
+        if name == domain.lower():
+            name = ""
+        kind = str(row.get("type", ""))
+        data = str(row.get("data", ""))
+        if kind != "TXT":
+            continue
+        key = (name, kind, data)
+        if key in seen:
+            code, text = _call(f"/zones/{zone_id}/records/{row.get('id')}", token,
+                               method="DELETE")
+            print(f"  удаляю дубль {row.get('id')} ({kind} {name}): код {code} {text[:60]}")
+            removed += code in (200, 204, 404)
+            continue
+        seen.add(key)
+    print(f"дублей TXT удалено: {removed}")
+    return 0
+
+
 def cmd_verify(domain: str, _token: str) -> int:
     dkim_name = f"mailjet._domainkey.{domain}"
     print("=== SPF ===")
@@ -215,6 +252,8 @@ def main(argv: list[str]) -> int:
         return cmd_dkim(domain, token, " ".join(argv[2:]))
     if action == "verify":
         return cmd_verify(domain, token)
+    if action == "dedupe":
+        return cmd_dedupe(domain, token)
     print(__doc__)
     return 2
 
