@@ -3074,6 +3074,19 @@ def _login_form(ref: str = "", *, email_link: bool = False) -> str:
         f"{note}"
         "<form id=\"f\"><input id=\"e\" type=\"email\" name=\"email\" "
         "placeholder=\"you@example.com\" autocomplete=\"email\" required>"
+        # L106: согласие на письмо — отдельная галочка и пустая по умолчанию.
+        # Почтовые провайдеры (Mailjet AUP) требуют, чтобы согласие на письма
+        # давали сами, отдельно от согласия с политикой конфиденциальности;
+        # без галочки письмо со ссылкой входа не уходит.
+        "<p><label><input id=\"c\" type=\"checkbox\" name=\"consent\" value=\"1\" "
+        "style=\"width:auto;margin:0 8px 0 0\">"
+        "Я согласен(на) получать на этот адрес письма AI Project Factory: "
+        "одноразовую ссылку для входа и сервисные уведомления по аккаунту."
+        "</label></p>"
+        "<p style=\"font-size:13px;color:#555\">Галочка пустая по умолчанию. Это "
+        "отдельное согласие на письма: оно не заменяет согласие с "
+        "<a href=\"/privacy\">политикой конфиденциальности</a>, и без галочки "
+        "письмо не уходит.</p>"
         "<button type=\"submit\">Получить ссылку входа</button></form>"
         "<pre id=\"out\" hidden></pre>"
         "<script>"
@@ -3081,9 +3094,14 @@ def _login_form(ref: str = "", *, email_link: bool = False) -> str:
         "document.getElementById('f').addEventListener('submit',async function(ev){"
         "ev.preventDefault();"
         "var out=document.getElementById('out');"
+        "var box=document.getElementById('c');"
+        "if(!box.checked){out.hidden=false;"
+        "out.textContent='Поставьте галочку согласия на письмо со ссылкой входа';"
+        "return;}"
         "var res=await fetch('/api/auth/login',{method:'POST',"
         "headers:{'Content-Type':'application/json'},"
-        "body:JSON.stringify({email:document.getElementById('e').value,ref:REF})});"
+        "body:JSON.stringify({email:document.getElementById('e').value,ref:REF,"
+        "consent:box.checked})});"
         "var data=await res.json().catch(function(){return {};});"
         "out.hidden=false;"
         "if(!res.ok){out.textContent=data.detail||'Не получилось';return;}"
@@ -3191,10 +3209,12 @@ def _send_login_link(settings: Any, to: str, url: str, expires_at: str) -> bool:
 
 
 class LoginRequest(BaseModel):
-    """Запрос одноразовой ссылки входа (L63) и реферального кода (L65)."""
+    """Запрос одноразовой ссылки входа (L63), приглашения (L65) и согласия (L106)."""
 
     email: str = Field(default="", max_length=254)
     ref: str = Field(default="", max_length=64)
+    # L106: пустое по умолчанию согласие на письмо — как пустая галочка в форме.
+    consent: bool = False
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -3246,6 +3266,16 @@ async def auth_login(body: LoginRequest, request: Request) -> dict:
     mail_to = valid_email(body.email)
     if not mail_to:
         raise HTTPException(status_code=400, detail="Нужен корректный e-mail")
+    # L106: письмо уходит только с согласием — пустая галочка в форме даёт 400,
+    # и ссылка входа при этом не создаётся (в письме её больше не увидит никто).
+    if bool(getattr(settings, "auth_email_link", False)) and not body.consent:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Нужно согласие на письмо со ссылкой входа: поставьте галочку "
+                "в форме на /login"
+            ),
+        )
     link = store.request_login(mail_to, ref=body.ref)
     if link is None:
         raise HTTPException(status_code=400, detail="Нужен корректный e-mail")

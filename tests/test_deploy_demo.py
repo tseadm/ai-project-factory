@@ -201,7 +201,7 @@ class TestLanding:
         html = self._index()
         for node in ("ideation", "pitch", "design", "execution", "release", "strategy"):
             assert node in html
-        assert "3751" in html
+        assert "3753" in html
 
     def test_the_real_design_preview_is_shipped(self):
         demo = ROOT / "landing" / "demo" / "design-preview.html"

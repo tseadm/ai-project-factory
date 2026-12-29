@@ -110,3 +110,105 @@ Gafur
 4. Дальше — раскладка в Vercel (`scripts/set_vercel_env.sh`,
    `scripts/deploy_vercel.sh`) и живая проверка: `POST /api/auth/login` с чужим
    адресом должен вернуть `"emailed": true`.
+
+---
+
+## Ответ №2 — письмо Srinivasachari (раунд 2, Compliance)
+
+Mailjet просит уже не рассказ о сервисе, а три конкретные вещи:
+
+1. **SPF/DKIM** на всех активных login- и sending-доменах;
+2. **явную opt-in форму** с *отдельной* галочкой, пустой по умолчанию и не
+   связанной с принятием политики конфиденциальности (требование их AUP);
+3. **подтверждение**, что адреса собираются только через эту форму, а контакты
+   без доказательства согласия удалены.
+
+### Что сделано в продукте (L106)
+
+- На `/login` (и в API) — отдельная галочка согласия, **пустая по умолчанию**, с
+  подписью «Я согласен(на) получать на этот адрес письма AI Project Factory:
+  одноразовую ссылку для входа и сервисные уведомления по аккаунту» и отдельной
+  строкой-пояснением, что это согласие не заменяет согласие с политикой
+  конфиденциальности (/privacy) и что без галочки письмо не уходит.
+- Проверка не только в браузере: `POST /api/auth/login` без согласия отвечает
+  **400** («Нужно согласие на письмо со ссылкой входа…»), ссылка входа при этом
+  не создаётся и письмо не отправляется.
+- Почтовых списков нет вообще: адреса есть только у тех, кто сам вошёл через
+  форму, и используются они только для письма со ссылкой входа.
+
+### Что нужно сделать ДО отправки ответа
+
+1. Выкатить стенд (`scripts/deploy_vercel.sh`) — галочка должна быть видна
+   живьём на `https://ai-project-factory-zeta.vercel.app/login`.
+2. Войти в Mailjet → *Account → Sender domains & addresses* → добавить домен
+   `ai-factory.dynv6.net`. Панель покажет **TXT для DKIM** (имя вида
+   `mailjet._domainkey.ai-factory.dynv6.net`).
+3. Прописать в DNS домена (dynv6, зона `ai-factory.dynv6.net`):
+
+   ```
+   ai-factory.dynv6.net                     TXT   "v=spf1 include:spf.mailjet.com ?all"
+   mailjet._domainkey.ai-factory.dynv6.net  TXT   "<значение DKIM из панели Mailjet>"
+   ```
+
+   (токен dynv6 лежит в `.env.dynv6.local`; на 29.12 их API отвечал 502 — если
+   не поднимется, записи добавляются руками в панели dynv6.com).
+4. Дождаться, пока Mailjet покажет домен как Verified, и только потом отвечать.
+
+### Готовый текст ответа в тикет (скопировать целиком)
+
+```
+Hello Srinivasachari,
+
+Thank you for the details. Here is where we stand on each point.
+
+1) Opt-in form with a separate consent checkbox - done
+
+The sign-in page https://ai-project-factory-zeta.vercel.app/login now has its own
+consent checkbox. It is unchecked by default and it is not part of accepting the
+privacy policy: the label reads "I agree to receive emails from AI Project
+Factory at this address: a one-time sign-in link and service notifications about
+my account", and a separate line on the page states that the box is empty by
+default, that this consent is separate from the privacy policy
+(https://ai-project-factory-zeta.vercel.app/privacy) and that without the box no
+email is sent.
+
+The checkbox is enforced on the server, not only in the browser. POST
+/api/auth/login without the consent flag is rejected with HTTP 400 and in that
+case no sign-in link is generated and no message is produced at all. So a message
+can only be produced by a visitor who typed their own address into the form,
+ticked the consent box themselves and pressed the button. One request produces at
+most one message, to the address typed in that request.
+
+2) All contacts are collected exclusively through this form
+
+We confirm that all contacts will be collected exclusively through the form
+above. There is no mailing list, no imported, purchased or scraped addresses and
+no contact database. The only addresses we store are those of people who signed
+in through the form themselves, and they are used for one purpose only: sending
+the one-time sign-in link they requested (the link is single-use and expires in
+15 minutes). There are no contacts without opt-in proof, so nothing had to be
+removed.
+
+3) SPF/DKIM
+
+Our sending domain is ai-factory.dynv6.net (we own it, it is the same domain the
+service is served from). The following records are published in its DNS:
+
+  ai-factory.dynv6.net                    TXT  "v=spf1 include:spf.mailjet.com ?all"
+  mailjet._domainkey.ai-factory.dynv6.net TXT  "<DKIM value shown in your panel>"
+
+The domain is added in Account > Sender domains & addresses and is shown as
+verified there. All mail is sent from an address on this domain, and the only
+type of message remains the one-time sign-in link described in my previous
+reply (there are no newsletters, no promotions, no campaigns).
+
+Please let me know if you need anything else - a recording of the flow, the
+exact wording of the consent checkbox or the API response for a request without
+consent. Once you confirm, we are ready for the Compliance review.
+
+Best regards,
+Gafur
+```
+
+> **Важно:** в блоке 3) оставлять только правду. Если DKIM ещё не прописан или
+> домен в панели не Verified — сначала доделать шаги 2–4, потом отправлять.

@@ -224,7 +224,9 @@ def test_login_request_sends_the_link_by_mail(client, mail_env, monkeypatch):
 
     monkeypatch.setattr(mail_mod, "send_message", fake)
     mail_env(FACTORY_AUTH_EMAIL_LINK="true", FACTORY_AUTH_SHOW_LINK="false", **SMTP)
-    body = client.post("/api/auth/login", json={"email": GOOD}).json()
+    body = client.post(
+        "/api/auth/login", json={"email": GOOD, "consent": True}
+    ).json()
     assert body["emailed"] is True
     assert body["url"] == ""
     assert "Письмо" in body["detail"]
@@ -233,6 +235,36 @@ def test_login_request_sends_the_link_by_mail(client, mail_env, monkeypatch):
     assert sent[0]["subject"] == "Вход в AI Project Factory"
     assert f"http://testserver{body['path']}" in sent[0]["body"]
     assert sent[0]["headers"]["Auto-Submitted"] == "auto-generated"
+
+
+def test_login_letter_needs_the_consent_checkbox(client, mail_env, monkeypatch):
+    """L106: без отдельной галочки согласия письмо не уходит — и ссылка не родится."""
+    from factory.services import mail as mail_mod
+
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        mail_mod, "send_message", lambda *a, **kw: sent.append(kw) or {"ok": True}
+    )
+    mail_env(FACTORY_AUTH_EMAIL_LINK="true", FACTORY_AUTH_SHOW_LINK="false", **SMTP)
+    resp = client.post("/api/auth/login", json={"email": GOOD})
+    assert resp.status_code == 400
+    assert "согласие" in resp.json()["detail"]
+    assert sent == []
+
+    ok = client.post("/api/auth/login", json={"email": GOOD, "consent": True})
+    assert ok.status_code == 202
+    assert ok.json()["emailed"] is True
+    assert len(sent) == 1
+
+
+def test_login_page_has_an_unchecked_consent_box(client):
+    """Галочка согласия — своя и пустая по умолчанию (требование почтовых AUP)."""
+    page = client.get("/login").text
+    idx = page.index('name="consent"')
+    tag = page[page.rindex("<input", 0, idx) : page.index(">", idx) + 1]
+    assert 'type="checkbox"' in tag
+    assert "checked" not in tag
+    assert "/privacy" in page
 
 
 def test_login_request_hides_the_link_on_request(client, mail_env):
@@ -258,7 +290,7 @@ def test_login_request_survives_a_dead_mailbox(client, mail_env, monkeypatch):
 
     monkeypatch.setattr(mail_mod, "send_message", boom)
     mail_env(FACTORY_AUTH_EMAIL_LINK="true", **SMTP)
-    resp = client.post("/api/auth/login", json={"email": GOOD})
+    resp = client.post("/api/auth/login", json={"email": GOOD, "consent": True})
     assert resp.status_code == 202
     body = resp.json()
     assert body["emailed"] is False
@@ -272,7 +304,9 @@ def test_login_request_survives_a_refused_send(client, mail_env, monkeypatch):
         mail_mod, "send_message", lambda *a, **kw: {"ok": False, "error": "535"}
     )
     mail_env(FACTORY_AUTH_EMAIL_LINK="true", **SMTP)
-    body = client.post("/api/auth/login", json={"email": GOOD}).json()
+    body = client.post(
+        "/api/auth/login", json={"email": GOOD, "consent": True}
+    ).json()
     assert body["emailed"] is False
     assert body["url"].endswith(body["path"])
 
@@ -286,7 +320,9 @@ def test_login_request_never_writes_the_link_to_the_log(
     monkeypatch.setattr(mail_mod, "send_message", lambda *a, **kw: {"ok": True})
     mail_env(FACTORY_AUTH_EMAIL_LINK="true", **SMTP)
     with caplog.at_level("INFO"):
-        body = client.post("/api/auth/login", json={"email": GOOD}).json()
+        body = client.post(
+            "/api/auth/login", json={"email": GOOD, "consent": True}
+        ).json()
     token = body["path"].rsplit("/", 1)[-1]
     assert token not in caplog.text
     assert GOOD not in caplog.text
