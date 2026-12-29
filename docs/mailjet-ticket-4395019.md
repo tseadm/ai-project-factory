@@ -184,6 +184,13 @@ Mailjet просит уже не рассказ о сервисе, а три к�
 .venv/bin/python scripts/dns_publish.py dkim 'k=rsa; p=MIGf...'
 # что реально видят DNS-серверы
 .venv/bin/python scripts/dns_publish.py verify
+
+# если REST-API dynv6 в DNS не доезжает — то же самое через nsupdate + TSIG-ключ
+# (ключ: панель dynv6 → зона → Keys; положить в .env.dynv6.local как DYNV6_TSIG=...)
+.venv/bin/python scripts/dns_nsupdate.py --spf --dkim '<значение из Mailjet>' --dry-run
+.venv/bin/python scripts/dns_nsupdate.py --spf --dkim '<значение из Mailjet>'
+.venv/bin/python scripts/dns_nsupdate.py --check
+
 # письма: адреса отправителей и тестовое письмо (после API-ключей)
 .venv/bin/python scripts/mailjet_check.py
 ```
