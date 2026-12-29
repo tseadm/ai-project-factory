@@ -245,8 +245,45 @@ def _row_to_run(row: Any) -> Run | None:
 
 
 def enabled() -> bool:
-    """Очередь включена: задан `FACTORY_DATABASE_URL` (база журналов из L74)."""
-    return journal.configured()
+    """Очередь включена: задан `FACTORY_DATABASE_URL` и её не выключили (L105).
+
+    До L105 очередь включалась самим фактом базы журналов. На serverless-стенде
+    (Vercel) база есть, а воркера `factory worker` быть не может: забег ложился
+    в `factory_runs` и ждал его вечно — клиент нажимал «старт» и не получал
+    ничего. `FACTORY_RUN_QUEUE=false` оставляет журналы в Postgres, но снимает
+    очередь: забег поднимает поток веб-процесса, ровно как до L75.
+    """
+    if not journal.configured():
+        return False
+    return _switch_on()
+
+
+def _switch_on() -> bool:
+    """Выключатель очереди из настроек (`FACTORY_RUN_QUEUE`), по умолчанию вкл.
+
+    Настройки не собрались — считаем очередь включённой: это прежнее поведение,
+    а решение «включать ли очередь» принимает не сломанная настройка, а наличие
+    базы, которое уже проверено выше.
+    """
+    try:
+        from factory.config import get_settings
+
+        return bool(getattr(get_settings(), "run_queue", True))
+    except Exception:  # noqa: BLE001 — настройки не собрались: как до L105
+        return True
+
+
+def _off_detail() -> str:
+    """Почему очередь выключена — одной строкой и без URL базы (в нём пароль)."""
+    if not journal.configured():
+        return (
+            "FACTORY_DATABASE_URL не задан — очередь выключена, "
+            "забеги идут потоками процесса"
+        )
+    return (
+        "FACTORY_RUN_QUEUE=false — очередь выключена при заданной базе: "
+        "забеги идут потоками процесса (очередь ждала бы `factory worker`)"
+    )
 
 
 def _sql(sql: str, params: tuple = ()) -> list[tuple] | None:
@@ -279,7 +316,7 @@ def put(
     получить «вроде поставили».
     """
     if not enabled():
-        raise QueueUnavailable("очередь выключена: FACTORY_DATABASE_URL не задан")
+        raise QueueUnavailable(f"очередь выключена: {_off_detail()}")
     thread = str(thread_id or "").strip()
     if not thread:
         raise ValueError("thread_id обязателен")
@@ -458,10 +495,7 @@ def status() -> dict[str, Any]:
             "enabled": False,
             "backend": "file",
             "connected": False,
-            "detail": (
-                "FACTORY_DATABASE_URL не задан — очередь выключена, "
-                "забеги идут потоками процесса"
-            ),
+            "detail": _off_detail(),
             "counts": {},
             "queued": 0,
             "running": 0,

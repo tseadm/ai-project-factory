@@ -69,6 +69,11 @@ os.environ.setdefault("FACTORY_LLM_BACKEND", "mock")
 os.environ.setdefault("FACTORY_AUTO_APPROVE_GATES", "true")
 # Аноним — только mock-LLM (лимит и бесплатно), ключ тенанта — настоящая модель.
 os.environ.setdefault("FACTORY_PUBLIC_DEMO", "true")
+# L105: база журналов на стенде есть (Postgres), а воркера `factory worker` тут
+# быть не может — без выключателя забег ложился бы в `factory_runs` и ждал его
+# вечно (клиент нажал «старт» и не получил ничего). Очередь снята: забег
+# поднимает поток функции, как до L75. Секрет Vercel сильнее setdefault.
+os.environ.setdefault("FACTORY_RUN_QUEUE", "false")
 # Хранилища тенантов по умолчанию уезжают в data/tenants/<slug> (L29) — на
 # serverless это read-only каталог функции, поэтому уводим их в тот же /tmp.
 os.environ.setdefault("FACTORY_TENANTS_ROOT", str(DEMO_ROOT / "tenants"))

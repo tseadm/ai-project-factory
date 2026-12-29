@@ -212,6 +212,48 @@ def test_claim_is_silent_when_the_queue_is_off(monkeypatch):
     assert run_queue.get("run-anything") is None
 
 
+def test_switch_off_takes_the_queue_down_with_a_database(fake_queue, monkeypatch):
+    """L105: база есть, воркера нет — `FACTORY_RUN_QUEUE=false` снимает очередь.
+
+    Ради этого выключатель и появился: на serverless-стенде `factory worker`
+    жить не может, и забег, положенный в таблицу, ждал бы его вечно — клиент
+    нажал «старт» и не получил ничего.
+    """
+    from factory.config import clear_settings_cache
+
+    monkeypatch.setenv("FACTORY_RUN_QUEUE", "false")
+    clear_settings_cache()
+    assert run_queue.enabled() is False
+    snapshot = run_queue.status()
+    assert snapshot["enabled"] is False
+    assert snapshot["backend"] == "file"
+    assert "FACTORY_RUN_QUEUE" in snapshot["detail"], "видно, ЧЕМ очередь выключена"
+    with pytest.raises(run_queue.QueueUnavailable):
+        run_queue.put("t-stand")
+    assert fake_queue.rows == [], "в таблицу ничего не легло — забег пойдёт потоком"
+
+
+def test_the_switch_does_not_hide_itself_in_status(fake_queue, monkeypatch):
+    """`status()` не показывает URL базы, даже когда очередь снята флагом."""
+    from factory.config import clear_settings_cache
+
+    monkeypatch.setenv("FACTORY_RUN_QUEUE", "false")
+    clear_settings_cache()
+    text = json.dumps(run_queue.status(), ensure_ascii=False)
+    assert SECRET not in text
+
+
+def test_default_keeps_the_queue_working(fake_queue, monkeypatch):
+    """Без выключателя поведение L75 прежнее: база задана — очередь работает."""
+    from factory.config import clear_settings_cache
+
+    monkeypatch.delenv("FACTORY_RUN_QUEUE", raising=False)
+    clear_settings_cache()
+    assert run_queue.enabled() is True
+    assert run_queue.status()["enabled"] is True
+    assert run_queue.put("t-on").status == run_queue.QUEUED
+
+
 # ------------------------------------------------------------------ постановка
 
 

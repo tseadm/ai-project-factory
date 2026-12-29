@@ -116,6 +116,16 @@ class TestDemoEntrypoint:
         assert 'setdefault("FACTORY_LLM_BACKEND", "mock")' in src
         assert 'setdefault("FACTORY_ENV", "dev")' in src
 
+    def test_the_stand_takes_the_queue_down(self):
+        """L105: на serverless воркера нет — очередь обязана быть снята.
+
+        База журналов на стенде задана (Postgres из L74), а очередь включалась
+        самим фактом базы: забег ложился в `factory_runs` и ждал вечного
+        воркера — клиент нажимал «старт» и не получал ничего.
+        """
+        src = (ROOT / "api" / "index.py").read_text(encoding="utf-8")
+        assert 'setdefault("FACTORY_RUN_QUEUE", "false")' in src
+
     def test_storage_goes_to_the_only_writable_dir(self):
         src = (ROOT / "api" / "index.py").read_text(encoding="utf-8")
         assert 'DEMO_ROOT = Path("/tmp/factory-demo")' in src
@@ -158,16 +168,28 @@ class TestLanding:
         assert "Честные границы" in html
 
     def test_no_external_assets(self):
-        """Ни шрифтов, ни скриптов с CDN: страница должна жить без интернета."""
+        """Ни шрифтов, ни скриптов с CDN: страница должна жить без интернета.
+
+        Единственное исключение — ссылки на живой стенд: витрина обязана вести
+        «попробовать», иначе путь клиента обрывается на письме. Внешних
+        ресурсов (`src=`) и скриптов по-прежнему нет.
+        """
         html = self._index()
         assert "<script" not in html.lower()
-        assert not re.search(r'(src|href)="https?://', html)
+        assert not re.search(r'src="https?://', html)
+        stand = "https://ai-project-factory-zeta.vercel.app"
+        external = set(re.findall(r'href="(https?://[^"]+)"', html))
+        assert external, "витрина должна ссылаться на живой стенд"
+        assert all(link.startswith(stand) for link in external), external
+        assert stand + "/login" in html, "вход на стенд — по ссылке из письма"
+        assert stand + "/gallery" in html, "галерея витрин — витрина того же стенда"
+        assert stand + "/pricing" in html, "цены — там же, где стенд"
 
     def test_the_pipeline_and_numbers_are_honest(self):
         html = self._index()
         for node in ("ideation", "pitch", "design", "execution", "release", "strategy"):
             assert node in html
-        assert "3745" in html
+        assert "3750" in html
 
     def test_the_real_design_preview_is_shipped(self):
         demo = ROOT / "landing" / "demo" / "design-preview.html"

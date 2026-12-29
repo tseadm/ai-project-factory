@@ -6,7 +6,7 @@
 <title>AI Project Factory — фабрика, которая доводит идею до релиза</title>
 <meta name="description" content="Автономная фабрика продуктов: идея → рынок → план → код → приёмка макета → релиз → промо → метрики. Гейты как код: вы решаете, что подтверждает ИИ, а что только вы.">
 <meta property="og:title" content="AI Project Factory — фабрика, которая доводит идею до релиза">
-<meta property="og:description" content="102 итерации, 3745 тестов, 14 этапов конвейера. Гейты как код и выборочный пилот ИИ.">
+<meta property="og:description" content="102 итерации, 3750 тестов, 14 этапов конвейера. Гейты как код и выборочный пилот ИИ.">
 <meta property="og:type" content="website">
 <style>
   :root{
@@ -90,12 +90,13 @@
       <a href="#diff">Чем отличается</a>
       <a href="#try">Как запустить</a>
       <a href="#limits">Границы</a>
-      <a class="btn primary" href="#access">Запросить доступ</a>
+      <a href="#access">Доступ</a>
+      <a class="btn primary" href="https://ai-project-factory-zeta.vercel.app/login">Попробовать</a>
     </nav>
   </header>
 
   <section class="hero">
-    <span class="badge">v1.0 · 102 итерации · 3745 автотестов · 31 живой пробник</span>
+    <span class="badge">v1.0 · 102 итерации · 3750 автотестов · 31 живой пробник</span>
     <h1>Фабрика, которая доводит идею <span class="grad">до релиза</span>, а не до лендинга</h1>
     <p class="lead">
       Опишите продукт одной фразой. Дальше — проверка рынка, план, код, приёмка макета,
@@ -107,13 +108,19 @@
       release → growth → metrics. Human-in-the-loop gates as code, with a selective AI pilot.
     </p>
     <div class="cta">
-      <a class="btn primary" href="#access">Запросить доступ к исходникам</a>
+      <a class="btn primary" href="https://ai-project-factory-zeta.vercel.app/login">Попробовать на живом стенде</a>
+      <a class="btn" href="#access">Запросить доступ к исходникам</a>
       <a class="btn" href="demo/design-preview.html">Посмотреть реальный макет из прогона</a>
     </div>
+    <p class="lead-en">
+      Живой стенд: вход по ссылке из письма, 3 бесплатных забега, раздел «Галерея» с
+      готовыми витринами. Без входа стенд отвечает mock-моделью — так он не тратит
+      владельческие токены на прохожих.
+    </p>
 
     <div class="stats">
       <div class="stat"><b>14</b><span>этапов конвейера</span></div>
-      <div class="stat"><b>3745</b><span>автотестов, зелёные в CI</span></div>
+      <div class="stat"><b>3750</b><span>автотестов, зелёные в CI</span></div>
       <div class="stat"><b>88</b><span>сервисов в ядре</span></div>
       <div class="stat"><b>101</b><span>HTTP-маршрут</span></div>
       <div class="stat"><b>8</b><span>типов гейтов</span></div>
@@ -225,7 +232,7 @@
         <tr>
           <td>Проверяемость «мы это умеем»</td>
           <td><span class="no">на слово</span></td>
-          <td><span class="yes">3745 тестов + живой пробник на каждый слой</span></td>
+          <td><span class="yes">3750 тестов + живой пробник на каждый слой</span></td>
         </tr>
         <tr>
           <td>Managed-хостинг с нуля</td>
@@ -262,7 +269,7 @@ factory pilot my-first --all                  # ИИ решает всё, что
 factory pilot my-first --human spend_approval # деньги — только человек
 
 # 5. проверить, что всё правда
-python -m pytest -q              # 3745 тестов
+python -m pytest -q              # 3750 тестов
 python scripts/_l101_live_probe.py</code></pre>
     <p class="sub" style="margin-top:14px">
       Публичного SaaS-стенда пока нет: демо-прогон требует вашего ключа модели и вашего
@@ -284,15 +291,24 @@ python scripts/_l101_live_probe.py</code></pre>
   </section>
 
   <section id="access">
-    <h2>Запросить доступ</h2>
+    <h2>Попробовать и запросить доступ</h2>
     <p class="sub">
-      Исходники приватные. Напишите письмо — верну доступ к репозиторию и пришлю
-      запись прогона: идея → макет → продукт → релиз.
+      Сначала — живой стенд: введите свой e-mail, получите одноразовую ссылку входа
+      и три бесплатных забега. Исходники приватные: напишите письмо — верну доступ
+      к репозиторию и пришлю запись прогона: идея → макет → продукт → релиз.
     </p>
     <div class="cta">
-      <a class="btn primary" href="mailto:gafur.adm09adm@yandex.ru?subject=AI%20Project%20Factory%20—%20доступ%20к%20исходникам">Написать: запрос доступа</a>
+      <a class="btn primary" href="https://ai-project-factory-zeta.vercel.app/login">Войти на стенд по ссылке</a>
+      <a class="btn" href="https://ai-project-factory-zeta.vercel.app/gallery">Галерея витрин</a>
+      <a class="btn" href="mailto:gafur.adm09adm@yandex.ru?subject=AI%20Project%20Factory%20—%20доступ%20к%20исходникам">Написать: запрос доступа</a>
       <a class="btn" href="demo/design-preview.html">Пример макета из прогона</a>
     </div>
+    <p class="sub" style="margin-top:16px">
+      Честно про стенд: он демонстрационный. Без входа модель отдаёт заглушку, по
+      ссылке входа — настоящую. Данные стенда живут в памяти serverless-функции:
+      аккаунт и ключ стоит сохранить сразу после входа, а постоянного хранения там
+      нет. Цены и кредиты — на <a href="https://ai-project-factory-zeta.vercel.app/pricing">странице тарифов</a>.
+    </p>
     <div class="grid g2" style="margin-top:22px">
       <div class="card">
         <h3>Кому подойдёт</h3>
@@ -309,7 +325,7 @@ python scripts/_l101_live_probe.py</code></pre>
 
   <footer>
     <div class="foot-row">
-      <div>AI Project Factory · 102 итерации · 3745 тестов · MIT-подобная внутренняя лицензия проекта</div>
+      <div>AI Project Factory · 102 итерации · 3750 тестов · MIT-подобная внутренняя лицензия проекта</div>
       <div><a href="demo/design-preview.html">Пример макета</a> · <a href="mailto:gafur.adm09adm@yandex.ru">Почта</a></div>
     </div>
   </footer>
