@@ -102,6 +102,18 @@ class TestVercelConfig:
         assert ".python-version" not in excluded
         assert "README.md" not in excluded
 
+    def test_the_function_gets_time_for_a_whole_run(self):
+        """L105: забег идёт в потоке функции — минуты ему мало, нужен запас.
+
+        С выключенной очередью (`FACTORY_RUN_QUEUE=false`) `quickstart` поднимает
+        забег потоком внутри serverless-функции. На 60 с он обрывался на этапе
+        `planning`: живой прогон 29.12 дошёл до 5-го шага и замер, а клиент так и
+        не увидел продукт. `maxDuration: 300` (Fluid Compute) даёт забегу пройти.
+        """
+        cfg = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
+        fn = cfg["functions"]["api/index.py"]
+        assert fn["maxDuration"] >= 300
+
     def test_secrets_are_excluded_from_the_bundle(self):
         ignore = (ROOT / ".vercelignore").read_text(encoding="utf-8").splitlines()
         ignored = {line.strip() for line in ignore if line.strip().startswith((".env", "data"))}
@@ -189,7 +201,7 @@ class TestLanding:
         html = self._index()
         for node in ("ideation", "pitch", "design", "execution", "release", "strategy"):
             assert node in html
-        assert "3750" in html
+        assert "3751" in html
 
     def test_the_real_design_preview_is_shipped(self):
         demo = ROOT / "landing" / "demo" / "design-preview.html"
