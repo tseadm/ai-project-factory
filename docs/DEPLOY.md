@@ -312,11 +312,16 @@ cname.vercel-dns.com`; с `216.198.79.1` (другим anycast-адресом Ve
 попадал вовсе. Пока `aValues: []` и `misconfigured: true` — сертификата не будет, HTTPS
 отвечает `EOF occurred in violation of protocol`.
 
-Ещё одна минa dynv6: делегирование в родительской зоне `dynv6.net` — `ns1.dynv6.com`,
-`ns2.dynv6.net` (5.45.100.251, молчит), `ns3.dynv6.org` (**имя не резолвится**), а внутри
-зоны NS — `ns1..ns3.dynv6.com`. Из-за этого `dns.google` отдаёт `SERVFAIL`
-(`Name servers did not respond`), а `1.1.1.1`/Cloudflare DoH, AdGuard и системный резолвер
-отдают A корректно. Правится только на стороне dynv6 (наша зона не может менять родителя).
+Ещё одна мина dynv6 (30.12): зона на серверах dynv6 отвечает, NS внутри зоны —
+`ns1..ns3.dynv6.com` (они же NS у `dynv6.net`), но **кэш части резолверов ещё держит
+старый NS-набор** `ns1.dynv6.com` / `ns2.dynv6.net` / `ns3.dynv6.org`, где
+`ns3.dynv6.org` вообще не резолвится. Отсюда `dns.google` → `SERVFAIL`
+(`Name servers did not respond`), а Vercel в `GET /v6/domains/aifactory.dynv6.net/config`
+показывает `nameservers: ["ns2.dynv6.net","ns1.dynv6.com","ns3.dynv6.org"]`, `aValues: []`,
+`misconfigured: true` — и сертификат не выпускает. Cloudflare DoH (`cloudflare-dns.com`),
+AdGuard DoH и системный резолвер при этом отдают A и SPF верно. TTL NS у `dynv6.net` — сутки,
+значит само по себе пройдёт за ≤ 24 ч; пересоздание домена в проекте Vercel
+(`DELETE` + `POST /v10/projects/{id}/domains`) конфиг не обновляет.
 
 `ai-project-factory-zeta.vercel.app` остаётся рабочим адресом стенда; мёртвые
 `ai-factory.dynv6.net` и `ai-factory.dns.army` из проекта Vercel убраны
