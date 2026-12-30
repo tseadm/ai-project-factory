@@ -233,7 +233,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv[1:])
 
     env = load_env()
-    domain = env.get("DYNV6_DOMAIN", "") or "ai-factory.dynv6.net"
+    domain = env.get("DYNV6_DOMAIN", "") or "aifactory.dynv6.net"
     key = args.key.strip() or env.get("DYNV6_TSIG", "").strip()
     dkim_name = f"mailjet._domainkey.{domain}"
     if args.all:

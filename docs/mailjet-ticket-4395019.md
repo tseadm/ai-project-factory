@@ -138,13 +138,34 @@ Mailjet просит уже не рассказ о сервисе, а три к�
 
 ### Что нужно сделать ДО отправки ответа
 
-**Состояние на 29.12, вечер** (проверено руками):
+**Состояние на 30.12** (проверено руками):
 
 - Выкат стенда сделан, живой `/login` отдаёт 200 с пустой галочкой `name="consent"`
   — пункт 1 закрыт.
-- **SPF был опубликован и виден снаружи:** `ai-factory.dynv6.net TXT "v=spf1
-  include:spf.mailjet.com ?all"` отвечали `2.31.204.27`, `159.69.43.243`
-  (TTL 60) и публичный `1.1.1.1`.
+- **Домен отправки теперь `aifactory.dynv6.net`** — не `ai-factory.dynv6.net` и не
+  `ai-factory.dns.army`. Старую зону `ai-factory.dynv6.net` снесло на стороне dynv6
+  (см. ниже), а `ai-factory.dns.army` Vercel подтвердить не может: его снимок public
+  suffix list ещё не знает `dns.army`, поэтому он требует TXT `_vercel.dns.army` в
+  чужой зоне (`400 missing_txt_record`, `verified: false`, HTTPS → `EOF`). У
+  `aifactory.dynv6.net` апекс — сама зона, и домен подтвердился сразу
+  (`verified: true`); имя `ai-factory.dynv6.net` в dynv6 занято (`422 already
+  taken`). Подробности — `docs/DEPLOY.md`, раздел L108.
+- **SPF опубликован и виден снаружи:** `aifactory.dynv6.net TXT "v=spf1
+  include:spf.mailjet.com ?all"` (одна запись: публикация сначала делает delete,
+  иначе dynv6 задваивает) и `A aifactory.dynv6.net` → `76.76.21.21` — это
+  **рекомендованный Vercel** адрес из `GET /v6/domains/aifactory.dynv6.net/config`
+  (`recommendedIPv4` rank 1); с `216.198.79.1` Vercel запись не видел
+  (`aValues: []`, `misconfigured: true`). Отвечают `2.31.204.27`, `159.69.43.243`
+  и `9.9.9.9`.
+- ⚠️ **У dynv6 сломано делегирование подзон:** в родительской зоне `dynv6.net` для
+  `aifactory.dynv6.net` прописаны `ns1.dynv6.com`, `ns2.dynv6.net` (5.45.100.251 —
+  не отвечает) и `ns3.dynv6.org` (имя вообще не резолвится), а внутри зоны NS —
+  `ns1..ns3.dynv6.com`. Поэтому `dns.google` отдаёт `SERVFAIL` (`Name servers did
+  not respond`), а Cloudflare DoH, AdGuard и системный резолвер отдают A
+  корректно. Починить может только dynv6 — наша зона родителя не меняет.
+  TSIG-ключ в dynv6 привязан к зоне, поэтому в `.env.dynv6.local` лежит ключ новой
+  зоны (`DYNV6_TSIG`), а ключ запасной `ai-factory.dns.army` — рядом
+  (`DYNV6_TSIG_SPARE`).
 - **Как это получилось** (важно для дальнейших правок зоны): REST API v2 dynv6
   запись создаёт (id 107720714), но в DNS-слой она **не доезжает** — все три
   авторитативных сервера отдавали пустую зону с SOA `ns1.dynv6.net.
@@ -174,16 +195,18 @@ Mailjet просит уже не рассказ о сервисе, а три к�
 - Ключа Brevo нет (`BREVO_API_KEY` пуст), SMTP-логин Mailjet по email/паролю не
   проходит (535) — Mailjet для SMTP ждёт пару API key/secret.
 
-**Что нужно от пользователя (два входа: dynv6 и Mailjet):**
+**Что нужно от пользователя (остался только Mailjet):**
 
-**1) dynv6** (`dynv6.com`, почта/пароль в `.env.dynv6.local`) — 2 минуты:
-*Add zone* → `ai-factory.dynv6.net` (или другое имя, тогда скажете какое) →
-в зоне *Keys* → сгенерировать ключ → прислать строку вида
-`hmac-sha256:tsig-N.dynv6.com …==`, и *Settings → API token* → прислать токен.
-После этого SPF/A/DKIM публикуются одной командой без панели.
+**1) dynv6 — сделано 30.12** (вход в панель тем же логином из `.env.dynv6.local`,
+всё сделано через её же REST: сессия `/users/sign_in` → JWT `/keys/jwt/refresh` →
+`POST /api/v2/zones` → форма `POST /keys` со скрытым `type=tsig`): зона
+`aifactory.dynv6.net` создана (id 6508377), TSIG-ключ `tsig-1505875.dynv6.com` лежит
+в `.env.dynv6.local`, SPF и A опубликованы, домен подтверждён в Vercel. Если
+понадобится ещё одна зона: панель → *Add zone*, затем *Keys → Add TSIG Key*
+(ключ привязан к зоне), для REST — *Settings → API token*.
 
 **2) Mailjet** (`app.mailjet.com`, почта/пароль в `.env.mailjet.local`):
-*Account → Sender domains & addresses → Add domain* `ai-factory.dynv6.net` —
+*Account → Sender domains & addresses → Add domain* `aifactory.dynv6.net` —
 и прислать **значение DKIM TXT** (строка вида `k=rsa; p=MIGf…`), а там же в
 *Account → API Key Management* создать **API key + secret** (они же SMTP-логин).
 
@@ -200,7 +223,7 @@ Mailjet просит уже не рассказ о сервисе, а три к�
 .venv/bin/python scripts/dns_nsupdate.py --all
 
 # то же вручную, если значения не в .env
-.venv/bin/python scripts/dns_nsupdate.py --spf --dkim 'k=rsa; p=MIGf...' --ipv4 216.198.79.1
+.venv/bin/python scripts/dns_nsupdate.py --spf --dkim 'k=rsa; p=MIGf...' --ipv4 76.76.21.21
 
 # REST-путь dynv6 (для сверки того, что видно в панели/API; в DNS НЕ доезжает)
 .venv/bin/python scripts/dns_publish.py list
@@ -250,11 +273,11 @@ removed.
 
 3) SPF/DKIM
 
-Our sending domain is ai-factory.dynv6.net (we own it, it is the same domain the
-service is served from). The following records are published in its DNS:
+Our sending domain is aifactory.dynv6.net (we own the domain and its DNS zone).
+The following records are published in its DNS:
 
-  ai-factory.dynv6.net                    TXT  "v=spf1 include:spf.mailjet.com ?all"
-  mailjet._domainkey.ai-factory.dynv6.net TXT  "<DKIM value shown in your panel>"
+  aifactory.dynv6.net                    TXT  "v=spf1 include:spf.mailjet.com ?all"
+  mailjet._domainkey.aifactory.dynv6.net TXT  "<DKIM value shown in your panel>"
 
 The domain is added in Account > Sender domains & addresses and is shown as
 verified there. All mail is sent from an address on this domain, and the only

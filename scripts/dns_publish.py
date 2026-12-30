@@ -2,7 +2,7 @@
 """Публикация почтовых DNS-записей домена в зоне dynv6 (L106, тикет Mailjet #4395019).
 
 Зачем: Mailjet (раунд 2, Compliance) требует SPF и DKIM на домене отправки.
-Домен отправки — `ai-factory.dynv6.net`, зона живёт в dynv6.com, у неё есть
+Домен отправки — `aifactory.dynv6.net`, зона живёт в dynv6.com, у неё есть
 HTTP API v2 с Bearer-токеном (`DYNV6_TOKEN` в `.env.dynv6.local`).
 
 Что умеет:
@@ -196,7 +196,7 @@ def _dig(domain: str, kind: str, server: str = "") -> str:
 def cmd_dedupe(domain: str, token: str) -> int:
     """Убрать дубли TXT, оставшиеся от повторных запусков `spf`/`dkim`.
 
-    Имя в API-зоне dynv6 может быть и полным (`ai-factory.dynv6.net`), и пустым
+    Имя в API-зоне dynv6 может быть и полным (`aifactory.dynv6.net`), и пустым
     (апекс) — для сравнения оба считаем одним и тем же.
     """
     zone_id = _zone_id(domain, token)
@@ -239,7 +239,7 @@ def cmd_verify(domain: str, _token: str) -> int:
 def main(argv: list[str]) -> int:
     env = load_env()
     token = env.get("DYNV6_TOKEN", "")
-    domain = env.get("DYNV6_DOMAIN", "") or "ai-factory.dynv6.net"
+    domain = env.get("DYNV6_DOMAIN", "") or "aifactory.dynv6.net"
     if not token:
         print("нет DYNV6_TOKEN в .env.dynv6.local")
         return 2

@@ -271,6 +271,57 @@ sh scripts/deploy_vercel.sh
 - проверка снаружи — тем же `POST /api/auth/login` (`{"email": ..., "consent": true}`);
   ждём `202` и `"emailed": true`, а факт доставки удобно смотреть по IMAP того же ящика.
 
+### Свой домен на dynv6: `aifactory.dynv6.net` (L108)
+
+Vercel подтверждает владение доменом TXT-записью `_vercel.<апекс>` и выпускает сертификат
+только после этого, а «апекс» считает по своему снимку public suffix list. `dns.army` в его
+снимке ещё нет: для `ai-factory.dns.army` он требует TXT **`_vercel.dns.army`** — запись в
+чужой зоне (её держит сам dynv6). Отсюда: `POST /v9/projects/{id}/domains/ai-factory.dns.army/verify`
+→ `400 missing_txt_record`, `verified=false`, сертификата нет, HTTPS отвечает
+`EOF occurred in violation of protocol`. Положить TXT в `_vercel.ai-factory.dns.army`
+бесполезно — проверка смотрит не туда (проверено 30.12.2026).
+
+`dynv6.net` в списке суффиксов есть, поэтому у зоны `aifactory.dynv6.net` апекс — она сама,
+и подтверждение проходит сразу, без TXT: `POST /v10/projects/{id}/domains` с
+`{"name": "aifactory.dynv6.net"}` → `verified: true`. Имя `ai-factory.dynv6.net` занято
+(`GET /zones/check?name=…` → `422 already taken`), свободное — `aifactory.dynv6.net`.
+
+Что где лежит и как повторить:
+
+- `.env.dynv6.local`: `DYNV6_DOMAIN`/`DYNV6_ZONE` = `aifactory.dynv6.net`, `DYNV6_TSIG` — ключ
+  **этой** зоны (TSIG-ключ в dynv6 привязан к зоне: панель → Keys → Add TSIG Key → Zone;
+  ключ запасной зоны лежит рядом как `DYNV6_TSIG_SPARE`), `DYNV6_IPV4=76.76.21.21`,
+  `DYNV6_DKIM` — пусто до Mailjet;
+- зона создаётся и панелью, и REST-ом dynv6: вход в `/users/sign_in` (Rails-сессия) → JWT
+  `POST /keys/jwt/refresh` → `POST /api/v2/zones {"name","ipv4address","ipv6prefix"}`;
+  TSIG-ключ — форма `POST /keys` с обязательным скрытым полем `type=tsig` (без него `404`)
+  и `key_tsig[zone_id]`;
+- записи публикует всё тот же RFC 2136 + TSIG: `.venv/bin/python scripts/dns_nsupdate.py --all`
+  (SPF + DKIM + A одной транзакцией — по одной записи dynv6 не даёт);
+
+```bash
+dig +short A   aifactory.dynv6.net @2.31.204.27   # 76.76.21.21
+dig +short TXT aifactory.dynv6.net @2.31.204.27   # "v=spf1 include:spf.mailjet.com ?all"
+HTTPS_PROXY=http://127.0.0.1:12450 sh scripts/set_vercel_env.sh FACTORY_PUBLIC_URL  # https://aifactory.dynv6.net
+sh scripts/deploy_vercel.sh
+```
+
+Адрес A — **рекомендованный Vercel** `76.76.21.21`: `GET /v6/domains/aifactory.dynv6.net/config`
+отдаёт `recommendedIPv4: [{"rank":1,"value":["76.76.21.21"]}]` и `recommendedCNAME:
+cname.vercel-dns.com`; с `216.198.79.1` (другим anycast-адресом Vercel) в `aValues` он не
+попадал вовсе. Пока `aValues: []` и `misconfigured: true` — сертификата не будет, HTTPS
+отвечает `EOF occurred in violation of protocol`.
+
+Ещё одна минa dynv6: делегирование в родительской зоне `dynv6.net` — `ns1.dynv6.com`,
+`ns2.dynv6.net` (5.45.100.251, молчит), `ns3.dynv6.org` (**имя не резолвится**), а внутри
+зоны NS — `ns1..ns3.dynv6.com`. Из-за этого `dns.google` отдаёт `SERVFAIL`
+(`Name servers did not respond`), а `1.1.1.1`/Cloudflare DoH, AdGuard и системный резолвер
+отдают A корректно. Правится только на стороне dynv6 (наша зона не может менять родителя).
+
+`ai-project-factory-zeta.vercel.app` остаётся рабочим адресом стенда; мёртвые
+`ai-factory.dynv6.net` и `ai-factory.dns.army` из проекта Vercel убраны
+(`DELETE /v9/projects/{id}/domains/<имя>`).
+
 ### Postgres без денег: три пути
 
 `FACTORY_DATABASE_URL` пуст — журналы лежат файлами (L74), и это **штатный режим**, а не
